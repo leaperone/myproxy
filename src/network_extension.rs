@@ -589,7 +589,14 @@ fn next_listener_port(
 ) -> Result<u16> {
     let mut port = start.max(1024);
     for _ in 1024..=u16::MAX {
-        if ![socks_port, controller, mixed, crate::endpoints::DNS_LISTEN_PORT].contains(&port)
+        if ![
+            socks_port,
+            controller,
+            mixed,
+            crate::endpoints::tailscale_socks_port(mixed),
+            crate::endpoints::DNS_LISTEN_PORT,
+        ]
+        .contains(&port)
             && !used.values().any(|used| *used == port)
         {
             return Ok(port);
@@ -866,6 +873,18 @@ mod tests {
             "user dest pins stay in the capture plan"
         );
         assert!(plan.gfw_domains.is_empty());
+    }
+
+    #[test]
+    fn group_listener_ports_skip_the_tailscale_socks_port() {
+        let mixed = 7890;
+        let socks = crate::endpoints::network_extension_socks_port(mixed);
+        let controller = crate::endpoints::controller_port(mixed);
+        let tailscale = crate::endpoints::tailscale_socks_port(mixed);
+        assert_eq!((controller, tailscale), (7997, 7998));
+        let port = next_listener_port(controller, socks, controller, mixed, &BTreeMap::new())
+            .expect("free port");
+        assert_eq!(port, tailscale + 1);
     }
 
     #[test]
