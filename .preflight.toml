@@ -55,10 +55,9 @@ ci_check = "build"
 check = "python3 scripts/check-module-cycles.py"
 
 [[scope]]
-name = "CI workflow"
-prefix = ".github/workflows/ci.yml"
-ci_check = "build"
-check = "python3 scripts/check-module-cycles.py"
+name = "GitHub workflows"
+prefix = ".github/workflows/"
+check = "actionlint .github/workflows/*.yml"
 
 [[domain_check]]
 name = "Existing pure Rust checks"
@@ -66,3 +65,9 @@ trigger_paths = ["src/**"]
 # Isolate logs/state and exclude cases that fetch a remote list.
 # Signed app and network checks remain separate from local unit checks.
 command = 'MYPROXY_DATA_DIR="$(mktemp -d "${TMPDIR:-/tmp}/myproxy-preflight.XXXXXX")" cargo test --quiet --lib -- --skip network_extension::tests::gfw_via_requests_group_and_keeps_prefix --skip compile::tests::gfwlist_runtime_passes_mihomo_test'
+
+
+[[domain_check]]
+name = "Window and tray status labels"
+trigger_paths = ["src/runtime_labels.rs"]
+command = "cargo test --quiet --bin myproxy runtime_labels"
