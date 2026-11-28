@@ -189,6 +189,7 @@ public struct TrustedMyproxyComponentPolicy: Sendable {
     private static let signingIdentifiers: Set<String> = [
         "local.harry.myproxy.mihomo",
         "local.harry.myproxy.network-extension",
+        "local.harry.myproxy.tailscaled",
     ]
 
     public init() {}

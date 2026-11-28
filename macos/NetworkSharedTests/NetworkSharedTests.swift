@@ -90,12 +90,17 @@ private func flowSource(
     )
 }
 
-private func engine(rules: [CaptureRule], capturePrivateNetworks: Bool = false) throws -> CaptureRuleEngine {
+private func engine(
+    rules: [CaptureRule],
+    capturePrivateNetworks: Bool = false,
+    tailnet: Bool = false
+) throws -> CaptureRuleEngine {
     try CaptureRuleEngine(
         snapshot: CaptureConfigurationSnapshot(
             revision: 1,
             rules: rules,
-            capturePrivateNetworks: capturePrivateNetworks
+            capturePrivateNetworks: capturePrivateNetworks,
+            tailnet: tailnet
         )
     )
 }
@@ -604,6 +609,138 @@ struct NetworkSharedTests {
                 .matchedRule("lan"),
                 "private network when LAN capture is on"
             )
+        }
+
+        run.test("tailscale_ula_skips_private_bypass_only_with_tailnet") {
+            let ula = try IPAddress("fd7a:115c:a1e0::1")
+            let neighbour = try IPAddress("fd7a:115c:a1e1::1")
+            try expect(ula.isTailnetULA, "tailnet ULA")
+            try expect(!neighbour.isTailnetULA, "neighbouring /48")
+            let rules = [try CaptureRule(
+                id: "all",
+                priority: 0,
+                destinations: [.network(try IPNetwork("fc00::/7"))],
+                action: .reject
+            )]
+            let peer = try FlowDestination(ipAddress: try IPAddress("fd7a:115c:a1e0::1"), port: 22)
+            let lan = try FlowDestination(ipAddress: try IPAddress("fd00::1"), port: 22)
+            try expectEqual(
+                try engine(rules: rules).evaluate(context(source: flowSource(), destination: peer)).cause,
+                .builtInBypass(.privateNetwork),
+                "tailnet ULA stays private without the embedded node"
+            )
+            let tailnet = try engine(rules: rules, tailnet: true)
+            try expectEqual(
+                tailnet.evaluate(context(source: flowSource(), destination: peer)).cause,
+                .matchedRule("all"),
+                "tailnet ULA reaches rules with the embedded node"
+            )
+            try expectEqual(
+                tailnet.evaluate(context(source: flowSource(), destination: lan)).cause,
+                .builtInBypass(.privateNetwork),
+                "other ULA stays private"
+            )
+        }
+
+        run.test("tailscaled_is_a_trusted_myproxy_component") {
+            let policy = TrustedMyproxyComponentPolicy()
+            try expect(
+                policy.contains(metadataSigningIdentifier: "local.harry.myproxy.tailscaled"),
+                "kernel metadata identifier"
+            )
+            try expect(
+                !policy.contains(metadataSigningIdentifier: "local.harry.myproxy.tailscale-cli"),
+                "the CLI only talks to the local socket"
+            )
+            func resolved(team: String) throws -> ProcessIdentityResolution {
+                .resolved(ResolvedProcessIdentity(
+                    auditToken: try SourceAppAuditToken(emptyAuditToken()),
+                    processIdentifier: 4242,
+                    processVersion: 1,
+                    effectiveUserID: 501,
+                    auditUserID: 501,
+                    executablePath: "/Applications/myproxy.app/Contents/MacOS/tailscaled",
+                    codeSigning: .signed(SignedCodeIdentity(
+                        signingIdentifier: "local.harry.myproxy.tailscaled",
+                        teamIdentifier: team,
+                        designatedRequirement: "identifier \"local.harry.myproxy.tailscaled\"",
+                        codeDirectoryHash: nil,
+                        securedBundleIdentifier: nil,
+                        mainExecutablePath: nil,
+                        isApplePlatformCode: false
+                    ))
+                ))
+            }
+            let ours = try resolved(team: TrustedMyproxyComponentPolicy.teamIdentifier)
+            let foreign = try resolved(team: "OTHERTEAM1")
+            try expect(policy.contains(ours), "signed by the myproxy team")
+            try expect(!policy.contains(foreign), "another team")
+        }
+
+        run.test("tailnet_rule_precedes_a_user_direct_rule") {
+            let userDirect = try CaptureRule(
+                id: "dest-0",
+                priority: 2,
+                destinations: [
+                    .network(try IPNetwork("100.64.0.0/10")),
+                    .network(try IPNetwork("fd7a:115c:a1e0::/48")),
+                    .host(try HostMatcher(kind: .suffix, value: "ts.net")),
+                ],
+                action: .direct
+            )
+            let rules = try engine(
+                rules: BuiltInTailnetCaptureRule.rules(priority: 0) + [userDirect],
+                tailnet: true
+            )
+            for destination in [
+                try FlowDestination(ipAddress: try IPAddress("100.101.102.103"), port: 22),
+                try FlowDestination(ipAddress: try IPAddress("fd7a:115c:a1e0::9"), port: 22),
+                try FlowDestination(hostname: "nas.tail1234.ts.net", port: 443),
+                try FlowDestination(ipAddress: try IPAddress("100.100.100.100"), port: 53),
+            ] {
+                let decision = rules.evaluate(context(source: flowSource(), destination: destination))
+                try expectEqual(decision.action, .mihomo(.profileRules), "tailnet action")
+                try expectEqual(
+                    decision.cause,
+                    .matchedRule("builtin-tailnet-profile-rules"),
+                    "tailnet cause"
+                )
+            }
+            let lan = rules.evaluate(context(
+                source: flowSource(),
+                destination: try FlowDestination(ipAddress: try IPAddress("fd00::1"), port: 22)
+            ))
+            try expectEqual(lan.cause, .builtInBypass(.privateNetwork), "other ULA stays native")
+        }
+
+        run.test("tailnet_name_lookup_stays_with_the_dns_provider") {
+            let rules = try engine(rules: BuiltInTailnetCaptureRule.rules(priority: 0))
+            // A system-resolver lookup reaches the transparent proxy as
+            // `<name>:53`; DIRECT leaves it to the DNS provider's fake-ip answer.
+            for transportProtocol in [TransportProtocol.udp, .tcp] {
+                let lookup = rules.evaluate(context(
+                    source: flowSource(),
+                    destination: try FlowDestination(hostname: "nas.tail1234.ts.net", port: 53),
+                    transportProtocol: transportProtocol
+                ))
+                try expectEqual(lookup.action, .direct, "lookup action")
+                try expectEqual(
+                    lookup.cause,
+                    .matchedRule("builtin-tailnet-dns-direct"),
+                    "lookup cause"
+                )
+            }
+            // A port 53 connection to the name's fake-ip still reaches Mihomo.
+            let fakeIP = rules.evaluate(context(
+                source: flowSource(),
+                destination: try FlowDestination(
+                    hostname: "nas.tail1234.ts.net",
+                    ipAddress: try IPAddress("198.18.0.17"),
+                    port: 53
+                ),
+                transportProtocol: .udp
+            ))
+            try expectEqual(fakeIP.action, .mihomo(.profileRules), "fake-ip action")
         }
 
         run.test("capture_rule_carries_profile_rules_fallback") {

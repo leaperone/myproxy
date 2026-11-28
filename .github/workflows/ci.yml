@@ -18,6 +18,14 @@ jobs:
         run: rustup show active-toolchain
       - name: Fetch bundled mihomo
         run: scripts/fetch-mihomo.sh
+      - name: Set up Go for the bundled Tailscale node
+        uses: actions/setup-go@v7
+        with:
+          go-version: "1.27.4"
+          cache: true
+          cache-dependency-path: scripts/fetch-tailscale.sh
+      - name: Build bundled Tailscale
+        run: scripts/fetch-tailscale.sh
       - name: Fetch Sparkle
         run: scripts/fetch-sparkle.sh
       - name: Build Network Extension

@@ -19,6 +19,7 @@ use crate::compile;
 use crate::controller;
 use crate::log;
 use crate::paths;
+use crate::process;
 use crate::strategy::{InboundMode, Strategy, GLOBAL_GROUP};
 
 const HEALTH_INTERVAL: Duration = Duration::from_secs(2);
@@ -426,6 +427,9 @@ impl Supervisor {
             *self.running_tun.lock().expect("supervisor lock") = runtime.strategy.tun;
             *self.running_se.lock().expect("supervisor lock") = runtime.strategy.system_extension;
             self.remember_mixed_port(Some(runtime.strategy.mixed_port));
+            if runtime.strategy.tailscale {
+                crate::tailscale::adopt(runtime.strategy.mixed_port);
+            }
         }
     }
 
@@ -435,6 +439,7 @@ impl Supervisor {
         if !self.is_running() && !self.is_busy() {
             let _ = set_wanted(false);
             self.reset_health();
+            crate::tailscale::stop();
         }
     }
 
@@ -791,6 +796,12 @@ impl Supervisor {
         if !is_wanted() {
             bail!("连接操作已取消");
         }
+        // A node failure shows in its own status and never fails the core.
+        if runtime.strategy.tailscale {
+            crate::tailscale::start(runtime.strategy.mixed_port);
+        } else {
+            crate::tailscale::stop();
+        }
         let mut health = runtime_health(runtime, now, extension.as_ref())
             .unwrap_or_else(|error| CoreHealth::failing(&format!("{error:#}")));
         if !notes.is_empty() {
@@ -868,6 +879,7 @@ impl Supervisor {
             let _ = child.wait();
         }
         let reclaimed = reclaim_owned_mihomo(port, child_pid);
+        crate::tailscale::stop();
         // A surviving leftover keeps the pid file so the next attempt still finds it.
         if reclaimed.is_ok() {
             if let Ok(path) = paths::pid_path() {
@@ -1023,6 +1035,9 @@ impl Supervisor {
                 return watch.last.clone();
             }
             watch.last_check = Some(now);
+        }
+        if runtime.strategy.tailscale {
+            crate::tailscale::poll();
         }
         let extension = runtime
             .strategy
@@ -1481,7 +1496,7 @@ fn reclaim_owned_mihomo(mixed_port: Option<u16>, already_stopped: Option<i32>) -
     if let Some(pid) = read_pid_file() {
         pids.insert(pid);
     }
-    pids.extend(pids_named_mihomo());
+    pids.extend(process::pids_named("mihomo"));
     if let Some(port) = mixed_port {
         for owned in owned_listen_ports(port) {
             pids.extend(pids_listening_tcp(owned));
@@ -1497,7 +1512,7 @@ fn reclaim_owned_mihomo(mixed_port: Option<u16>, already_stopped: Option<i32>) -
             continue;
         }
         log::info("supervisor", format!("stopping leftover mihomo pid {pid}"));
-        if !terminate_pid(pid) {
+        if !process::terminate_pid(pid) {
             survivors.push(pid);
         }
         stopped = true;
@@ -1514,26 +1529,6 @@ fn reclaim_owned_mihomo(mixed_port: Option<u16>, already_stopped: Option<i32>) -
 fn read_pid_file() -> Option<i32> {
     let path = paths::pid_path().ok()?;
     fs::read_to_string(path).ok()?.trim().parse().ok()
-}
-
-/// Returns whether the process is gone.
-fn terminate_pid(pid: i32) -> bool {
-    let alive = || unsafe {
-        // Reap it first if it is our own exited child; a zombie still answers kill(0).
-        libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG);
-        libc::kill(pid, 0) == 0
-    };
-    unsafe {
-        libc::kill(pid, libc::SIGTERM);
-    }
-    wait_for_pid_exit(pid);
-    if alive() {
-        unsafe {
-            libc::kill(pid, libc::SIGKILL);
-        }
-        wait_for_pid_exit(pid);
-    }
-    !alive()
 }
 
 fn wait_for_port_free(port: u16) {
@@ -1578,28 +1573,12 @@ fn lsof_bin() -> &'static str {
     }
 }
 
-fn pgrep_bin() -> &'static str {
-    if Path::new("/usr/bin/pgrep").is_file() {
-        "/usr/bin/pgrep"
-    } else {
-        "pgrep"
-    }
-}
-
-fn parse_pid_lines(bytes: &[u8]) -> Vec<i32> {
-    String::from_utf8_lossy(bytes)
-        .lines()
-        .filter_map(|line| line.trim().parse().ok())
-        .filter(|pid| *pid > 1)
-        .collect()
-}
-
 fn pids_from_lsof(args: &[&str]) -> Vec<i32> {
     let Ok(output) = Command::new(lsof_bin()).args(args).output() else {
         log::warn("supervisor", "lsof unavailable while reclaiming mihomo");
         return Vec::new();
     };
-    parse_pid_lines(&output.stdout)
+    process::parse_pid_lines(&output.stdout)
 }
 
 fn pids_listening_tcp(port: u16) -> Vec<i32> {
@@ -1610,14 +1589,6 @@ fn pids_listening_tcp(port: u16) -> Vec<i32> {
 fn pids_bound_udp(port: u16) -> Vec<i32> {
     let spec = format!("-iUDP:{port}");
     pids_from_lsof(&["-nP", &spec, "-t"])
-}
-
-fn pids_named_mihomo() -> Vec<i32> {
-    let Ok(output) = Command::new(pgrep_bin()).arg("-x").arg("mihomo").output() else {
-        log::warn("supervisor", "pgrep unavailable while reclaiming mihomo");
-        return Vec::new();
-    };
-    parse_pid_lines(&output.stdout)
 }
 
 fn is_our_mihomo_exe(exe: &Path) -> bool {
@@ -1649,7 +1620,7 @@ fn is_our_mihomo_pid(pid: i32) -> bool {
 fn is_leftover_mihomo_pid(pid: i32) -> bool {
     match process_exe(pid) {
         Some(exe) => is_our_mihomo_exe(&exe),
-        None => match (paths::data_dir(), process_command(pid)) {
+        None => match (paths::data_dir(), process::process_command(pid)) {
             (Ok(data_dir), Some(command)) => is_mihomo_command_for(&command, &data_dir),
             _ => false,
         },
@@ -1665,15 +1636,6 @@ fn is_mihomo_command_for(command: &str, data_dir: &Path) -> bool {
         && args
             .strip_prefix(data_dir.as_ref())
             .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
-}
-
-fn process_command(pid: i32) -> Option<String> {
-    let output = Command::new("/bin/ps")
-        .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
-        .output()
-        .ok()?;
-    let command = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    (!command.is_empty()).then_some(command)
 }
 
 fn process_exe(pid: i32) -> Option<PathBuf> {
@@ -1733,13 +1695,6 @@ fn needs_reconnect(
             || running_se != strategy.system_extension
             || running_port != Some(strategy.mixed_port)))
         || (!running && wanted)
-}
-
-fn wait_for_pid_exit(pid: i32) {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while unsafe { libc::kill(pid, 0) == 0 } && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(50));
-    }
 }
 
 fn pid_file_alive(port: Option<u16>) -> bool {

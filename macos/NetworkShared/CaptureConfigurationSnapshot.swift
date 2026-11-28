@@ -11,6 +11,8 @@ public struct CaptureConfigurationSnapshot: Codable, Hashable, Sendable {
     /// When true, RFC1918/private destinations are evaluated by user rules
     /// instead of the built-in private-network bypass.
     public let capturePrivateNetworks: Bool
+    /// The embedded Tailscale node is on; see `BuiltInBypassPolicy.tailnet`.
+    public let tailnet: Bool
 
     public init(
         schemaVersion: UInt16 = Self.currentSchemaVersion,
@@ -18,7 +20,8 @@ public struct CaptureConfigurationSnapshot: Codable, Hashable, Sendable {
         generationID: UUID = UUID(),
         createdAt: Date = Date(),
         rules: [CaptureRule],
-        capturePrivateNetworks: Bool = false
+        capturePrivateNetworks: Bool = false,
+        tailnet: Bool = false
     ) throws {
         self.schemaVersion = schemaVersion
         self.revision = revision
@@ -26,6 +29,7 @@ public struct CaptureConfigurationSnapshot: Codable, Hashable, Sendable {
         self.createdAt = createdAt
         self.rules = rules
         self.capturePrivateNetworks = capturePrivateNetworks
+        self.tailnet = tailnet
         try validate()
     }
 
@@ -49,6 +53,7 @@ public struct CaptureConfigurationSnapshot: Codable, Hashable, Sendable {
         case createdAt
         case rules
         case capturePrivateNetworks
+        case tailnet
     }
 
     public init(from decoder: Decoder) throws {
@@ -62,6 +67,7 @@ public struct CaptureConfigurationSnapshot: Codable, Hashable, Sendable {
             Bool.self,
             forKey: .capturePrivateNetworks
         ) ?? false
+        tailnet = try container.decodeIfPresent(Bool.self, forKey: .tailnet) ?? false
         do {
             try validate()
         } catch {
