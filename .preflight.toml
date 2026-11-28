@@ -19,6 +19,18 @@ name = "Browser extension"
 prefix = "browser-extension/"
 check = "node --check browser-extension/background.js && node --check browser-extension/popup.js"
 
+[[domain_check]]
+name = "Browser routing parity"
+trigger_paths = ["browser-extension/**", "scripts/test-browser-routing.mjs"]
+command = "node scripts/test-browser-routing.mjs"
+ci_check = "build"
+
+[[scope]]
+name = "Browser routing harness"
+prefix = "scripts/test-browser-routing.mjs"
+check = "node scripts/test-browser-routing.mjs"
+ci_check = "build"
+
 [[scope]]
 name = "Preflight configuration"
 prefix = ".preflight.toml"
