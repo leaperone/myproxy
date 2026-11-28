@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::Path;
-use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
@@ -320,24 +319,6 @@ pub struct LiveSnapshot {
     pub traffic_error: Option<String>,
 }
 
-static LAST_GROUPS: Mutex<Vec<LiveGroup>> = Mutex::new(Vec::new());
-
-pub fn last_probed_groups() -> Vec<LiveGroup> {
-    LAST_GROUPS
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .clone()
-}
-
-pub fn proxy_now_from_groups(groups: &[LiveGroup]) -> String {
-    groups
-        .iter()
-        .find(|group| group.name == "PROXY" || group.name.eq_ignore_ascii_case("default"))
-        .map(|group| group.now.clone())
-        .filter(|name| !name.is_empty())
-        .unwrap_or_default()
-}
-
 #[derive(Deserialize)]
 struct TotalsResponse {
     #[serde(default, rename = "uploadTotal")]
@@ -516,11 +497,7 @@ pub fn probe(mixed_port: u16, group_name: &str) -> Result<String> {
     let groups = fetch_proxies(mixed_port)?;
     let group = groups.iter().find(|group| group.name == group_name);
     match group {
-        Some(group) if !group.now.trim().is_empty() => {
-            let now = group.now.clone();
-            *LAST_GROUPS.lock().unwrap_or_else(|err| err.into_inner()) = groups;
-            Ok(now)
-        }
+        Some(group) if !group.now.trim().is_empty() => Ok(group.now.clone()),
         Some(group) => bail!("group {} has no now", group.name),
         None => bail!("proxy group missing: {group_name}"),
     }

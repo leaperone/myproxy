@@ -286,19 +286,6 @@ pub fn status() -> RuntimeStatus {
     unavailable_status()
 }
 
-/// CLI callers keep the host task alive until it finishes or needs the user.
-/// WaitingApproval is a submitted request, never proof of an active provider.
-pub fn wait_for_settle(timeout: Duration) -> RuntimeStatus {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let status = status();
-        if (!status.is_pending() && status.observed) || Instant::now() >= deadline {
-            return status;
-        }
-        wait_poll_interval();
-    }
-}
-
 /// Deadline loops must not pump the process run loop. `RunLoop.run(until:)`
 /// can sit inside a blocked Network Extension source and never return, which
 /// is how a 30s `wait_disabled` became a multi-hour apply.
@@ -355,25 +342,6 @@ pub fn open_login_items_settings() -> Result<()> {
     }
     #[cfg(not(target_os = "macos"))]
     bail!("仅 macOS 可打开系统设置")
-}
-
-/// A short-lived CLI cannot retain an authorization continuation after exit.
-/// Cancel only unfinished work, then finish its cleanup before returning.
-pub fn cancel_pending_for_cli() -> Result<bool> {
-    let current = status();
-    if !current.is_pending() && current.phase != Phase::WaitingApproval {
-        return Ok(false);
-    }
-    disable_async()?;
-    wait_disabled(Duration::from_secs(30))?;
-    Ok(true)
-}
-
-pub fn prepare(strategy: &Strategy) -> Result<()> {
-    if !strategy.system_extension {
-        return Ok(());
-    }
-    prepare_request(&try_inbound_plan(strategy)?)
 }
 
 pub fn prepare_request(request: &EnableRequest) -> Result<()> {
@@ -629,10 +597,6 @@ fn next_listener_port(
         port = port.checked_add(1).unwrap_or(1024);
     }
     bail!("没有可用的系统接管内部监听端口")
-}
-
-pub fn enable_async(strategy: &Strategy) -> Result<()> {
-    enable_request_async(&try_inbound_plan(strategy)?)
 }
 
 /// Reuse the exact candidate/restored listener credentials and capture plan.
