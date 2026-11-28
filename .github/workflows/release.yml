@@ -41,9 +41,8 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.channel == 'prod' && inputs.tag || github.event_name == 'push' && github.ref || 'main' }}
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
-        with:
-          toolchain: 1.98.1
+      - name: Select repository Rust toolchain
+        run: rustup show active-toolchain
       - name: Resolve version
         id: ver
         env:

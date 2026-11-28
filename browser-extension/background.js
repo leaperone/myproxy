@@ -114,7 +114,7 @@
     return regex.test(normalizedHost) || regex.test(normalizedUrl);
   }
 
-  function decision(url, host, current = state) {
+  function decision(url, host, current) {
     if (current.mode === "direct") return "direct";
     if (current.mode === "system") return "system";
     const matched = current.rules.find(rule => matches(rule, url, host));
@@ -125,7 +125,7 @@
   }
 
   function proxyResult(url, host) {
-    const result = decision(url, host);
+    const result = decision(url, host, state);
     if (result === "system") return { type: "system" };
     if (result === "direct") return { type: "direct" };
     return { type: "http", host: state.mixedHost, port: state.mixedPort };
@@ -140,35 +140,14 @@
     }).replace(/</g, "\\u003c");
     return `
       const CONFIG = ${serialized};
-      function escapeRegex(value) {
-        return value.replace(/[.+^\\x24{}()|[\\]\\\\]/g, "\\\\$&")
-          .replace(/\\*/g, ".*").replace(/\\?/g, ".");
-      }
-      function ruleRegex(pattern) {
-        let value = String(pattern || "").trim().toLowerCase();
-        if (!value) return null;
-        if (!value.includes("://") && !value.includes("/")) {
-          value = value.replace(/^\\*\\./, "");
-          return new RegExp("(^|\\\\.)" + escapeRegex(value) + "$", "i");
-        }
-        return new RegExp(escapeRegex(value), "i");
-      }
-      function matches(rule, url, host) {
-        const regex = ruleRegex(rule.pattern);
-        if (!regex) return false;
-        return regex.test(String(host || "").toLowerCase().replace(/\\.$/, ""))
-          || regex.test(String(url || "").toLowerCase());
-      }
+      ${escapeRegex}
+      ${ruleRegex}
+      ${matches}
+      ${decision}
       function FindProxyForURL(url, host) {
-        if (CONFIG.mode === "direct") return "DIRECT";
-        if (CONFIG.mode === "system") return "SYSTEM";
-        const matched = CONFIG.rules.find(rule => matches(rule, url, host));
-        const shouldProxy = CONFIG.mode === "always"
-          ? !(matched && matched.action === "direct")
-          : Boolean(matched && matched.action === "proxy");
-        return shouldProxy
-          ? "PROXY " + CONFIG.mixedHost + ":" + CONFIG.mixedPort
-          : "DIRECT";
+        const route = decision(url, host, CONFIG);
+        return route === "proxy" ? "PROXY " + CONFIG.mixedHost + ":" + CONFIG.mixedPort
+          : route.toUpperCase();
       }
     `;
   }
