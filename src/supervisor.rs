@@ -427,6 +427,9 @@ impl Supervisor {
             *self.running_tun.lock().expect("supervisor lock") = runtime.strategy.tun;
             *self.running_se.lock().expect("supervisor lock") = runtime.strategy.system_extension;
             self.remember_mixed_port(Some(runtime.strategy.mixed_port));
+            if runtime.strategy.tailscale {
+                crate::tailscale::adopt(runtime.strategy.mixed_port);
+            }
         }
     }
 
@@ -436,6 +439,7 @@ impl Supervisor {
         if !self.is_running() && !self.is_busy() {
             let _ = set_wanted(false);
             self.reset_health();
+            crate::tailscale::stop();
         }
     }
 
@@ -792,6 +796,12 @@ impl Supervisor {
         if !is_wanted() {
             bail!("连接操作已取消");
         }
+        // A node failure shows in its own status and never fails the core.
+        if runtime.strategy.tailscale {
+            crate::tailscale::start(runtime.strategy.mixed_port);
+        } else {
+            crate::tailscale::stop();
+        }
         let mut health = runtime_health(runtime, now, extension.as_ref())
             .unwrap_or_else(|error| CoreHealth::failing(&format!("{error:#}")));
         if !notes.is_empty() {
@@ -869,6 +879,7 @@ impl Supervisor {
             let _ = child.wait();
         }
         let reclaimed = reclaim_owned_mihomo(port, child_pid);
+        crate::tailscale::stop();
         // A surviving leftover keeps the pid file so the next attempt still finds it.
         if reclaimed.is_ok() {
             if let Ok(path) = paths::pid_path() {
@@ -1024,6 +1035,9 @@ impl Supervisor {
                 return watch.last.clone();
             }
             watch.last_check = Some(now);
+        }
+        if runtime.strategy.tailscale {
+            crate::tailscale::poll();
         }
         let extension = runtime
             .strategy
