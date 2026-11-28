@@ -7,6 +7,7 @@ use myproxy::network_extension;
 use myproxy::paths;
 use myproxy::strategy::{self, InboundMode, Matcher, RoutingProfile, Strategy, SubscriptionPatch, GLOBAL_GROUP};
 use myproxy::supervisor::Supervisor;
+use myproxy::tailscale::TailscaleState;
 
 #[derive(Parser)]
 #[command(name = "myproxyctl", version = myproxy::updates::VERSION, about = "Configure myproxy without the window")]
@@ -37,6 +38,10 @@ enum Commands {
         state: String,
     },
     Extension {
+        state: String,
+    },
+    /// Embedded tailscaled that carries tailnet destinations.
+    Tailscale {
         state: String,
     },
     /// Mixed inbound routing: `rule`, `proxy`, `global`, or `direct`.
@@ -197,6 +202,17 @@ fn main() -> std::process::ExitCode {
     }
 }
 
+fn tailscale_summary(state: &TailscaleState) -> String {
+    match state {
+        TailscaleState::Off => "off".into(),
+        TailscaleState::Starting => "starting".into(),
+        TailscaleState::NeedsLogin { url: Some(url) } => format!("needs login: {url}"),
+        TailscaleState::NeedsLogin { url: None } => "needs login".into(),
+        TailscaleState::Running { ips } => format!("running {}", ips.join(" ")),
+        TailscaleState::Failed { reason } => format!("failed: {reason}"),
+    }
+}
+
 fn save_strategy(strategy: &Strategy) -> Result<()> {
     host_control::refuse_unbundled_extension_enable(strategy.system_extension)?;
     strategy.save()
@@ -215,6 +231,7 @@ fn run(cli: Cli) -> Result<()> {
                 "mixed-lan",
                 "tun",
                 "extension",
+                "tailscale",
                 "mixed-mode",
                 "extension-mode",
                 "global",
@@ -272,6 +289,10 @@ fn run(cli: Cli) -> Result<()> {
             let controller_ready = snapshot.controller_ready;
             let extension = snapshot.extension;
             let unmatched = myproxy::strategy::unmatched_target(&strategy);
+            // The node answers on its own socket, so no Host IPC is needed.
+            let node = myproxy::tailscale::query();
+            let mut tailscale = serde_json::to_value(&node)?;
+            tailscale["enabled"] = strategy.tailscale.into();
             emit(json, serde_json::json!({
                 "mixed_port": strategy.mixed_port,
                 "mixed_lan": strategy.mixed_lan,
@@ -297,6 +318,7 @@ fn run(cli: Cli) -> Result<()> {
                     "controller_ready": controller_ready,
                 })),
                 "extension_runtime": extension,
+                "tailscale": tailscale,
                 "strategy": paths::strategy_path()?.display().to_string(),
             }), format!(
                 "saved mixed-port {}  mixed-lan {}  mixed-mode {}  tun {}  extension {}  routing {}  unmatched {}\nruntime {}  mixed-lan {}  controller {}  extension {}  DNS {}\nsubs {}  nodes {}  excluded {}  groups {}  rules {}",
@@ -321,6 +343,11 @@ fn run(cli: Cli) -> Result<()> {
                 if let Some(message) = extension.dns_message {
                     println!("{message}");
                 }
+                println!(
+                    "tailscale {}  node {}",
+                    if strategy.tailscale { "on" } else { "off" },
+                    tailscale_summary(&node)
+                );
                 println!("strategy {}", paths::strategy_path()?.display());
             }
         }
@@ -439,6 +466,24 @@ fn run(cli: Cli) -> Result<()> {
                 serde_json::json!({"extension": on, "tun": strategy.tun, "status": "saved", "applied": false}),
                 format!(
                     "saved extension {}; apply/connect to activate",
+                    if on { "on" } else { "off" }
+                ),
+            );
+        }
+        Commands::Tailscale { state } => {
+            let on = match state.as_str() {
+                "on" | "true" | "1" => true,
+                "off" | "false" | "0" => false,
+                _ => bail!("tailscale on|off"),
+            };
+            let mut strategy = Strategy::load()?;
+            strategy.tailscale = on;
+            save_strategy(&strategy)?;
+            emit(
+                json,
+                serde_json::json!({"tailscale": on, "status": "saved", "applied": false}),
+                format!(
+                    "saved tailscale {}; apply/connect to activate",
                     if on { "on" } else { "off" }
                 ),
             );
