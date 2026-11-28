@@ -8,29 +8,32 @@ use crate::log;
 
 /// Returns whether the process is gone.
 pub fn terminate_pid(pid: i32) -> bool {
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+    if wait_for_pid_exit(pid) {
+        return true;
+    }
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+    }
+    wait_for_pid_exit(pid)
+}
+
+fn wait_for_pid_exit(pid: i32) -> bool {
     let alive = || unsafe {
         // Reap it first if it is our own exited child; a zombie still answers kill(0).
         libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG);
         libc::kill(pid, 0) == 0
     };
-    unsafe {
-        libc::kill(pid, libc::SIGTERM);
-    }
-    wait_for_pid_exit(pid);
-    if alive() {
-        unsafe {
-            libc::kill(pid, libc::SIGKILL);
-        }
-        wait_for_pid_exit(pid);
-    }
-    !alive()
-}
-
-pub fn wait_for_pid_exit(pid: i32) {
     let deadline = Instant::now() + Duration::from_secs(3);
-    while unsafe { libc::kill(pid, 0) == 0 } && Instant::now() < deadline {
+    while alive() {
+        if Instant::now() >= deadline {
+            return false;
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
+    true
 }
 
 pub fn pids_named(name: &str) -> Vec<i32> {
@@ -63,5 +66,18 @@ fn pgrep_bin() -> &'static str {
         "/usr/bin/pgrep"
     } else {
         "pgrep"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminating_an_own_child_does_not_wait_out_the_zombie() {
+        let child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let started = Instant::now();
+        assert!(terminate_pid(child.id() as i32));
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }
