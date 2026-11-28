@@ -34,6 +34,7 @@ use myproxy::strategy::{
     Subscription as StrategySubscription, SubscriptionPatch, GLOBAL_GROUP,
 };
 use myproxy::supervisor::{CoreHealth, OperationState, RuntimeIdentity, Supervisor};
+use myproxy::tailscale::TailscaleState;
 use myproxy::theme_ext;
 use myproxy::updates::{self, UpdateChannel};
 
@@ -1295,6 +1296,7 @@ pub struct AppView {
     runtime: Option<RuntimeIdentity>,
     operation: OperationState,
     extension_status: RuntimeStatus,
+    tailscale: TailscaleState,
     live_revision: u64,
     member_query: Entity<InputState>,
     member_limits: HashMap<String, usize>,
@@ -1617,6 +1619,7 @@ impl AppView {
             runtime: None,
             operation: OperationState::Idle,
             extension_status: network_extension::status(),
+            tailscale: myproxy::tailscale::state(),
             live_revision: 0,
             member_query,
             member_limits: HashMap::new(),
@@ -1718,9 +1721,11 @@ impl AppView {
         let runtime = self.supervisor.runtime_identity();
         let operation = self.supervisor.operation_state();
         let extension_status = network_extension::status();
+        let tailscale = myproxy::tailscale::state();
         let changed = self.runtime != runtime
             || self.operation != operation
-            || self.extension_status != extension_status;
+            || self.extension_status != extension_status
+            || self.tailscale != tailscale;
         if self.runtime != runtime {
             self.live_revision = self.live_revision.wrapping_add(1);
             self.clear_live();
@@ -1733,6 +1738,7 @@ impl AppView {
         self.runtime = runtime;
         self.operation = operation;
         self.extension_status = extension_status;
+        self.tailscale = tailscale;
         if self.strategy.system_extension {
             match self.extension_status.phase {
                 Phase::WaitingApproval => {
@@ -4930,6 +4936,7 @@ impl AppView {
                 ),
             ))
             .child(self.system_extension_panel(cx, theme))
+            .child(self.tailscale_panel(cx, theme))
             .child(panel(
                 theme,
                 "手动代理",
@@ -6074,6 +6081,84 @@ impl AppView {
                             },
                         )
                         }),
+        )
+    }
+
+    fn tailscale_label(&self) -> String {
+        match &self.tailscale {
+            TailscaleState::Off if self.strategy.tailscale => "等待连接".into(),
+            TailscaleState::Off => "未启用".into(),
+            TailscaleState::Starting => "正在启动".into(),
+            TailscaleState::NeedsLogin { .. } => "需要登录".into(),
+            TailscaleState::Running { ips } => match ips.first() {
+                Some(ip) => format!("已连接 · {ip}"),
+                None => "已连接".into(),
+            },
+            TailscaleState::Failed { reason } => format!("启动失败：{reason}"),
+        }
+    }
+
+    fn tailscale_panel(&self, cx: &mut Context<Self>, theme: &Theme) -> impl IntoElement {
+        let entity = cx.entity();
+        let login_url = match &self.tailscale {
+            TailscaleState::NeedsLogin { url } => url.clone(),
+            _ => None,
+        };
+        panel(
+            theme,
+            "Tailscale",
+            v_flex()
+                .gap_3()
+                .child(toggle_setting_row(
+                    entity.clone(),
+                    theme,
+                    "tailscale-toggle",
+                    "内置 Tailscale",
+                    "用 myproxy 托管的 tailscaled 接入你的 tailnet，取代官方客户端。",
+                    true,
+                    self.strategy.tailscale,
+                    self.is_busy(),
+                    move |this, cx| {
+                        this.strategy.tailscale = !this.strategy.tailscale;
+                        this.persist_inbound_mode(
+                            cx,
+                            if this.strategy.tailscale {
+                                "内置 Tailscale 将启动。".into()
+                            } else {
+                                "内置 Tailscale 将停止。".into()
+                            },
+                        );
+                    },
+                ))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(format!("状态：{}", self.tailscale_label())),
+                )
+                .when_some(login_url, |this, url| {
+                    this.child(
+                        Button::new("tailscale-login")
+                            .small()
+                            .primary()
+                            .label("打开登录链接")
+                            .on_click(move |_, _, app| {
+                                entity.update(app, |this, cx| {
+                                    this.status =
+                                        match std::process::Command::new("open").arg(&url).status() {
+                                            Ok(status) if status.success() => {
+                                                "已打开 Tailscale 登录链接。".into()
+                                            }
+                                            Ok(_) => "无法打开 Tailscale 登录链接。".into(),
+                                            Err(error) => {
+                                                format!("无法打开 Tailscale 登录链接：{error}。")
+                                            }
+                                        };
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                }),
         )
     }
 
