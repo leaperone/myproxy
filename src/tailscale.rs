@@ -37,8 +37,9 @@ const STATUS_TIMEOUT: Duration = Duration::from_secs(3);
 const RESTART_INTERVAL: Duration = Duration::from_secs(10);
 /// LocalAPI errors this soon after spawn mean the daemon is still starting.
 const STARTUP_GRACE: Duration = Duration::from_secs(10);
-/// The Supervisor health interval, so each poll can ask for a login URL once.
-const LOGIN_RETRY: Duration = Duration::from_secs(2);
+/// Each `up` restarts interactive login and voids the pending URL, so a new
+/// one only follows an `up` that exited without logging in.
+const LOGIN_RETRY: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -338,8 +339,8 @@ impl Node {
         Ok(())
     }
 
-    /// `up` asks control for a login URL when needed. It exits with an error
-    /// after its timeout while login is pending, which is expected.
+    /// `up` asks control for a login URL and stays alive until login completes,
+    /// keeping that URL valid. Shutdown kills it.
     fn login(&mut self, socket: &Path) {
         self.reap_login();
         if self.login.is_some() {
@@ -347,7 +348,7 @@ impl Node {
         }
         self.login_started = Some(Instant::now());
         match cli(socket)
-            .args(["up", "--accept-dns=false", "--timeout=2s"])
+            .args(["up", "--accept-dns=false"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
