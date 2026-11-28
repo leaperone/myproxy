@@ -10,6 +10,7 @@ pub mod log;
 pub mod login_item;
 pub mod network_extension;
 pub mod paths;
+pub mod process;
 pub mod setup;
 pub mod strategy;
 pub mod supervisor;
