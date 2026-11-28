@@ -598,15 +598,31 @@ public enum BuiltInTailnetCaptureRule {
     public static let networks = ["100.64.0.0/10", "fd7a:115c:a1e0::/48"]
     public static let magicDNSSuffix = "ts.net"
 
-    public static func rule(priority: Int = 0) throws -> CaptureRule {
-        try CaptureRule(
-            id: "builtin-tailnet-profile-rules",
-            priority: priority,
-            destinations: networks.map { .network(try IPNetwork($0)) }
-                + [.host(try HostMatcher(kind: .suffix, value: magicDNSSuffix))],
-            action: .mihomo(.profileRules),
-            unavailableFallback: .direct
+    /// The transparent proxy sees a system-resolver lookup as a flow to
+    /// `<name>:53`. Owning it would relay the query through SOCKS to a public
+    /// resolver, which has no MagicDNS records. DIRECT returns the flow to
+    /// macOS, so the DNS provider answers it from Mihomo's fake-ip DNS.
+    public static func rules(priority: Int = 0) throws -> [CaptureRule] {
+        let suffix = DestinationMatcher.host(
+            try HostMatcher(kind: .suffix, value: magicDNSSuffix)
         )
+        return [
+            try CaptureRule(
+                id: "builtin-tailnet-dns-direct",
+                priority: priority,
+                destinations: [suffix],
+                portRanges: [try PortRange(DNSProxyUpstreamResolver.defaultPort)],
+                action: .direct,
+                unavailableFallback: .direct
+            ),
+            try CaptureRule(
+                id: "builtin-tailnet-profile-rules",
+                priority: priority + 1,
+                destinations: networks.map { .network(try IPNetwork($0)) } + [suffix],
+                action: .mihomo(.profileRules),
+                unavailableFallback: .direct
+            ),
+        ]
     }
 }
 

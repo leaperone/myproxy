@@ -654,7 +654,7 @@ struct NetworkSharedTests {
         run.test("tailnet_rule_precedes_a_user_direct_rule") {
             let userDirect = try CaptureRule(
                 id: "dest-0",
-                priority: 1,
+                priority: 2,
                 destinations: [
                     .network(try IPNetwork("100.64.0.0/10")),
                     .network(try IPNetwork("fd7a:115c:a1e0::/48")),
@@ -662,11 +662,12 @@ struct NetworkSharedTests {
                 ],
                 action: .direct
             )
-            let rules = try engine(rules: [BuiltInTailnetCaptureRule.rule(priority: 0), userDirect])
+            let rules = try engine(rules: BuiltInTailnetCaptureRule.rules(priority: 0) + [userDirect])
             for destination in [
                 try FlowDestination(ipAddress: try IPAddress("100.101.102.103"), port: 22),
                 try FlowDestination(ipAddress: try IPAddress("fd7a:115c:a1e0::9"), port: 22),
                 try FlowDestination(hostname: "nas.tail1234.ts.net", port: 443),
+                try FlowDestination(ipAddress: try IPAddress("100.100.100.100"), port: 53),
             ] {
                 let decision = rules.evaluate(context(source: flowSource(), destination: destination))
                 try expectEqual(decision.action, .mihomo(.profileRules), "tailnet action")
@@ -681,6 +682,36 @@ struct NetworkSharedTests {
                 destination: try FlowDestination(ipAddress: try IPAddress("fd00::1"), port: 22)
             ))
             try expectEqual(lan.cause, .builtInBypass(.privateNetwork), "other ULA stays native")
+        }
+
+        run.test("tailnet_name_lookup_stays_with_the_dns_provider") {
+            let rules = try engine(rules: BuiltInTailnetCaptureRule.rules(priority: 0))
+            // A system-resolver lookup reaches the transparent proxy as
+            // `<name>:53`; DIRECT leaves it to the DNS provider's fake-ip answer.
+            for transportProtocol in [TransportProtocol.udp, .tcp] {
+                let lookup = rules.evaluate(context(
+                    source: flowSource(),
+                    destination: try FlowDestination(hostname: "nas.tail1234.ts.net", port: 53),
+                    transportProtocol: transportProtocol
+                ))
+                try expectEqual(lookup.action, .direct, "lookup action")
+                try expectEqual(
+                    lookup.cause,
+                    .matchedRule("builtin-tailnet-dns-direct"),
+                    "lookup cause"
+                )
+            }
+            // A port 53 connection to the name's fake-ip still reaches Mihomo.
+            let fakeIP = rules.evaluate(context(
+                source: flowSource(),
+                destination: try FlowDestination(
+                    hostname: "nas.tail1234.ts.net",
+                    ipAddress: try IPAddress("198.18.0.17"),
+                    port: 53
+                ),
+                transportProtocol: .udp
+            ))
+            try expectEqual(fakeIP.action, .mihomo(.profileRules), "fake-ip action")
         }
 
         run.test("capture_rule_carries_profile_rules_fallback") {
