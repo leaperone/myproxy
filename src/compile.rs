@@ -83,13 +83,14 @@ pub fn compile_with_inbound_plan(
     log::info(
         "compile",
         format!(
-            "runtime.yaml nodes={} groups={} rule_sets={} compiled_rules={} tun={} se={} mixed={} extension={} routing={}",
+            "runtime.yaml nodes={} groups={} rule_sets={} compiled_rules={} tun={} se={} tailscale={} mixed={} extension={} routing={}",
             catalog.nodes.len(),
             strategy.groups.len(),
             strategy.rule_sets.len(),
             compiled,
             strategy.tun,
             strategy.system_extension,
+            strategy.tailscale,
             strategy.mixed_mode.as_str(),
             strategy.extension_mode.as_str(),
             strategy.routing_profile.as_str()
@@ -139,7 +140,11 @@ fn try_compile_root(
         insert_tun_intercept(&mut root, strategy);
     }
 
-    let proxies: Vec<serde_yaml::Value> = catalog.nodes.iter().map(|n| n.raw.clone()).collect();
+    let mut proxies: Vec<serde_yaml::Value> =
+        catalog.nodes.iter().map(|n| n.raw.clone()).collect();
+    if strategy.tailscale {
+        proxies.push(tailscale_proxy(strategy.mixed_port));
+    }
     root.insert("proxies".into(), serde_yaml::Value::Sequence(proxies));
 
     let mut groups = Vec::new();
@@ -178,6 +183,9 @@ fn try_compile_root(
     insert_rule_providers(&mut root, strategy);
 
     let mut rules = Vec::new();
+    if strategy.tailscale {
+        append_tailnet_rules(&mut rules);
+    }
     append_default_direct_rules(&mut rules);
     rules.extend(
         BUILTIN_BILIBILI_LIVE_CDN_RULES
@@ -239,6 +247,31 @@ fn try_compile_root(
 
 fn append_default_direct_rules(rules: &mut Vec<String>) {
     rules.extend(DEFAULT_DIRECT_RULES.iter().map(|rule| (*rule).to_string()));
+}
+
+fn tailscale_proxy(mixed_port: u16) -> serde_yaml::Value {
+    let mut item = serde_yaml::Mapping::new();
+    item.insert("name".into(), crate::tailscale::PROXY_NAME.into());
+    item.insert("type".into(), "socks5".into());
+    item.insert("server".into(), "127.0.0.1".into());
+    item.insert(
+        "port".into(),
+        crate::endpoints::tailscale_socks_port(mixed_port).into(),
+    );
+    item.insert("udp".into(), true.into());
+    serde_yaml::Value::Mapping(item)
+}
+
+/// Tailnet rules precede the local DIRECT bypasses (`fd7a:115c:a1e0::/48` is
+/// inside `fc00::/7`) and every user rule, including a user's own Tailscale
+/// DIRECT rule left from the official client.
+fn append_tailnet_rules(rules: &mut Vec<String>) {
+    use crate::tailscale::{MAGICDNS_SUFFIX, PROXY_NAME, TAILNET_IPV4, TAILNET_IPV6};
+    // Under TUN the node's own WireGuard and control traffic would loop back into it.
+    rules.push("PROCESS-NAME,tailscaled,DIRECT".into());
+    rules.push(format!("IP-CIDR,{TAILNET_IPV4},{PROXY_NAME},no-resolve"));
+    rules.push(format!("IP-CIDR6,{TAILNET_IPV6},{PROXY_NAME},no-resolve"));
+    rules.push(format!("DOMAIN-SUFFIX,{MAGICDNS_SUFFIX},{PROXY_NAME}"));
 }
 
 fn matcher_condition(matcher: &crate::strategy::Matcher) -> Option<String> {
@@ -499,11 +532,18 @@ fn insert_dns(root: &mut serde_yaml::Mapping, hijack: bool, strategy: &Strategy)
     // Mirrored by `DNSProxyUpstreamResolver.mihomoFakeIPNetwork`.
     dns.insert("fake-ip-range".into(), "198.18.0.1/16".into());
     dns.insert("fake-ip-filter-mode".into(), "rule".into());
-    let mut fake_ip_filter = vec![
+    // MagicDNS names only resolve inside the node, so they must keep a fake-ip
+    // even if a user rule asks for real IPv4 answers. The first match wins.
+    let tailnet = format!("DOMAIN-SUFFIX,{},fake-ip", crate::tailscale::MAGICDNS_SUFFIX);
+    let mut fake_ip_filter = Vec::new();
+    if strategy.tailscale {
+        fake_ip_filter.push(tailnet.as_str());
+    }
+    fake_ip_filter.extend([
         "DOMAIN-SUFFIX,lan,real-ip",
         "DOMAIN-SUFFIX,local,real-ip",
         "DOMAIN,localhost,real-ip",
-    ];
+    ]);
     let ipv4_domains = dns_ipv4_only_domains(strategy);
     fake_ip_filter.extend(ipv4_domains.iter().map(|(rule, _)| rule.as_str()));
     dns.insert(
@@ -1433,17 +1473,98 @@ mod tests {
     }
 
     #[test]
-    fn gfwlist_runtime_passes_mihomo_test() {
+    fn tailscale_off_emits_no_tailnet_proxy_or_rules() {
+        let mut strategy = Strategy::default();
+        strategy.system_extension = true;
+        let root = compiled(&strategy);
+        assert!(!serde_yaml::to_string(&root)
+            .expect("yaml")
+            .contains(crate::tailscale::PROXY_NAME));
+        assert!(!rule_strings(&root)
+            .iter()
+            .any(|rule| rule.contains("tailscaled") || rule.contains("ts.net")));
+        assert_eq!(rule_strings(&root)[0], DEFAULT_DIRECT_RULES[0]);
+    }
+
+    #[test]
+    fn tailscale_routes_the_tailnet_before_local_and_user_direct_rules() {
+        let mut strategy = Strategy::default();
+        strategy.tailscale = true;
+        strategy.system_extension = true;
+        strategy.rule_sets.insert(
+            0,
+            crate::strategy::RuleSet {
+                id: "tailscale".into(),
+                name: "Tailscale".into(),
+                via: "DIRECT".into(),
+                dns_ipv4_only: true,
+                matchers: vec![
+                    crate::strategy::Matcher::cidr("100.64.0.0/10".into()),
+                    crate::strategy::Matcher::cidr("fd7a:115c:a1e0::/48".into()),
+                    crate::strategy::Matcher::suffix("ts.net".into()),
+                    crate::strategy::Matcher::app("Tailscale".into()),
+                ],
+            },
+        );
+        let root = compiled(&strategy);
+        let rules = rule_strings(&root);
+        assert_eq!(
+            rules[..4],
+            [
+                "PROCESS-NAME,tailscaled,DIRECT",
+                "IP-CIDR,100.64.0.0/10,myproxy-tailscale,no-resolve",
+                "IP-CIDR6,fd7a:115c:a1e0::/48,myproxy-tailscale,no-resolve",
+                "DOMAIN-SUFFIX,ts.net,myproxy-tailscale",
+            ]
+        );
+        let position = |rule: &str| rules.iter().position(|item| *item == rule).expect(rule);
+        assert!(position("IP-CIDR6,fc00::/7,DIRECT,no-resolve") > 3);
+        assert!(position("IP-CIDR,100.64.0.0/10,DIRECT,no-resolve") > 3);
+        assert!(position("DOMAIN-SUFFIX,ts.net,DIRECT") > 3);
+
+        let proxy = root
+            .get("proxies")
+            .and_then(serde_yaml::Value::as_sequence)
+            .and_then(|proxies| {
+                proxies.iter().find(|item| {
+                    item.get("name").and_then(serde_yaml::Value::as_str)
+                        == Some(crate::tailscale::PROXY_NAME)
+                })
+            })
+            .expect("tailscale proxy");
+        assert_eq!(proxy.get("type").and_then(serde_yaml::Value::as_str), Some("socks5"));
+        assert_eq!(
+            proxy.get("server").and_then(serde_yaml::Value::as_str),
+            Some("127.0.0.1")
+        );
+        assert_eq!(
+            proxy.get("port").and_then(serde_yaml::Value::as_u64),
+            Some(u64::from(crate::endpoints::tailscale_socks_port(
+                strategy.mixed_port
+            )))
+        );
+        assert_eq!(proxy.get("udp").and_then(serde_yaml::Value::as_bool), Some(true));
+
+        let filter: Vec<&str> = root["dns"]["fake-ip-filter"]
+            .as_sequence()
+            .expect("fake-ip-filter")
+            .iter()
+            .map(|item| item.as_str().expect("filter rule"))
+            .collect();
+        assert_eq!(filter[0], "DOMAIN-SUFFIX,ts.net,fake-ip");
+        assert!(filter.contains(&"DOMAIN-SUFFIX,ts.net,real-ip"));
+        assert!(mihomo_accepts(root, "tailscale"));
+    }
+
+    /// `true` when the bundled core is absent, so checkouts without it still test.
+    fn mihomo_accepts(root: serde_yaml::Mapping, label: &str) -> bool {
         let bin = crate::paths::bundled_mihomo();
         if !bin.is_file() {
-            return;
+            return true;
         }
-        let mut strategy = Strategy::default();
-        strategy.routing_profile = RoutingProfile::Gfwlist;
-        let root = compiled(&strategy);
         let yaml = serde_yaml::to_string(&serde_yaml::Value::Mapping(root)).expect("yaml");
         let dir = std::env::temp_dir().join(format!(
-            "myproxy-gfw-t-{}-{}",
+            "myproxy-{label}-t-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1462,6 +1583,13 @@ mod tests {
             .status()
             .expect("mihomo -t");
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(status.success(), "mihomo -t failed: {status}");
+        status.success()
+    }
+
+    #[test]
+    fn gfwlist_runtime_passes_mihomo_test() {
+        let mut strategy = Strategy::default();
+        strategy.routing_profile = RoutingProfile::Gfwlist;
+        assert!(mihomo_accepts(compiled(&strategy), "gfw"), "mihomo -t failed");
     }
 }

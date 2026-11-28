@@ -1416,7 +1416,7 @@ pub(crate) fn reserved_proxy_name(name: &str) -> bool {
     matches!(
         name.to_ascii_uppercase().as_str(),
         "DIRECT" | "REJECT" | "GLOBAL" | "REJECT-DROP" | "PASS" | "COMPATIBLE"
-    )
+    ) || name.eq_ignore_ascii_case(crate::tailscale::PROXY_NAME)
 }
 
 fn rename_target(target: &mut String, name: &str) {
@@ -1923,6 +1923,15 @@ mod tests {
         strategy.tailscale = true;
         strategy.mixed_port = crate::endpoints::DNS_LISTEN_PORT - 108;
         strategy.system_extension = true;
+        assert!(strategy.validate().is_err());
+    }
+
+    #[test]
+    fn tailscale_proxy_name_is_reserved() {
+        let mut strategy = Strategy::default();
+        strategy
+            .groups
+            .push(Group::all_nodes("MyProxy-Tailscale".into(), "select".into()));
         assert!(strategy.validate().is_err());
     }
 
