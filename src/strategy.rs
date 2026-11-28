@@ -868,9 +868,7 @@ impl Strategy {
             .find(|group| group.name.eq_ignore_ascii_case(name))
             .or_else(|| {
                 if default_group_alias(name) {
-                    self.groups
-                        .iter()
-                        .find(|group| group.name == self.default_group_name())
+                    self.default_group()
                 } else {
                     None
                 }
@@ -976,25 +974,22 @@ impl Strategy {
         true
     }
 
-    pub fn default_group_name(&self) -> &str {
+    fn default_group(&self) -> Option<&Group> {
         self.groups
             .iter()
             .find(|group| group.name == "PROXY" || group.name.eq_ignore_ascii_case("default"))
             .or_else(|| self.groups.first())
-            .map(|group| group.name.as_str())
-            .unwrap_or("DIRECT")
+    }
+
+    pub fn default_group_name(&self) -> &str {
+        self.default_group().map_or("DIRECT", |group| group.name.as_str())
     }
 
     fn ensure_telegram_routing(&mut self) -> bool {
         let mut changed = false;
         if !self.groups.iter().any(|g| g.name == TELEGRAM_GROUP) {
             let mut group = Group::all_nodes(TELEGRAM_GROUP.into(), "select".into());
-            if let Some(base) = self
-                .groups
-                .iter()
-                .find(|g| g.name.eq_ignore_ascii_case("default") || g.name == "PROXY")
-                .or_else(|| self.groups.first())
-            {
+            if let Some(base) = self.default_group() {
                 group.sources = base.sources.clone();
             }
             self.groups.push(group);
