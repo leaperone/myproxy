@@ -14,7 +14,7 @@ pub const DEFAULT_EXCLUDE: &str = r"(?i)(流量|剩余|到期|官网|重置|过�
 
 pub const DEFAULT_MIXED_PORT: u16 = 7890;
 
-pub const STRATEGY_SCHEMA: u32 = 8;
+pub const STRATEGY_SCHEMA: u32 = 9;
 
 pub const NODE_DISPLAY_SEP: &str = " · ";
 
@@ -206,6 +206,10 @@ pub struct Strategy {
     /// System Extension SOCKS listeners stay on loopback.
     #[serde(default)]
     pub mixed_lan: bool,
+    /// When true, run the bundled tailscaled in userspace mode and route tailnet
+    /// destinations through its loopback SOCKS5 server.
+    #[serde(default)]
+    pub tailscale: bool,
     /// How Mixed inbound traffic is routed. Independent of `extension_mode`.
     #[serde(default)]
     pub mixed_mode: InboundMode,
@@ -450,6 +454,7 @@ impl Default for Strategy {
             lan_capture: false,
             system_proxy: false,
             mixed_lan: false,
+            tailscale: false,
             mixed_mode: InboundMode::Rule,
             extension_mode: InboundMode::Rule,
             global_selected: String::new(),
@@ -702,10 +707,14 @@ impl Strategy {
     /// Validate persisted intent without fetching subscriptions or touching the running core.
     pub fn validate(&self) -> Result<()> {
         use crate::endpoints::{
-            controller_port, network_extension_socks_port, DNS_LISTEN_PORT, MAX_MIXED_PORT,
+            controller_port, network_extension_socks_port, tailscale_socks_port, DNS_LISTEN_PORT,
+            MAX_MIXED_PORT, MAX_TAILSCALE_MIXED_PORT,
         };
         if !(1..=MAX_MIXED_PORT).contains(&self.mixed_port) {
             anyhow::bail!("mixed port must be between 1 and {MAX_MIXED_PORT}");
+        }
+        if self.tailscale && self.mixed_port > MAX_TAILSCALE_MIXED_PORT {
+            anyhow::bail!("Tailscale needs a mixed port no higher than {MAX_TAILSCALE_MIXED_PORT}");
         }
         if self.tun && self.system_extension {
             anyhow::bail!("TUN and System Extension cannot both be enabled");
@@ -715,9 +724,10 @@ impl Strategy {
             if self.mixed_port == dns
                 || controller_port(self.mixed_port) == dns
                 || (self.system_extension && network_extension_socks_port(self.mixed_port) == dns)
+                || (self.tailscale && tailscale_socks_port(self.mixed_port) == dns)
             {
                 anyhow::bail!(
-                    "mixed/controller/System Extension listener conflicts with DNS port {dns}"
+                    "mixed/controller/System Extension/Tailscale listener conflicts with DNS port {dns}"
                 );
             }
         }
@@ -922,6 +932,9 @@ impl Strategy {
         if self.schema < 8 {
             // `dns_ipv4_only` defaults to false through serde. Bump the schema
             // so older writers do not silently round-trip the new option.
+        }
+        if self.schema < 9 {
+            // `tailscale` defaults to false through serde, as above.
         }
         self.schema = STRATEGY_SCHEMA;
         true
@@ -1403,7 +1416,7 @@ pub(crate) fn reserved_proxy_name(name: &str) -> bool {
     matches!(
         name.to_ascii_uppercase().as_str(),
         "DIRECT" | "REJECT" | "GLOBAL" | "REJECT-DROP" | "PASS" | "COMPATIBLE"
-    )
+    ) || name.eq_ignore_ascii_case(crate::tailscale::PROXY_NAME)
 }
 
 fn rename_target(target: &mut String, name: &str) {
@@ -1877,6 +1890,49 @@ mod tests {
         assert!(strategy.migrate());
         assert_eq!(strategy.schema, STRATEGY_SCHEMA);
         assert!(!strategy.rule_sets[0].dns_ipv4_only);
+    }
+
+    #[test]
+    fn schema_eight_defaults_tailscale_off_and_migrates_to_nine() {
+        assert!(!Strategy::default().tailscale);
+        let json = r#"{
+            "schema": 8,
+            "exclude_filter": "",
+            "subscriptions": [],
+            "groups": [],
+            "rule_sets": []
+        }"#;
+        let mut strategy: Strategy = serde_json::from_str(json).expect("parse schema 8");
+        assert!(!strategy.tailscale);
+        assert!(strategy.migrate());
+        assert_eq!(strategy.schema, 9);
+        assert!(!strategy.tailscale);
+    }
+
+    #[test]
+    fn tailscale_port_must_fit_and_avoid_dns() {
+        let mut strategy = Strategy {
+            tailscale: true,
+            ..Strategy::default()
+        };
+        assert!(strategy.validate().is_ok());
+        strategy.mixed_port = crate::endpoints::MAX_MIXED_PORT;
+        assert!(strategy.validate().is_err());
+        strategy.tailscale = false;
+        assert!(strategy.validate().is_ok());
+        strategy.tailscale = true;
+        strategy.mixed_port = crate::endpoints::DNS_LISTEN_PORT - 108;
+        strategy.system_extension = true;
+        assert!(strategy.validate().is_err());
+    }
+
+    #[test]
+    fn tailscale_proxy_name_is_reserved() {
+        let mut strategy = Strategy::default();
+        strategy
+            .groups
+            .push(Group::all_nodes("MyProxy-Tailscale".into(), "select".into()));
+        assert!(strategy.validate().is_err());
     }
 
     #[test]

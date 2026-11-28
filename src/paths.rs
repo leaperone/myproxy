@@ -96,12 +96,31 @@ pub fn onboard_path() -> Result<PathBuf> {
     Ok(data_dir()?.join("onboard.json"))
 }
 
+/// State directory, LocalAPI socket, pid file, and log of the embedded tailscaled.
+pub fn tailscale_dir() -> Result<PathBuf> {
+    let dir = data_dir()?.join("tailscale");
+    fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    Ok(dir)
+}
+
 pub fn bundled_mihomo() -> PathBuf {
+    bundled_binary("mihomo", "resources/mihomo/mihomo")
+}
+
+pub fn bundled_tailscaled() -> PathBuf {
+    bundled_binary("tailscaled", "resources/tailscale/tailscaled")
+}
+
+pub fn bundled_tailscale() -> PathBuf {
+    bundled_binary("tailscale", "resources/tailscale/tailscale")
+}
+
+fn bundled_binary(name: &str, checkout_path: &str) -> PathBuf {
     let exe = std::env::current_exe().unwrap_or_default();
     let exe = fs::canonicalize(&exe).unwrap_or(exe);
-    let next_to_exe = exe.parent().map(|p| p.join("mihomo")).unwrap_or_default();
+    let next_to_exe = exe.parent().map(|p| p.join(name)).unwrap_or_default();
     if next_to_exe.is_file() {
         return next_to_exe;
     }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/mihomo/mihomo")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(checkout_path)
 }

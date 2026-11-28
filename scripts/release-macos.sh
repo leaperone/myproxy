@@ -21,6 +21,7 @@ export MYPROXY_VERSION="$version"
 export MYPROXY_BUILD_NUMBER="$build_number"
 
 scripts/fetch-mihomo.sh
+scripts/fetch-tailscale.sh
 scripts/fetch-sparkle.sh
 scripts/package-macos-app.sh
 
