@@ -327,9 +327,13 @@ public struct RuleDecision: Codable, Hashable, Sendable {
 /// absent from user configuration snapshots.
 public struct BuiltInBypassPolicy: Sendable {
     public let capturePrivateNetworks: Bool
+    /// The embedded Tailscale node is on: its IPv6 prefix reaches the rules
+    /// that send it to the node instead of the native path.
+    public let tailnet: Bool
 
-    public init(capturePrivateNetworks: Bool = false) {
+    public init(capturePrivateNetworks: Bool = false, tailnet: Bool = false) {
         self.capturePrivateNetworks = capturePrivateNetworks
+        self.tailnet = tailnet
     }
 
     public func reason(for context: FlowContext) -> BuiltInBypassReason? {
@@ -337,7 +341,9 @@ public struct BuiltInBypassPolicy: Sendable {
             return .trustedmyproxyComponent
         }
         if let address = context.destination.ipAddress {
-            if address.isPrivate && !capturePrivateNetworks { return .privateNetwork }
+            if address.isPrivate && !capturePrivateNetworks && !(tailnet && address.isTailnetULA) {
+                return .privateNetwork
+            }
             if address.isLoopback { return .loopback }
             if address.isLinkLocal { return .linkLocal }
             if address.isMulticast { return .multicast }
@@ -516,7 +522,8 @@ public struct CaptureRuleEngine: Sendable {
 
     public init(snapshot: CaptureConfigurationSnapshot) {
         builtInBypass = BuiltInBypassPolicy(
-            capturePrivateNetworks: snapshot.capturePrivateNetworks
+            capturePrivateNetworks: snapshot.capturePrivateNetworks,
+            tailnet: snapshot.tailnet
         )
         orderedRules = snapshot.rules.enumerated()
             .map {

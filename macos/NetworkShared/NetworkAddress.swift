@@ -122,15 +122,16 @@ public struct IPAddress: Hashable, Sendable {
         }
     }
 
+    /// Tailscale's IPv6 prefix, `fd7a:115c:a1e0::/48`, inside `fc00::/7`.
+    public var isTailnetULA: Bool {
+        family == .ipv6 && bytes.prefix(6) == [0xFD, 0x7A, 0x11, 0x5C, 0xA1, 0xE0]
+    }
+
     /// Addresses that are intended to stay inside a private network.
     ///
     /// This deliberately excludes the shared CGNAT range (`100.64.0.0/10`):
     /// it is not an RFC 1918 private address and may be meaningful to a user's
-    /// routing profile. Tailscale's ULA prefix (`fd7a:115c:a1e0::/48`) is
-    /// excluded for the same reason: like `100.64.0.0/10` it addresses tailnet
-    /// peers that only the embedded node reaches, so it must reach the rules
-    /// that send it there rather than the native path. The rest of `fc00::/7`
-    /// stays private.
+    /// routing profile.
     public var isPrivate: Bool {
         switch family {
         case .ipv4:
@@ -139,7 +140,7 @@ public struct IPAddress: Hashable, Sendable {
                 || (bytes[0] == 192 && bytes[1] == 168)
         case .ipv6:
             if bytes[0] & 0xFE == 0xFC {
-                return bytes.prefix(6) != [0xFD, 0x7A, 0x11, 0x5C, 0xA1, 0xE0]
+                return true
             }
             guard bytes.prefix(10).allSatisfy({ $0 == 0 }),
                   bytes[10] == 0xFF,

@@ -90,12 +90,17 @@ private func flowSource(
     )
 }
 
-private func engine(rules: [CaptureRule], capturePrivateNetworks: Bool = false) throws -> CaptureRuleEngine {
+private func engine(
+    rules: [CaptureRule],
+    capturePrivateNetworks: Bool = false,
+    tailnet: Bool = false
+) throws -> CaptureRuleEngine {
     try CaptureRuleEngine(
         snapshot: CaptureConfigurationSnapshot(
             revision: 1,
             rules: rules,
-            capturePrivateNetworks: capturePrivateNetworks
+            capturePrivateNetworks: capturePrivateNetworks,
+            tailnet: tailnet
         )
     )
 }
@@ -606,14 +611,35 @@ struct NetworkSharedTests {
             )
         }
 
-        run.test("tailscale_ula_is_not_private_but_other_ula_is") {
-            func isPrivate(_ address: String) throws -> Bool { try IPAddress(address).isPrivate }
-            try expectEqual(try isPrivate("fd7a:115c:a1e0::1"), false, "tailnet ULA")
-            try expectEqual(try isPrivate("fd7a:115c:a1e0:ab12:4843:cd96:6258:b240"), false, "tailnet host")
-            try expectEqual(try isPrivate("fd7a:115c:a1e1::1"), true, "neighbouring /48")
-            try expectEqual(try isPrivate("fd00::1"), true, "other fd00::/8")
-            try expectEqual(try isPrivate("fc00::1"), true, "fc00::/8")
-            try expectEqual(try isPrivate("100.100.100.100"), false, "CGNAT")
+        run.test("tailscale_ula_skips_private_bypass_only_with_tailnet") {
+            let ula = try IPAddress("fd7a:115c:a1e0::1")
+            let neighbour = try IPAddress("fd7a:115c:a1e1::1")
+            try expect(ula.isTailnetULA, "tailnet ULA")
+            try expect(!neighbour.isTailnetULA, "neighbouring /48")
+            let rules = [try CaptureRule(
+                id: "all",
+                priority: 0,
+                destinations: [.network(try IPNetwork("fc00::/7"))],
+                action: .reject
+            )]
+            let peer = try FlowDestination(ipAddress: try IPAddress("fd7a:115c:a1e0::1"), port: 22)
+            let lan = try FlowDestination(ipAddress: try IPAddress("fd00::1"), port: 22)
+            try expectEqual(
+                try engine(rules: rules).evaluate(context(source: flowSource(), destination: peer)).cause,
+                .builtInBypass(.privateNetwork),
+                "tailnet ULA stays private without the embedded node"
+            )
+            let tailnet = try engine(rules: rules, tailnet: true)
+            try expectEqual(
+                tailnet.evaluate(context(source: flowSource(), destination: peer)).cause,
+                .matchedRule("all"),
+                "tailnet ULA reaches rules with the embedded node"
+            )
+            try expectEqual(
+                tailnet.evaluate(context(source: flowSource(), destination: lan)).cause,
+                .builtInBypass(.privateNetwork),
+                "other ULA stays private"
+            )
         }
 
         run.test("tailscaled_is_a_trusted_myproxy_component") {
@@ -662,7 +688,10 @@ struct NetworkSharedTests {
                 ],
                 action: .direct
             )
-            let rules = try engine(rules: BuiltInTailnetCaptureRule.rules(priority: 0) + [userDirect])
+            let rules = try engine(
+                rules: BuiltInTailnetCaptureRule.rules(priority: 0) + [userDirect],
+                tailnet: true
+            )
             for destination in [
                 try FlowDestination(ipAddress: try IPAddress("100.101.102.103"), port: 22),
                 try FlowDestination(ipAddress: try IPAddress("fd7a:115c:a1e0::9"), port: 22),

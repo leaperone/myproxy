@@ -734,7 +734,8 @@ private func captureSnapshot(
     return try CaptureConfigurationSnapshot(
         revision: request.revision,
         rules: rules,
-        capturePrivateNetworks: request.capturePrivateNetworks ?? false
+        capturePrivateNetworks: request.capturePrivateNetworks ?? false,
+        tailnet: request.tailnet == true
     )
 }
 
