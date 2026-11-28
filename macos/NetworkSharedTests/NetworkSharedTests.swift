@@ -606,6 +606,83 @@ struct NetworkSharedTests {
             )
         }
 
+        run.test("tailscale_ula_is_not_private_but_other_ula_is") {
+            func isPrivate(_ address: String) throws -> Bool { try IPAddress(address).isPrivate }
+            try expectEqual(try isPrivate("fd7a:115c:a1e0::1"), false, "tailnet ULA")
+            try expectEqual(try isPrivate("fd7a:115c:a1e0:ab12:4843:cd96:6258:b240"), false, "tailnet host")
+            try expectEqual(try isPrivate("fd7a:115c:a1e1::1"), true, "neighbouring /48")
+            try expectEqual(try isPrivate("fd00::1"), true, "other fd00::/8")
+            try expectEqual(try isPrivate("fc00::1"), true, "fc00::/8")
+            try expectEqual(try isPrivate("100.100.100.100"), false, "CGNAT")
+        }
+
+        run.test("tailscaled_is_a_trusted_myproxy_component") {
+            let policy = TrustedMyproxyComponentPolicy()
+            try expect(
+                policy.contains(metadataSigningIdentifier: "local.harry.myproxy.tailscaled"),
+                "kernel metadata identifier"
+            )
+            try expect(
+                !policy.contains(metadataSigningIdentifier: "local.harry.myproxy.tailscale-cli"),
+                "the CLI only talks to the local socket"
+            )
+            func resolved(team: String) throws -> ProcessIdentityResolution {
+                .resolved(ResolvedProcessIdentity(
+                    auditToken: try SourceAppAuditToken(emptyAuditToken()),
+                    processIdentifier: 4242,
+                    processVersion: 1,
+                    effectiveUserID: 501,
+                    auditUserID: 501,
+                    executablePath: "/Applications/myproxy.app/Contents/MacOS/tailscaled",
+                    codeSigning: .signed(SignedCodeIdentity(
+                        signingIdentifier: "local.harry.myproxy.tailscaled",
+                        teamIdentifier: team,
+                        designatedRequirement: "identifier \"local.harry.myproxy.tailscaled\"",
+                        codeDirectoryHash: nil,
+                        securedBundleIdentifier: nil,
+                        mainExecutablePath: nil,
+                        isApplePlatformCode: false
+                    ))
+                ))
+            }
+            let ours = try resolved(team: TrustedMyproxyComponentPolicy.teamIdentifier)
+            let foreign = try resolved(team: "OTHERTEAM1")
+            try expect(policy.contains(ours), "signed by the myproxy team")
+            try expect(!policy.contains(foreign), "another team")
+        }
+
+        run.test("tailnet_rule_precedes_a_user_direct_rule") {
+            let userDirect = try CaptureRule(
+                id: "dest-0",
+                priority: 1,
+                destinations: [
+                    .network(try IPNetwork("100.64.0.0/10")),
+                    .network(try IPNetwork("fd7a:115c:a1e0::/48")),
+                    .host(try HostMatcher(kind: .suffix, value: "ts.net")),
+                ],
+                action: .direct
+            )
+            let rules = try engine(rules: [BuiltInTailnetCaptureRule.rule(priority: 0), userDirect])
+            for destination in [
+                try FlowDestination(ipAddress: try IPAddress("100.101.102.103"), port: 22),
+                try FlowDestination(ipAddress: try IPAddress("fd7a:115c:a1e0::9"), port: 22),
+                try FlowDestination(hostname: "nas.tail1234.ts.net", port: 443),
+            ] {
+                let decision = rules.evaluate(context(source: flowSource(), destination: destination))
+                try expectEqual(decision.action, .mihomo(.profileRules), "tailnet action")
+                try expectEqual(
+                    decision.cause,
+                    .matchedRule("builtin-tailnet-profile-rules"),
+                    "tailnet cause"
+                )
+            }
+            let lan = rules.evaluate(context(
+                source: flowSource(),
+                destination: try FlowDestination(ipAddress: try IPAddress("fd00::1"), port: 22)
+            ))
+            try expectEqual(lan.cause, .builtInBypass(.privateNetwork), "other ULA stays native")
+        }
+
         run.test("capture_rule_carries_profile_rules_fallback") {
             let rule = try CaptureRule(
                 id: "group-pin",

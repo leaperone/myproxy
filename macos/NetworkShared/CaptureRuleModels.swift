@@ -591,6 +591,25 @@ public enum BuiltInDirectCaptureRules {
     }
 }
 
+/// Destinations of myproxy's embedded tailscaled, mirrored from
+/// `tailscale::TAILNET_IPV4`, `TAILNET_IPV6` and `MAGICDNS_SUFFIX`. Profile
+/// rules carry them to Mihomo, whose matching rules lead to the node.
+public enum BuiltInTailnetCaptureRule {
+    public static let networks = ["100.64.0.0/10", "fd7a:115c:a1e0::/48"]
+    public static let magicDNSSuffix = "ts.net"
+
+    public static func rule(priority: Int = 0) throws -> CaptureRule {
+        try CaptureRule(
+            id: "builtin-tailnet-profile-rules",
+            priority: priority,
+            destinations: networks.map { .network(try IPNetwork($0)) }
+                + [.host(try HostMatcher(kind: .suffix, value: magicDNSSuffix))],
+            action: .mihomo(.profileRules),
+            unavailableFallback: .direct
+        )
+    }
+}
+
 public struct FlowSource: Codable, Hashable, Sendable {
     public let processIdentifier: Int32
     public let auditToken: Data

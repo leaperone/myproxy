@@ -31,6 +31,9 @@ pub struct EnableRequest {
     pub dns_resolvers: Vec<String>,
     #[serde(default)]
     pub capture_private_networks: bool,
+    /// Puts the embedded Tailscale node's destinations ahead of user rules.
+    #[serde(default)]
+    pub tailnet: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +67,7 @@ struct CaptureFace {
     gfw_domains: Vec<String>,
     group_ports: Vec<GroupPort>,
     gfw_ports: Vec<GroupPort>,
+    tailnet: bool,
 }
 
 struct Session {
@@ -484,6 +488,7 @@ pub fn try_inbound_plan(strategy: &Strategy) -> Result<EnableRequest> {
         gfw_domains: Vec::new(),
         group_ports: group_ports.clone(),
         gfw_ports: gfw_ports.clone(),
+        tailnet: strategy.tailscale,
     };
     if session.last_face.as_ref() != Some(&face) {
         session.revision = session.revision.saturating_add(1);
@@ -506,6 +511,7 @@ pub fn try_inbound_plan(strategy: &Strategy) -> Result<EnableRequest> {
             .map(|resolver| (*resolver).to_string())
             .collect(),
         capture_private_networks: strategy.lan_capture,
+        tailnet: strategy.tailscale,
     })
 }
 
@@ -938,6 +944,7 @@ mod tests {
             gfw_ports: vec![],
             dns_resolvers: vec!["1.1.1.1".into(), "8.8.8.8".into()],
             capture_private_networks: false,
+            tailnet: true,
         };
         let value = serde_json::to_value(&request).unwrap();
         assert_eq!(
@@ -945,6 +952,20 @@ mod tests {
             serde_json::json!(["1.1.1.1", "8.8.8.8"])
         );
         assert!(value.get("dns_resolvers").is_none());
+        assert_eq!(value["tailnet"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn tailscale_sets_tailnet_and_bumps_the_capture_revision() {
+        let mut strategy = Strategy::default();
+        strategy.system_extension = true;
+        strategy.extension_mode = InboundMode::Direct;
+        let off = inbound_plan(&strategy);
+        assert!(!off.tailnet);
+        strategy.tailscale = true;
+        let on = inbound_plan(&strategy);
+        assert!(on.tailnet, "applies to every inbound mode");
+        assert!(on.revision > off.revision, "a live update needs a newer revision");
     }
 
     #[test]

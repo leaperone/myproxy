@@ -34,6 +34,8 @@ private struct HostEnableRequest: Decodable, Sendable {
     /// Upstream resolvers for system lookups macOS reports as a name endpoint.
     let dnsResolvers: [String]?
     let capturePrivateNetworks: Bool?
+    /// The embedded Tailscale node is on, so tailnet destinations precede user rules.
+    let tailnet: Bool?
 }
 
 /// Shared by the GUI and installed CLI. Atomic replacement defines the latest
@@ -672,6 +674,11 @@ private func captureSnapshot(
         ))
     }
 
+    // A user's DIRECT rule for the official client's ranges must not keep
+    // tailnet traffic away from Mihomo, which hands it to the embedded node.
+    if request.tailnet == true {
+        rules.append(try BuiltInTailnetCaptureRule.rule(priority: rules.count))
+    }
     // Bilibili live CDN traffic must remain direct even when the browser has
     // an application-level proxy rule; this is a built-in destination policy.
     rules.append(try BuiltInDirectCaptureRules.bilibiliLiveCDN(priority: rules.count))
