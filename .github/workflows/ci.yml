@@ -12,9 +12,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Check library module cycles
         run: python3 scripts/check-module-cycles.py
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.98.1
+      - name: Select repository Rust toolchain
+        run: rustup show active-toolchain
       - name: Fetch bundled mihomo
         run: scripts/fetch-mihomo.sh
       - name: Fetch Sparkle
