@@ -172,7 +172,7 @@ fn menu_face() -> MenuFace {
         OperationState::Disconnecting => "正在断开…".into(),
         _ if busy => "正在处理操作…".into(),
         _ if health.ready && runtime.is_some() => {
-            let automatic = crate::ui::automatic_proxy_status(&extension, automatic_enabled);
+            let automatic = crate::runtime_labels::automatic_proxy_status(&extension, automatic_enabled);
             let scope = runtime
                 .map(|identity| {
                     if identity.mixed_lan {

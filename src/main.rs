@@ -1,6 +1,7 @@
 mod appearance;
 mod file_dialog;
 mod onboard;
+mod runtime_labels;
 mod sparkle;
 #[cfg(target_os = "macos")]
 mod tray;
