@@ -36,6 +36,30 @@ prefix = "Cargo.lock"
 name = "Packaging metadata"
 prefix = "packaging/"
 
+[[scope]]
+name = "Rust build script"
+prefix = "build.rs"
+ci_check = "build"
+build = "cargo build --quiet --bins --features sparkle"
+
+[[scope]]
+name = "Swift build scripts"
+prefix = "scripts/build-network-"
+ci_check = "build"
+build = "scripts/build-network-extension.sh && scripts/build-network-host.sh"
+
+[[scope]]
+name = "Library module dependencies"
+prefix = "scripts/check-module-cycles.py"
+ci_check = "build"
+check = "python3 scripts/check-module-cycles.py"
+
+[[scope]]
+name = "CI workflow"
+prefix = ".github/workflows/ci.yml"
+ci_check = "build"
+check = "python3 scripts/check-module-cycles.py"
+
 [[domain_check]]
 name = "Existing pure Rust checks"
 trigger_paths = ["src/**"]
