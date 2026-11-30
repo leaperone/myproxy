@@ -3968,7 +3968,7 @@ impl AppView {
                             .child(metric(
                                 theme,
                         "可用节点",
-                        &format!("{} 个可用", self.catalog.nodes.len()),
+                        &format!("{} 个", self.catalog.nodes.len()),
                             )),
             )
             .when(
@@ -4486,10 +4486,10 @@ impl AppView {
                 "订阅",
                 "添加订阅并刷新节点，之后就能在节点组里选择出口。",
             ))
-            .child(
+            .child(h_flex().child(
                 Button::new("refresh-subscriptions")
                     .label("刷新订阅并应用")
-                    .disabled(self.is_busy())
+                    .disabled(self.is_busy() || self.strategy.subscriptions.is_empty())
                     .on_click({
                         let entity = entity.clone();
                         move |_, _, app| {
@@ -4501,7 +4501,7 @@ impl AppView {
                             });
                         }
                     }),
-            )
+            ))
             .child(
                 h_flex()
                     .gap_2()
@@ -4806,7 +4806,7 @@ impl AppView {
             .min_h_0()
             .overflow_y_scroll()
             .overflow_x_hidden()
-            .gap_2()
+            .gap_4()
             .child(self.page_title(
                 cx,
                 theme,
@@ -5056,14 +5056,15 @@ impl AppView {
                                             cx.notify();
                                         });
                                     })
-                            })
-                            .child(self.inbound_mode_buttons(
-                                cx,
-                                "mixed-mode",
-                                self.strategy.mixed_mode,
-                                Self::set_mixed_mode,
-                            )),
+                            }),
                     )
+                    .child(div().text_xs().font_semibold().child("代理方式"))
+                    .child(self.inbound_mode_buttons(
+                        cx,
+                        "mixed-mode",
+                        self.strategy.mixed_mode,
+                        Self::set_mixed_mode,
+                    ))
                     .child(self.global_mode_row(
                         cx,
                         theme,
@@ -6114,7 +6115,7 @@ impl AppView {
                     theme,
                     "tailscale-toggle",
                     "内置 Tailscale",
-                    "用 myproxy 托管的 tailscaled 接入你的 tailnet，取代官方客户端。",
+                    "用 MyProxy 托管的 tailscaled 接入你的 tailnet，取代官方客户端。",
                     true,
                     self.strategy.tailscale,
                     self.is_busy(),
@@ -7176,7 +7177,7 @@ fn empty_hint_action(theme: &Theme, text: &str, action: impl IntoElement) -> imp
                     .text_color(theme.muted_foreground)
                     .child(text.to_string()),
             )
-            .child(action),
+            .child(h_flex().child(action)),
     )
 }
 
