@@ -110,8 +110,9 @@ A panic is written as an `error panic` line. The System Extension reports
 start, stop, sleep, wake, SOCKS backend and Mihomo DNS health transitions, and
 failed relays other than idle timeouts, cancels, and app-side closes (app label,
 protocol, port, and error) to the unified log. A line is `kind=backend` when the
-local Mihomo listener failed before a relay existed and `kind=destination`
-otherwise; each kind logs at
+local Mihomo listener could not be reached, its handshake timed out or closed, or
+UDP setup failed. Every other failure is `kind=destination`, including an error
+in the middle of a handshake, which can come from the remote side; each kind logs at
 most 20 lines a minute, then a count. `tailscale` lines also record when a peer that carried traffic
 moves between a direct path, a relay, and offline.
 

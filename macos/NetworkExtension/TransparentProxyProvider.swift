@@ -759,9 +759,9 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
         )
     }()
 
-    /// Failures of the local Mihomo SOCKS backend before a relay existed.
-    /// A failure after the handshake can be a remote reset that Mihomo
-    /// passed on, so it counts as the destination's.
+    /// Failures that can only be the local Mihomo SOCKS backend's. A send or
+    /// receive error during or after the handshake can be a remote reset that
+    /// Mihomo passed on, so it counts as the destination's.
     private static let backendFailurePrefixes: [String] = {
         let errors: [Error] = [
             TCPFlowRelayError.handshakeTimedOut,
