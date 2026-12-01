@@ -33,6 +33,17 @@ const LOG: &str = "tailscaled.log";
 const SOCKET_WAIT: Duration = Duration::from_secs(3);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(3);
 const PEERS_INTERVAL: Duration = Duration::from_secs(60);
+/// Go reads both spellings, so both are removed from the node's environment.
+const PROXY_ENV: [&str; 8] = [
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "all_proxy",
+    "no_proxy",
+];
 /// A node that keeps exiting is restarted at most this often.
 const RESTART_INTERVAL: Duration = Duration::from_secs(10);
 /// LocalAPI errors this soon after spawn mean the daemon is still starting.
@@ -383,6 +394,12 @@ fn peer_paths(json: &[u8]) -> Vec<PeerPath> {
         .collect()
 }
 
+fn drop_proxy_env(command: &mut Command) {
+    for name in PROXY_ENV {
+        command.env_remove(name);
+    }
+}
+
 fn query_socket(socket: &Path) -> Result<TailscaleState> {
     parse_status(&status_json(socket, false)?)
 }
@@ -444,7 +461,16 @@ impl Node {
         let log_path = dir.join(LOG);
         let _ = fs::rename(&log_path, log_path.with_extension("log.1"));
         let log_file = File::create(&log_path).context("tailscaled.log")?;
-        let mut child = Command::new(&bin)
+        // The node dials control and its relays directly. A proxy variable
+        // inherited from whatever launched the app would send them through
+        // Mixed, and in global mode through a remote node.
+        let inherited: Vec<&str> = PROXY_ENV
+            .into_iter()
+            .filter(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+            .collect();
+        let mut command = Command::new(&bin);
+        drop_proxy_env(&mut command);
+        let mut child = command
             .arg("--tun=userspace-networking")
             .arg(format!("--socks5-server=127.0.0.1:{port}"))
             .arg(format!("--statedir={}", dir.join("state").display()))
@@ -468,20 +494,14 @@ impl Node {
             std::thread::sleep(Duration::from_millis(50));
         }
         self.child = Some((child, port));
-        // tailscaled dials control and its relays through an inherited proxy,
-        // so the node's path depends on how the app itself was launched.
-        let proxy_env: Vec<&str> = ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"]
-            .into_iter()
-            .filter(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
-            .collect();
         log::info(
             "tailscale",
             format!(
-                "tailscaled started on SOCKS5 port {port} inherited_proxy_env={}",
-                if proxy_env.is_empty() {
+                "tailscaled started on SOCKS5 port {port} dropped_proxy_env={}",
+                if inherited.is_empty() {
                     "none".into()
                 } else {
-                    proxy_env.join(",")
+                    inherited.join(",")
                 }
             ),
         );
@@ -594,6 +614,32 @@ mod tests {
                 ("a".to_string(), "mac".to_string(), "direct".to_string()),
                 ("b".to_string(), "win".to_string(), "relay:sea".to_string()),
                 ("d".to_string(), "gone".to_string(), "offline".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn node_command_drops_every_proxy_variable() {
+        let mut command = Command::new("tailscaled");
+        drop_proxy_env(&mut command);
+        let mut removed: Vec<_> = command
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(name, _)| name.to_string_lossy().into_owned())
+            .collect();
+        removed.sort();
+        // Written out here on purpose: every name Go's proxy lookup reads.
+        assert_eq!(
+            removed,
+            [
+                "ALL_PROXY",
+                "HTTPS_PROXY",
+                "HTTP_PROXY",
+                "NO_PROXY",
+                "all_proxy",
+                "http_proxy",
+                "https_proxy",
+                "no_proxy",
             ]
         );
     }
