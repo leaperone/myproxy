@@ -243,7 +243,7 @@ fn format_line(level: Level, target: &str, msg: &str) -> String {
 }
 
 /// `YYYY-MM-DDTHH:MM:SSZ`. The date keeps lines from different days apart.
-fn utc_stamp(secs: u64) -> String {
+pub(crate) fn utc_stamp(secs: u64) -> String {
     let (year, month, day) = civil_from_days(secs / 86_400);
     let ts = secs % 86_400;
     format!(
@@ -268,16 +268,30 @@ fn civil_from_days(days: u64) -> (u64, u64, u64) {
     (year, month, day)
 }
 
+/// Last `limit` lines of any log, read from the end so a large file costs
+/// no more than a small one.
+pub fn tail_file(path: &Path, limit: usize) -> std::io::Result<Vec<String>> {
+    let budget = (limit as u64).saturating_mul(512).max(TAIL_BYTES);
+    tail_within(path, limit, budget)
+}
+
 fn tail_lines(path: &Path, limit: usize) -> std::io::Result<Vec<String>> {
+    tail_within(path, limit, TAIL_BYTES)
+}
+
+fn tail_within(path: &Path, limit: usize, budget: u64) -> std::io::Result<Vec<String>> {
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
-    let take = len.min(TAIL_BYTES);
+    let take = len.min(budget);
     if take == 0 {
         return Ok(Vec::new());
     }
     file.seek(SeekFrom::End(-(take as i64)))?;
-    let mut buf = String::new();
-    file.read_to_string(&mut buf)?;
+    // The seek can land inside a character, and the core's log is not ours
+    // to trust as UTF-8.
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let buf = String::from_utf8_lossy(&bytes);
     let mut lines: Vec<String> = buf.lines().map(str::to_string).collect();
     if len > take && !lines.is_empty() {
         lines.remove(0);
@@ -350,6 +364,18 @@ mod tests {
         let line = format_line(Level::Error, "ui", "one\ntwo\rthree");
         assert!(!line.contains('\n'));
         assert!(line.ends_with("Z error ui one two three"), "{line}");
+    }
+
+    #[test]
+    fn tail_file_survives_invalid_utf8() {
+        let dir = std::env::temp_dir().join(format!("myproxy-tail-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("core.log");
+        std::fs::write(&path, b"first\nbad \xff byte\nlast\n").unwrap();
+        let lines = tail_file(&path, 2).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[1], "last");
     }
 
     #[test]

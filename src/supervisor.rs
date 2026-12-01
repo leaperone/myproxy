@@ -1199,6 +1199,7 @@ impl Supervisor {
             }
             watch.last_resource_sample = Some(now);
         }
+        rotate_running_mihomo_log();
         let connections = controller::fetch_totals(mixed_port)
             .map(|totals| totals.connection_count.to_string())
             .unwrap_or_else(|_| "unknown".into());
@@ -1517,6 +1518,27 @@ impl Supervisor {
             health.last_checked_at = Some(now_millis());
         }
         watch.last = health;
+    }
+}
+
+/// The core appends through one descriptor for its whole life, so a long
+/// session is rotated by copying the file aside and truncating it in place.
+fn rotate_running_mihomo_log() {
+    let Ok(path) = paths::mihomo_log_path() else {
+        return;
+    };
+    if !fs::metadata(&path).is_ok_and(|meta| meta.len() >= MIHOMO_LOG_MAX_BYTES) {
+        return;
+    }
+    let rotated = fs::copy(&path, path.with_extension("log.1")).and_then(|_| {
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_len(0))
+    });
+    match rotated {
+        Ok(()) => log::info("supervisor", "rotated mihomo log of the running core"),
+        Err(error) => log::warn("supervisor", format!("mihomo log rotation failed: {error}")),
     }
 }
 

@@ -3,7 +3,7 @@
 //! loopback SOCKS5 server, and the Network Extension trusts the node's signing
 //! identifier, so its WireGuard UDP never enters the transparent proxy.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -33,6 +33,7 @@ const LOG: &str = "tailscaled.log";
 
 const SOCKET_WAIT: Duration = Duration::from_secs(3);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(3);
+const PEERS_INTERVAL: Duration = Duration::from_secs(60);
 /// A node that keeps exiting is restarted at most this often.
 const RESTART_INTERVAL: Duration = Duration::from_secs(10);
 /// LocalAPI errors this soon after spawn mean the daemon is still starting.
@@ -58,6 +59,7 @@ struct Node {
     login: Option<Child>,
     started: Option<Instant>,
     login_started: Option<Instant>,
+    peers_checked: Option<Instant>,
 }
 
 static NODE: Mutex<Node> = Mutex::new(Node {
@@ -66,6 +68,7 @@ static NODE: Mutex<Node> = Mutex::new(Node {
     login: None,
     started: None,
     login_started: None,
+    peers_checked: None,
 });
 // Kept apart from NODE so the UI never waits behind a spawn or a status call.
 static STATE: Mutex<TailscaleState> = Mutex::new(TailscaleState::Off);
@@ -130,6 +133,15 @@ pub fn poll() -> TailscaleState {
             return state();
         }
     };
+    if node
+        .peers_checked
+        .is_none_or(|at| at.elapsed() >= PEERS_INTERVAL)
+    {
+        node.peers_checked = Some(Instant::now());
+        if let Ok(json) = peers_json(&socket) {
+            observe_peers(&json);
+        }
+    }
     let next = match status_json(&socket).and_then(|json| {
         observe_network(&json);
         parse_status(&json)
@@ -282,6 +294,94 @@ fn observe_network(json: &[u8]) {
         }
         seen.1 = health;
     }
+}
+
+/// Last reported path of each peer that carried traffic.
+static PEER_PATHS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+
+/// Logs when a peer moves between a direct path, a relay, and offline. An idle
+/// peer has no path, so it keeps its last one and idle spells stay quiet.
+fn observe_peers(json: &[u8]) {
+    for (name, path) in peer_paths(json) {
+        let mut seen = PEER_PATHS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if seen.get(&name) != Some(&path) {
+            let from = seen.get(&name).map_or("-", String::as_str);
+            log::info("tailscale", format!("peer {name} path {from} -> {path}"));
+            seen.insert(name, path);
+        }
+    }
+}
+
+fn peer_paths(json: &[u8]) -> Vec<(String, String)> {
+    #[derive(Deserialize)]
+    struct Status {
+        #[serde(rename = "Peer", default)]
+        peers: Option<BTreeMap<String, Peer>>,
+    }
+    #[derive(Deserialize)]
+    struct Peer {
+        #[serde(rename = "HostName", default)]
+        host_name: String,
+        #[serde(rename = "Online", default)]
+        online: bool,
+        #[serde(rename = "Active", default)]
+        active: bool,
+        #[serde(rename = "CurAddr", default)]
+        cur_addr: String,
+        #[serde(rename = "Relay", default)]
+        relay: String,
+    }
+    let Ok(status) = serde_json::from_slice::<Status>(json) else {
+        return Vec::new();
+    };
+    status
+        .peers
+        .unwrap_or_default()
+        .into_values()
+        .filter_map(|peer| {
+            let path = if !peer.online {
+                "offline".to_string()
+            } else if !peer.active {
+                return None;
+            } else if !peer.cur_addr.is_empty() {
+                "direct".to_string()
+            } else {
+                format!("relay:{}", peer.relay)
+            };
+            Some((peer.host_name, path))
+        })
+        .collect()
+}
+
+/// `status --json` with peers. A reader thread drains the pipe, so a large
+/// tailnet cannot fill it and stall the CLI.
+fn peers_json(socket: &Path) -> Result<Vec<u8>> {
+    let mut child = cli(socket)
+        .args(["status", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("无法运行 tailscale status")?;
+    let mut stdout = child.stdout.take().context("tailscale status output")?;
+    let reader = std::thread::spawn(move || {
+        let mut output = Vec::new();
+        let _ = stdout.read_to_end(&mut output);
+        output
+    });
+    let deadline = Instant::now() + STATUS_TIMEOUT;
+    while child.try_wait()?.is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = reader.join();
+            bail!("tailscaled 无响应");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(reader.join().unwrap_or_default())
 }
 
 fn query_socket(socket: &Path) -> Result<TailscaleState> {
@@ -489,6 +589,24 @@ fn is_node_command(command: &str, state_dir: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_paths_skip_idle_peers_and_name_the_relay() {
+        let json = br#"{"Peer":{
+            "a":{"HostName":"mac","Online":true,"Active":true,"CurAddr":"192.168.0.7:41641","Relay":"hkg"},
+            "b":{"HostName":"win","Online":true,"Active":true,"CurAddr":"","Relay":"sea"},
+            "c":{"HostName":"idle","Online":true,"Active":false,"CurAddr":"","Relay":"hkg"},
+            "d":{"HostName":"gone","Online":false,"Active":false,"CurAddr":"","Relay":"nue"}
+        }}"#;
+        assert_eq!(
+            peer_paths(json),
+            [
+                ("mac".to_string(), "direct".to_string()),
+                ("win".to_string(), "relay:sea".to_string()),
+                ("gone".to_string(), "offline".to_string()),
+            ]
+        );
+    }
 
     #[test]
     fn status_json_maps_backend_states() {

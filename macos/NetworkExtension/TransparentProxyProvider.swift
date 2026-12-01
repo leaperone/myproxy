@@ -14,6 +14,39 @@ private let lifecycleLogger = Logger(
     category: "Lifecycle"
 )
 
+/// Caps relay failure lines. A dead backend fails every flow at once, and the
+/// first lines of a burst already name the cause.
+private final class RelayFailureLogBudget: @unchecked Sendable {
+    private static let limit = 20
+    private static let window: TimeInterval = 60
+
+    private let lock = NSLock()
+    private var windowStart = Date.distantPast
+    private var used = 0
+    private var suppressed = 0
+
+    /// Whether this failure may be logged, and how many the last window dropped.
+    func take(now: Date = Date()) -> (allowed: Bool, droppedBefore: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        var dropped = 0
+        if now.timeIntervalSince(windowStart) >= Self.window {
+            dropped = suppressed
+            windowStart = now
+            used = 0
+            suppressed = 0
+        }
+        if used < Self.limit {
+            used += 1
+            return (true, dropped)
+        }
+        suppressed += 1
+        return (false, dropped)
+    }
+}
+
+private let relayFailureLogBudget = RelayFailureLogBudget()
+
 /// Transparent application proxy entry point. The framework first sends all
 /// outbound TCP/UDP flows (except loopback) to this provider. Direct and true
 /// fail-open decisions are handed back to macOS immediately so they keep the
@@ -691,6 +724,9 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
                 activity.endedAt = nil
             }
             activities.upsert(activity)
+            if snapshot.state == .failed {
+                Self.logRelayFailure(activity)
+            }
             switch snapshot.state {
             case .connecting, .ready, .completed, .failed:
                 Self.logRelayMetrics(activities, lifecycle: snapshot.state)
@@ -698,6 +734,32 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
                 break
             }
         }
+    }
+
+    /// A failed relay is otherwise visible only in the in-memory activity
+    /// ring. The app label is the same one the relay metrics line uses; the
+    /// destination stays hashed like in `logDecision`.
+    private static func logRelayFailure(_ activity: AppRoutingActivity) {
+        let budget = relayFailureLogBudget.take()
+        if budget.droppedBefore > 0 {
+            appRoutingFlowLogger.error(
+                "relay failures not logged in the last window count=\(budget.droppedBefore, privacy: .public)"
+            )
+        }
+        guard budget.allowed else { return }
+        let app = activity.source.bundleIdentifier
+            ?? activity.source.signingIdentifier
+            ?? activity.source.executablePath.map { URL(fileURLWithPath: $0).lastPathComponent }
+            ?? "unknown"
+        let destination = activity.destination.hostname
+            ?? activity.destination.ipAddress
+            ?? "unknown"
+        let disposition = diagnosticDisposition(activity.effectiveAction)
+        let transport = activity.transportProtocol.rawValue
+        let reason = activity.relayError ?? "unknown"
+        appRoutingFlowLogger.error(
+            "relay failed protocol=\(transport, privacy: .public) app=\(app, privacy: .public) disposition=\(disposition, privacy: .public) destination=\(destination, privacy: .private(mask: .hash)) port=\(activity.destination.port, privacy: .public) error=\(reason, privacy: .public)"
+        )
     }
 
     private static func logRelayMetrics(

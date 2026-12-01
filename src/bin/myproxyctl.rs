@@ -106,6 +106,10 @@ enum Commands {
     Import {
         path: std::path::PathBuf,
     },
+    /// Write status, resource use, and log tails to one file. Omit the path to use Downloads.
+    Diag {
+        path: Option<std::path::PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -259,6 +263,7 @@ fn run(cli: Cli) -> Result<()> {
                 "rule",
                 "export",
                 "import",
+                "diag",
                 "log",
                 "monitor",
             ];
@@ -281,15 +286,7 @@ fn run(cli: Cli) -> Result<()> {
                 );
                 return Ok(());
             }
-            let text = std::fs::read_to_string(&path)?;
-            let lines: Vec<_> = text
-                .lines()
-                .rev()
-                .take(lines)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
+            let lines = myproxy::log::tail_file(&path, lines)?;
             if json {
                 println!(
                     "{}",
@@ -1058,6 +1055,27 @@ fn run(cli: Cli) -> Result<()> {
                 );
             }
         },
+        Commands::Diag { path } => {
+            let path = match path {
+                Some(path) => path,
+                None => myproxy::diag::default_path()?,
+            };
+            // A report is most useful when status itself fails, so keep going.
+            let status = match host_control::request(Request::Status) {
+                Ok(snapshot) => {
+                    let mut value = monitor_value(&snapshot);
+                    value["tailscale"] = serde_json::to_value(myproxy::tailscale::query())?;
+                    value
+                }
+                Err(error) => serde_json::json!({"error": format!("{error:#}")}),
+            };
+            myproxy::diag::write(&path, &status)?;
+            emit(
+                json,
+                serde_json::json!({"path": path.display().to_string()}),
+                format!("wrote {}", path.display()),
+            );
+        }
         Commands::Export { path } => {
             let strategy = Strategy::load()?;
             let path = match path {
@@ -1175,7 +1193,7 @@ fn emit(json: bool, value: serde_json::Value, human: impl std::fmt::Display) {
     }
 }
 
-fn emit_monitor(json: bool, snapshot: &Snapshot) {
+fn monitor_value(snapshot: &Snapshot) -> serde_json::Value {
     let runtime = snapshot.runtime.map(|identity| {
         serde_json::json!({
             "generation": identity.generation,
@@ -1183,7 +1201,7 @@ fn emit_monitor(json: bool, snapshot: &Snapshot) {
             "controller_ready": snapshot.controller_ready,
         })
     });
-    let value = serde_json::json!({
+    serde_json::json!({
         "observed_at": unix_millis(),
         "operation": snapshot.operation,
         "core_health": &snapshot.core_health,
@@ -1193,7 +1211,11 @@ fn emit_monitor(json: bool, snapshot: &Snapshot) {
         "extension_required": snapshot.extension_required,
         "app_log": paths::app_log_path().ok().map(|path| path.display().to_string()),
         "mihomo_log": paths::mihomo_log_path().ok().map(|path| path.display().to_string()),
-    });
+    })
+}
+
+fn emit_monitor(json: bool, snapshot: &Snapshot) {
+    let value = monitor_value(snapshot);
     if json {
         println!("{value}");
     } else {

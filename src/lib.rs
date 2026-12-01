@@ -4,6 +4,7 @@ pub mod compile;
 pub mod endpoints;
 pub mod gfw;
 pub mod controller;
+pub mod diag;
 pub mod host_control;
 pub mod instance;
 pub mod log;
