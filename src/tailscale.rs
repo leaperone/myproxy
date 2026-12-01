@@ -622,14 +622,26 @@ mod tests {
     fn node_command_drops_every_proxy_variable() {
         let mut command = Command::new("tailscaled");
         drop_proxy_env(&mut command);
-        let removed: Vec<_> = command
+        let mut removed: Vec<_> = command
             .get_envs()
             .filter(|(_, value)| value.is_none())
             .map(|(name, _)| name.to_string_lossy().into_owned())
             .collect();
-        for name in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "all_proxy"] {
-            assert!(removed.iter().any(|removed| removed == name), "{name} kept");
-        }
+        removed.sort();
+        // Written out here on purpose: every name Go's proxy lookup reads.
+        assert_eq!(
+            removed,
+            [
+                "ALL_PROXY",
+                "HTTPS_PROXY",
+                "HTTP_PROXY",
+                "NO_PROXY",
+                "all_proxy",
+                "http_proxy",
+                "https_proxy",
+                "no_proxy",
+            ]
+        );
     }
 
     #[test]

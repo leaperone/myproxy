@@ -105,7 +105,8 @@ Application log lines start with a UTC stamp such as `2026-12-01T02:24:00Z`.
 While connected, the app writes one `metrics` line a minute with the connection
 count and the memory and CPU of the app, the core, the Tailscale node, and the
 System Extension. `tailscale` lines record why the node failed, each home relay
-move, health warnings, and which inherited proxy variables were dropped when tailscaled started.
+move, health warnings, and which inherited proxy variables were dropped when
+tailscaled started.
 A panic is written as an `error panic` line. The System Extension reports
 start, stop, sleep, wake, SOCKS backend and Mihomo DNS health transitions, and
 failed relays other than idle timeouts, cancels, and app-side closes (app label,
