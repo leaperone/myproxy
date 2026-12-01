@@ -123,7 +123,10 @@ fn install_app_menu(cx: &mut App) {
     cx.on_action(|_: &CheckForUpdates, _cx| sparkle::check());
     cx.on_action(|_: &CloseWindow, cx| close_window(cx));
     cx.on_action(|_: &Quit, cx| quit_app(cx));
-    cx.bind_keys([KeyBinding::new("cmd-w", CloseWindow, None)]);
+    cx.bind_keys([
+        KeyBinding::new("cmd-w", CloseWindow, None),
+        KeyBinding::new("cmd-q", Quit, None),
+    ]);
     cx.set_menus([Menu::new("MyProxy").items([
         MenuItem::action("About MyProxy", About),
         MenuItem::action("Check for Updates…", CheckForUpdates).disabled(!sparkle::available()),
@@ -151,6 +154,12 @@ pub(crate) fn show_about() {
 }
 
 pub(crate) fn quit_app(cx: &mut App) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // A repeated cmd-q would time out behind the first shutdown and report a false failure.
+    static QUITTING: AtomicBool = AtomicBool::new(false);
+    if QUITTING.swap(true, Ordering::SeqCst) {
+        return;
+    }
     cx.spawn(async move |cx| {
         let result = cx
             .background_executor()
@@ -159,6 +168,7 @@ pub(crate) fn quit_app(cx: &mut App) {
         cx.update(|cx| match result {
             Ok(()) => cx.quit(),
             Err(err) => {
+                QUITTING.store(false, Ordering::SeqCst);
                 myproxy::log::error("main", format!("shutdown failed: {err:#}"));
                 show_main_window(cx);
                 if let Some(handle) = cx.windows().first() {
@@ -187,6 +197,8 @@ fn close_window(cx: &mut App) {
 pub(crate) fn show_main_window(cx: &mut App) {
     #[cfg(target_os = "macos")]
     set_accessory(false);
+    // A tray click or reopen does not make the app frontmost, so its window never gets key events.
+    cx.activate(true);
     let handles = cx.windows();
     if handles.is_empty() {
         open_main_window(cx);
