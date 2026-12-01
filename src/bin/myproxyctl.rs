@@ -1062,7 +1062,10 @@ fn run(cli: Cli) -> Result<()> {
             };
             // A report is most useful when status itself fails, so keep going.
             let mut flows = Vec::new();
-            let status = match host_control::request(Request::Diagnose) {
+            // An app from before this request rejects it; plain status still works.
+            let status = match host_control::request(Request::Diagnose)
+                .or_else(|_| host_control::request(Request::Status))
+            {
                 Ok(mut snapshot) => {
                     flows = std::mem::take(&mut snapshot.recent_flows);
                     let mut value = monitor_value(&snapshot);

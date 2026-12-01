@@ -169,7 +169,7 @@ fn execute(request: Request) -> Result<Snapshot> {
     };
     let mut snapshot = snapshot(&supervisor, core_health, extension);
     snapshot.catalog = catalog;
-    if matches!(request, Request::Diagnose) {
+    if matches!(request, Request::Diagnose) && strategy.system_extension {
         snapshot.recent_flows = network_extension::recent_flows();
     }
     if !request.reads_only()

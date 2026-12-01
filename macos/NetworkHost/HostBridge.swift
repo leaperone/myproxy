@@ -461,19 +461,26 @@ private actor HostController {
         return HostActivityProcessBatch(response.activityBatch)
     }
 
-    /// The newest flows as formatted lines. The provider pages oldest first,
-    /// so this walks its bounded ring and keeps the tail.
+    /// The most recently updated flows as formatted lines. The provider pages
+    /// by update order, oldest first, so this walks its bounded ring and keeps
+    /// the tail. A flow updated between two pages appears in both; its later
+    /// state wins.
     func recentFlows(limit: Int) async throws -> [String] {
         var cursor: UInt64 = 0
-        var activities: [AppRoutingActivity] = []
+        var latest: [UUID: AppRoutingActivity] = [:]
         for _ in 0..<8 {
             let response = try await transparentProxy.fetchActivity(cursor: cursor, limit: 500)
             guard let batch = response.activityBatch else { break }
-            activities.append(contentsOf: batch.activities)
+            for activity in batch.activities {
+                latest[activity.flowIdentifier] = activity
+            }
             cursor = batch.nextCursor
             if !batch.hasMore { break }
         }
-        return activities.suffix(limit).map(HostActivityProcessBatch.flowLine)
+        return latest.values
+            .sorted { $0.sequence < $1.sequence }
+            .suffix(limit)
+            .map(HostActivityProcessBatch.flowLine)
     }
 
     func refreshStatus(operation: UInt64, observation: UUID) async {
@@ -1091,11 +1098,14 @@ public func myproxy_ne_recent_flows(_ limit: UInt32) -> UnsafeMutablePointer<CCh
         semaphore.signal()
     }
     // A report can wait longer than the connections page does.
-    let waited = semaphore.wait(timeout: .now() + 3)
-    let value = boxed.close()
-    guard waited == .success,
-          let lines = value,
-          let data = try? JSONEncoder().encode(lines),
+    let waited = semaphore.wait(timeout: .now() + 5)
+    // An empty list would read as "no connections", so say what happened.
+    let lines = boxed.close() ?? [
+        waited == .success
+            ? "unavailable: the system extension could not be asked"
+            : "unavailable: the system extension did not answer in time"
+    ]
+    guard let data = try? JSONEncoder().encode(lines),
           let json = String(data: data, encoding: .utf8) else {
         return duplicateString("[]")
     }

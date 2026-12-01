@@ -35,5 +35,5 @@ jobs:
       - name: Build
         run: cargo build --bins --features sparkle
       - name: Test
-        # An isolated data directory keeps the runner's state out of the tests. The two skipped cases fetch a remote list.
+        # The same cases the preflight domain check runs.
         run: MYPROXY_DATA_DIR="$(mktemp -d)" cargo test --lib -- --skip network_extension::tests::gfw_via_requests_group_and_keeps_prefix --skip compile::tests::gfwlist_runtime_passes_mihomo_test

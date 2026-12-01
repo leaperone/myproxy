@@ -80,9 +80,12 @@ fn render(status: &serde_json::Value, flows: &[String], extension: &str) -> Resu
 
     // Mihomo attributes every relayed connection to the extension, so this
     // is the only place that names the app behind one.
-    section(&mut out, "recent connections seen by the system extension, newest last");
+    section(
+        &mut out,
+        "recent connections seen by the system extension, most recently updated last",
+    );
     if flows.is_empty() {
-        let _ = writeln!(out, "none reported; needs the signed app with the system extension on");
+        let _ = writeln!(out, "none reported; this needs the signed app with the system extension on");
     }
     for line in flows {
         let _ = writeln!(out, "{line}");
@@ -149,6 +152,9 @@ fn extension_log() -> String {
         Ok(output) => {
             let text = String::from_utf8_lossy(&output);
             let lines: Vec<&str> = text.lines().collect();
+            if lines.is_empty() {
+                return "no entries; `log show` printed nothing".into();
+            }
             let start = lines.len().saturating_sub(EXTENSION_LINES);
             lines[start..].join("\n")
         }

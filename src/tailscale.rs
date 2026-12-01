@@ -138,7 +138,8 @@ pub fn poll() -> TailscaleState {
     if peers_due {
         node.peers_checked = Some(Instant::now());
     }
-    let in_grace = node.started.is_some_and(|at| at.elapsed() < STARTUP_GRACE);
+    let started = node.started;
+    let in_grace = started.is_some_and(|at| at.elapsed() < STARTUP_GRACE);
     // The CLI calls can take seconds. A connect or disconnect must not wait
     // for the node lock behind them.
     drop(node);
@@ -158,8 +159,9 @@ pub fn poll() -> TailscaleState {
         },
     };
     let mut node = self::node();
-    if node.port != Some(port) {
-        // Stopped or moved while unlocked; that caller already set the state.
+    if node.port != Some(port) || node.started != started {
+        // Stopped, moved, or restarted while unlocked. That caller already
+        // set the state, and this result describes the previous node.
         return state();
     }
     if next == (TailscaleState::NeedsLogin { url: None })

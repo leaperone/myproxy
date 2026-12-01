@@ -9,6 +9,9 @@ enum TCPFlowRelayError: Error, LocalizedError, Sendable {
     case handshakeTimedOut
     case idleTimedOut
     case upstreamClosedDuringHandshake
+    /// The loopback listener could not be reached at all. Unlike
+    /// `upstreamFailed`, this never follows a remote reset.
+    case listenerUnreachable(String)
     case upstreamFailed(String)
     case flowOpenFailed(String)
     case flowReadFailed(String)
@@ -26,6 +29,8 @@ enum TCPFlowRelayError: Error, LocalizedError, Sendable {
             "The TCP relay exceeded its idle timeout."
         case .upstreamClosedDuringHandshake:
             "The local mihomo SOCKS5 listener closed during handshake."
+        case let .listenerUnreachable(message):
+            "The local mihomo SOCKS5 listener could not be reached: \(message)"
         case let .upstreamFailed(message):
             "The local mihomo SOCKS5 connection failed: \(message)"
         case let .flowOpenFailed(message):
@@ -155,9 +160,9 @@ final class TCPFlowRelay: @unchecked Sendable {
         case let .waiting(error):
             // The SOCKS endpoint is always loopback, so waiting means the
             // listener is gone; no path change will make it ready.
-            finish(error: TCPFlowRelayError.upstreamFailed(error.localizedDescription))
+            finish(error: connectionFailure(error))
         case let .failed(error):
-            finish(error: TCPFlowRelayError.upstreamFailed(error.localizedDescription))
+            finish(error: connectionFailure(error))
         case .cancelled:
             finish(error: nil)
         default:
@@ -171,6 +176,14 @@ final class TCPFlowRelay: @unchecked Sendable {
         }
         handshakeTimeout = work
         queue.asyncAfter(deadline: .now() + .seconds(10), execute: work)
+    }
+
+    /// Before the connection was ever ready, a failure is the listener's.
+    /// Later it can be a remote reset that Mihomo passed on.
+    private func connectionFailure(_ error: NWError) -> TCPFlowRelayError {
+        handshakeStarted
+            ? .upstreamFailed(error.localizedDescription)
+            : .listenerUnreachable(error.localizedDescription)
     }
 
     private func beginSOCKSHandshake() {
