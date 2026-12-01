@@ -14,6 +14,39 @@ private let lifecycleLogger = Logger(
     category: "Lifecycle"
 )
 
+/// Caps relay failure lines. A dead backend fails every flow at once, and the
+/// first lines of a burst already name the cause.
+private final class RelayFailureLogBudget: @unchecked Sendable {
+    private static let limit = 20
+    private static let window: TimeInterval = 60
+
+    private let lock = NSLock()
+    private var windowStart = Date.distantPast
+    private var used = 0
+    private var suppressed = 0
+
+    /// Whether this failure may be logged, and how many the last window dropped.
+    func take(now: Date = Date()) -> (allowed: Bool, droppedBefore: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        var dropped = 0
+        if now.timeIntervalSince(windowStart) >= Self.window {
+            dropped = suppressed
+            windowStart = now
+            used = 0
+            suppressed = 0
+        }
+        if used < Self.limit {
+            used += 1
+            return (true, dropped)
+        }
+        suppressed += 1
+        return (false, dropped)
+    }
+}
+
+private let relayFailureLogBudget = RelayFailureLogBudget()
+
 /// Transparent application proxy entry point. The framework first sends all
 /// outbound TCP/UDP flows (except loopback) to this provider. Direct and true
 /// fail-open decisions are handed back to macOS immediately so they keep the
@@ -691,6 +724,9 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
                 activity.endedAt = nil
             }
             activities.upsert(activity)
+            if snapshot.state == .failed {
+                Self.logRelayFailure(activity)
+            }
             switch snapshot.state {
             case .connecting, .ready, .completed, .failed:
                 Self.logRelayMetrics(activities, lifecycle: snapshot.state)
@@ -698,6 +734,59 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
                 break
             }
         }
+    }
+
+    /// Ends that every healthy session produces: an idle timeout, a cancel
+    /// on sleep or stop, and the app closing its side. They report `.failed`
+    /// too, and would use up the budget before a real backend failure.
+    private static let routineRelayEnds: (exact: Set<String>, prefixes: [String]) = {
+        let exact: [Error] = [
+            TCPFlowRelayError.cancelled, TCPFlowRelayError.idleTimedOut,
+            DirectTCPFlowRelayError.cancelled, DirectTCPFlowRelayError.idleTimedOut,
+            UDPFlowSessionError.cancelled, UDPFlowSessionError.idleTimedOut,
+        ]
+        let prefixes: [Error] = [
+            TCPFlowRelayError.flowReadFailed(""), TCPFlowRelayError.flowWriteFailed(""),
+            DirectTCPFlowRelayError.flowReadFailed(""), DirectTCPFlowRelayError.flowWriteFailed(""),
+            UDPFlowSessionError.flowReadFailed(""), UDPFlowSessionError.flowWriteFailed(""),
+        ]
+        return (
+            Set(exact.map(\.localizedDescription)),
+            prefixes.map(\.localizedDescription)
+        )
+    }()
+
+    private static func isRoutineRelayEnd(_ reason: String) -> Bool {
+        routineRelayEnds.exact.contains(reason)
+            || routineRelayEnds.prefixes.contains { reason.hasPrefix($0) }
+    }
+
+    /// A failed relay is otherwise visible only in the in-memory activity
+    /// ring. The app label is public on purpose: a failure that cannot be
+    /// tied to an app is of little use. The destination stays hashed like in
+    /// `logDecision`.
+    private static func logRelayFailure(_ activity: AppRoutingActivity) {
+        let reason = activity.relayError ?? "unknown"
+        guard !isRoutineRelayEnd(reason) else { return }
+        let budget = relayFailureLogBudget.take()
+        if budget.droppedBefore > 0 {
+            appRoutingFlowLogger.error(
+                "relay failures over the limit were not logged count=\(budget.droppedBefore, privacy: .public)"
+            )
+        }
+        guard budget.allowed else { return }
+        let app = activity.source.bundleIdentifier
+            ?? activity.source.signingIdentifier
+            ?? activity.source.executablePath.map { URL(fileURLWithPath: $0).lastPathComponent }
+            ?? "unknown"
+        let destination = activity.destination.hostname
+            ?? activity.destination.ipAddress
+            ?? "unknown"
+        let disposition = diagnosticDisposition(activity.effectiveAction)
+        let transport = activity.transportProtocol.rawValue
+        appRoutingFlowLogger.error(
+            "relay failed protocol=\(transport, privacy: .public) app=\(app, privacy: .public) disposition=\(disposition, privacy: .public) destination=\(destination, privacy: .private(mask: .hash)) port=\(activity.destination.port, privacy: .public) error=\(reason, privacy: .public)"
+        )
     }
 
     private static func logRelayMetrics(
