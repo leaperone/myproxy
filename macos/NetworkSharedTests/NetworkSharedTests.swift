@@ -90,12 +90,17 @@ private func flowSource(
     )
 }
 
-private func engine(rules: [CaptureRule], capturePrivateNetworks: Bool = false) throws -> CaptureRuleEngine {
+private func engine(
+    rules: [CaptureRule],
+    capturePrivateNetworks: Bool = false,
+    tailnet: Bool = false
+) throws -> CaptureRuleEngine {
     try CaptureRuleEngine(
         snapshot: CaptureConfigurationSnapshot(
             revision: 1,
             rules: rules,
-            capturePrivateNetworks: capturePrivateNetworks
+            capturePrivateNetworks: capturePrivateNetworks,
+            tailnet: tailnet
         )
     )
 }
@@ -112,6 +117,15 @@ private func context(
 struct NetworkSharedTests {
     static func main() {
         var run = TestRun()
+        run.test("provider status request retains its versioned wire shape") {
+            let data = try JSONEncoder().encode(ProviderControlRequest(command: .dnsStatus))
+            let json = try JSONSerialization.jsonObject(with: data) as? NSDictionary
+            try expectEqual(json, ["command": "dnsStatus", "protocolVersion": 3] as NSDictionary, "request")
+            let previous = Data(#"{"command":"activity","protocolVersion":2,"activityLimit":4}"#.utf8)
+            let decoded = try JSONDecoder().decode(ProviderControlRequest.self, from: previous)
+            try expectEqual(decoded.protocolVersion, 2, "preserve sender version for validation")
+            try expectEqual(decoded.activityLimit, 4, "activity limit")
+        }
 
         run.test("socks5_encode_greeting_no_auth") {
             let data = try SOCKS5Codec.encodeGreeting(methods: [.noAuthenticationRequired])
@@ -280,6 +294,27 @@ struct NetworkSharedTests {
             try expectEqual(missed.cause, .defaultDirect, "exact app miss")
         }
 
+        run.test("bilibili_live_cdn_direct_precedes_application_proxy") {
+            let bilibili = try BuiltInDirectCaptureRules.bilibiliLiveCDN()
+            let appProxy = try CaptureRule(
+                id: "dia-default",
+                priority: 1,
+                sources: [
+                    .applicationIdentifierPattern(
+                        try ApplicationIdentifierPatternMatcher(pattern: "company.thebrowser.dia")
+                    )
+                ],
+                action: .mihomo(.group("Default")),
+                unavailableFallback: .profileRules
+            )
+            let source = flowSource(bundleIdentifier: "company.thebrowser.dia")
+            let cdn = try FlowDestination(hostname: "d1--ov-gotcha207b.bilivideo.com", port: 443)
+            let other = try FlowDestination(hostname: "example.com", port: 443)
+            let capture = try engine(rules: [bilibili, appProxy])
+            try expectEqual(capture.evaluate(context(source: source, destination: cdn)).action, .direct, "Bilibili CDN route")
+            try expectEqual(capture.evaluate(context(source: source, destination: other)).action, .mihomo(.group("Default")), "other Dia route")
+        }
+
         run.test("capture_name_wildcard_matches_electron_helper") {
             let rule = try CaptureRule(
                 id: "t3-helper",
@@ -343,6 +378,37 @@ struct NetworkSharedTests {
                 )
             )
             try expectEqual(miss.cause, .defaultDirect, "bundle miss")
+        }
+
+        run.test("capture_host_patterns_loose_and_general") {
+            let loose = try CaptureRule(
+                id: "loose",
+                priority: 10,
+                destinations: [.hostPattern(try HostPatternMatcher(pattern: "*GitHub.com"))],
+                action: .reject
+            )
+            let general = try CaptureRule(
+                id: "general",
+                priority: 20,
+                destinations: [.hostPattern(try HostPatternMatcher(pattern: "api.*.example?com"))],
+                action: .reject
+            )
+            let engine = try engine(rules: [loose, general])
+            func cause(_ host: String) throws -> RuleDecisionCause {
+                engine.evaluate(context(
+                    source: flowSource(),
+                    destination: try FlowDestination(hostname: host, port: 443)
+                )).cause
+            }
+            try expectEqual(try cause("Raw.GITHUB.com."), .matchedRule("loose"), "loose suffix")
+            try expectEqual(try cause("notgithub.com"), .matchedRule("loose"), "loose is not label-bound")
+            try expectEqual(try cause("api.v2.example-com"), .matchedRule("general"), "general wildcard")
+            try expectEqual(try cause("github.org"), .defaultDirect, "pattern miss")
+            try expectEqual(
+                try HostPatternMatcher(pattern: "*a.com"),
+                try HostPatternMatcher(pattern: " *A.COM "),
+                "pattern equality follows normalized text"
+            )
         }
 
         run.test("capture_domain_exact_vs_suffix") {
@@ -545,6 +611,138 @@ struct NetworkSharedTests {
             )
         }
 
+        run.test("tailscale_ula_skips_private_bypass_only_with_tailnet") {
+            let ula = try IPAddress("fd7a:115c:a1e0::1")
+            let neighbour = try IPAddress("fd7a:115c:a1e1::1")
+            try expect(ula.isTailnetULA, "tailnet ULA")
+            try expect(!neighbour.isTailnetULA, "neighbouring /48")
+            let rules = [try CaptureRule(
+                id: "all",
+                priority: 0,
+                destinations: [.network(try IPNetwork("fc00::/7"))],
+                action: .reject
+            )]
+            let peer = try FlowDestination(ipAddress: try IPAddress("fd7a:115c:a1e0::1"), port: 22)
+            let lan = try FlowDestination(ipAddress: try IPAddress("fd00::1"), port: 22)
+            try expectEqual(
+                try engine(rules: rules).evaluate(context(source: flowSource(), destination: peer)).cause,
+                .builtInBypass(.privateNetwork),
+                "tailnet ULA stays private without the embedded node"
+            )
+            let tailnet = try engine(rules: rules, tailnet: true)
+            try expectEqual(
+                tailnet.evaluate(context(source: flowSource(), destination: peer)).cause,
+                .matchedRule("all"),
+                "tailnet ULA reaches rules with the embedded node"
+            )
+            try expectEqual(
+                tailnet.evaluate(context(source: flowSource(), destination: lan)).cause,
+                .builtInBypass(.privateNetwork),
+                "other ULA stays private"
+            )
+        }
+
+        run.test("tailscaled_is_a_trusted_myproxy_component") {
+            let policy = TrustedMyproxyComponentPolicy()
+            try expect(
+                policy.contains(metadataSigningIdentifier: "local.harry.myproxy.tailscaled"),
+                "kernel metadata identifier"
+            )
+            try expect(
+                !policy.contains(metadataSigningIdentifier: "local.harry.myproxy.tailscale-cli"),
+                "the CLI only talks to the local socket"
+            )
+            func resolved(team: String) throws -> ProcessIdentityResolution {
+                .resolved(ResolvedProcessIdentity(
+                    auditToken: try SourceAppAuditToken(emptyAuditToken()),
+                    processIdentifier: 4242,
+                    processVersion: 1,
+                    effectiveUserID: 501,
+                    auditUserID: 501,
+                    executablePath: "/Applications/myproxy.app/Contents/MacOS/tailscaled",
+                    codeSigning: .signed(SignedCodeIdentity(
+                        signingIdentifier: "local.harry.myproxy.tailscaled",
+                        teamIdentifier: team,
+                        designatedRequirement: "identifier \"local.harry.myproxy.tailscaled\"",
+                        codeDirectoryHash: nil,
+                        securedBundleIdentifier: nil,
+                        mainExecutablePath: nil,
+                        isApplePlatformCode: false
+                    ))
+                ))
+            }
+            let ours = try resolved(team: TrustedMyproxyComponentPolicy.teamIdentifier)
+            let foreign = try resolved(team: "OTHERTEAM1")
+            try expect(policy.contains(ours), "signed by the myproxy team")
+            try expect(!policy.contains(foreign), "another team")
+        }
+
+        run.test("tailnet_rule_precedes_a_user_direct_rule") {
+            let userDirect = try CaptureRule(
+                id: "dest-0",
+                priority: 2,
+                destinations: [
+                    .network(try IPNetwork("100.64.0.0/10")),
+                    .network(try IPNetwork("fd7a:115c:a1e0::/48")),
+                    .host(try HostMatcher(kind: .suffix, value: "ts.net")),
+                ],
+                action: .direct
+            )
+            let rules = try engine(
+                rules: BuiltInTailnetCaptureRule.rules(priority: 0) + [userDirect],
+                tailnet: true
+            )
+            for destination in [
+                try FlowDestination(ipAddress: try IPAddress("100.101.102.103"), port: 22),
+                try FlowDestination(ipAddress: try IPAddress("fd7a:115c:a1e0::9"), port: 22),
+                try FlowDestination(hostname: "nas.tail1234.ts.net", port: 443),
+                try FlowDestination(ipAddress: try IPAddress("100.100.100.100"), port: 53),
+            ] {
+                let decision = rules.evaluate(context(source: flowSource(), destination: destination))
+                try expectEqual(decision.action, .mihomo(.profileRules), "tailnet action")
+                try expectEqual(
+                    decision.cause,
+                    .matchedRule("builtin-tailnet-profile-rules"),
+                    "tailnet cause"
+                )
+            }
+            let lan = rules.evaluate(context(
+                source: flowSource(),
+                destination: try FlowDestination(ipAddress: try IPAddress("fd00::1"), port: 22)
+            ))
+            try expectEqual(lan.cause, .builtInBypass(.privateNetwork), "other ULA stays native")
+        }
+
+        run.test("tailnet_name_lookup_stays_with_the_dns_provider") {
+            let rules = try engine(rules: BuiltInTailnetCaptureRule.rules(priority: 0))
+            // A system-resolver lookup reaches the transparent proxy as
+            // `<name>:53`; DIRECT leaves it to the DNS provider's fake-ip answer.
+            for transportProtocol in [TransportProtocol.udp, .tcp] {
+                let lookup = rules.evaluate(context(
+                    source: flowSource(),
+                    destination: try FlowDestination(hostname: "nas.tail1234.ts.net", port: 53),
+                    transportProtocol: transportProtocol
+                ))
+                try expectEqual(lookup.action, .direct, "lookup action")
+                try expectEqual(
+                    lookup.cause,
+                    .matchedRule("builtin-tailnet-dns-direct"),
+                    "lookup cause"
+                )
+            }
+            // A port 53 connection to the name's fake-ip still reaches Mihomo.
+            let fakeIP = rules.evaluate(context(
+                source: flowSource(),
+                destination: try FlowDestination(
+                    hostname: "nas.tail1234.ts.net",
+                    ipAddress: try IPAddress("198.18.0.17"),
+                    port: 53
+                ),
+                transportProtocol: .udp
+            ))
+            try expectEqual(fakeIP.action, .mihomo(.profileRules), "fake-ip action")
+        }
+
         run.test("capture_rule_carries_profile_rules_fallback") {
             let rule = try CaptureRule(
                 id: "group-pin",
@@ -594,6 +792,49 @@ struct NetworkSharedTests {
                 )
             )
             try expectEqual(real.action, .direct, "real address stays direct")
+        }
+
+        run.test("bare_fake_ip_precedes_application_proxy") {
+            let appProxy = try CaptureRule(
+                id: "dia-default",
+                priority: 0,
+                sources: [
+                    .applicationIdentifierPattern(
+                        try ApplicationIdentifierPatternMatcher(pattern: "company.thebrowser.dia")
+                    )
+                ],
+                action: .mihomo(.group("Default")),
+                unavailableFallback: .profileRules
+            )
+            let decision = try engine(rules: [appProxy]).evaluate(
+                context(
+                    source: flowSource(bundleIdentifier: "company.thebrowser.dia"),
+                    destination: try FlowDestination(
+                        ipAddress: try IPAddress("198.18.0.4"),
+                        port: 443
+                    )
+                )
+            )
+            try expectEqual(decision.action, .mihomo(.profileRules), "bare fake-ip route")
+            try expectEqual(decision.cause, .matchedRule("builtin-fake-ip-profile-rules"), "bare fake-ip cause")
+        }
+
+        run.test("trusted_component_bypasses_bare_fake_ip") {
+            let decision = try engine(rules: []).evaluate(
+                context(
+                    source: flowSource(isTrustedMyproxyComponent: true),
+                    destination: try FlowDestination(
+                        ipAddress: try IPAddress("198.18.0.4"),
+                        port: 53
+                    )
+                )
+            )
+            try expectEqual(decision.action, .direct, "trusted fake-ip route")
+            try expectEqual(
+                decision.cause,
+                .builtInBypass(.trustedmyproxyComponent),
+                "trusted fake-ip cause"
+            )
         }
 
         func dnsQuery(_ labels: [String]) -> Data {
@@ -704,6 +945,41 @@ struct NetworkSharedTests {
                 DNSRelayRoute.directLocalResolver.target(for: lanName, resolvers: [cloudflare]),
                 cloudflare,
                 "name endpoint dials a resolver address"
+            )
+        }
+
+        run.test("network_relay_limits_leave_capacity_above_previous_guard") {
+            try expect(
+                NetworkRelayLimits.defaultMaximumActiveRelays >= 4_096,
+                "default relay capacity must be at least 4096"
+            )
+            try expect(
+                NetworkRelayLimits.maximumActiveRelays > 0,
+                "configured relay capacity must be positive"
+            )
+            try expectEqual(
+                NetworkRelayLimits.estimatedFileDescriptorsPerRelay,
+                2,
+                "descriptor estimate"
+            )
+            try expectEqual(
+                NetworkRelayLimits.estimatedRelayKinds,
+                2,
+                "TCP and UDP relay kinds share the descriptor budget"
+            )
+            try expectEqual(
+                NetworkRelayLimits.maximumActiveUDPConversations,
+                1_024,
+                "UDP conversation limit"
+            )
+            try expectEqual(
+                NetworkRelayLimits.estimatedFileDescriptorsPerUDPConversation,
+                2,
+                "UDP conversation descriptor estimate"
+            )
+            try expect(
+                NetworkRelayLimits.tcpIdleTimeoutSeconds > NetworkRelayLimits.udpIdleTimeoutSeconds,
+                "TCP idle timeout keeps normal long-lived streams usable"
             )
         }
 

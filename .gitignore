@@ -24,6 +24,9 @@
 # Fetched mihomo binary (GPL-3.0); fetch with scripts/fetch-mihomo.sh
 /resources/mihomo/mihomo
 
+# Built tailscaled + tailscale CLI (BSD-3-Clause); build with scripts/fetch-tailscale.sh
+/resources/tailscale/
+
 # Fetched Sparkle.framework + tools; fetch with scripts/fetch-sparkle.sh
 /resources/sparkle/
 

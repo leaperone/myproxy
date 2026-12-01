@@ -14,7 +14,22 @@ pub const DEFAULT_EXCLUDE: &str = r"(?i)(流量|剩余|到期|官网|重置|过�
 
 pub const DEFAULT_MIXED_PORT: u16 = 7890;
 
-pub const STRATEGY_SCHEMA: u32 = 7;
+pub const STRATEGY_SCHEMA: u32 = 9;
+
+pub const NODE_DISPLAY_SEP: &str = " · ";
+
+/// Catalog / pin display name: `"{subscription} · {original}"`.
+pub fn node_display_name(subscription: &str, original: &str) -> String {
+    format!("{subscription}{NODE_DISPLAY_SEP}{original}")
+}
+
+pub fn node_display_prefix(subscription: &str) -> String {
+    format!("{subscription}{NODE_DISPLAY_SEP}")
+}
+
+pub fn strip_node_display_prefix<'a>(raw: &'a str, subscription: &str) -> Option<&'a str> {
+    raw.strip_prefix(&node_display_prefix(subscription))
+}
 
 pub const TELEGRAM_GROUP: &str = "Telegram";
 
@@ -157,6 +172,7 @@ fn telegram_rule_set() -> RuleSet {
         id: Uuid::new_v4().to_string(),
         name: TELEGRAM_GROUP.into(),
         via: TELEGRAM_GROUP.into(),
+        dns_ipv4_only: false,
         matchers: telegram_matchers(),
     }
 }
@@ -186,6 +202,14 @@ pub struct Strategy {
     /// When true, point macOS system HTTP/HTTPS/SOCKS at Mixed while connected.
     #[serde(default)]
     pub system_proxy: bool,
+    /// When true, the Mixed listener accepts LAN clients. Controller, DNS, and
+    /// System Extension SOCKS listeners stay on loopback.
+    #[serde(default)]
+    pub mixed_lan: bool,
+    /// When true, run the bundled tailscaled in userspace mode and route tailnet
+    /// destinations through its loopback SOCKS5 server.
+    #[serde(default)]
+    pub tailscale: bool,
     /// How Mixed inbound traffic is routed. Independent of `extension_mode`.
     #[serde(default)]
     pub mixed_mode: InboundMode,
@@ -410,6 +434,9 @@ pub struct RuleSet {
     pub id: String,
     pub name: String,
     pub via: String,
+    /// When true, domain/suffix matchers use real IPv4-only DNS answers.
+    #[serde(default)]
+    pub dns_ipv4_only: bool,
     #[serde(default)]
     pub matchers: Vec<Matcher>,
 }
@@ -426,6 +453,8 @@ impl Default for Strategy {
             system_extension: false,
             lan_capture: false,
             system_proxy: false,
+            mixed_lan: false,
+            tailscale: false,
             mixed_mode: InboundMode::Rule,
             extension_mode: InboundMode::Rule,
             global_selected: String::new(),
@@ -444,6 +473,66 @@ impl Default for Strategy {
             rules: Vec::new(),
         }
     }
+}
+
+pub fn via_target(via: &str, strategy: &Strategy) -> String {
+    let via = via.trim();
+    if let Some(group) = crate::gfw::gfw_group(via) {
+        return via_target(group, strategy);
+    }
+    match via.to_ascii_lowercase().as_str() {
+        "direct" => "DIRECT".into(),
+        "reject" => "REJECT".into(),
+        _ => {
+            if let Some(name) = via.strip_prefix("node:") {
+                name.to_string()
+            } else if let Some(name) = via.strip_prefix("group:") {
+                resolve_group_target(name, strategy)
+            } else {
+                resolve_group_target(via, strategy)
+            }
+        }
+    }
+}
+
+fn resolve_group_target(via: &str, strategy: &Strategy) -> String {
+    if let Some(group) = strategy.resolve_group_reference(via) {
+        return group.name.clone();
+    }
+    if default_group_alias(via) {
+        return strategy.default_group_name().to_string();
+    }
+    via.to_string()
+}
+
+pub fn unmatched_target(strategy: &Strategy) -> String {
+    match strategy.routing_profile {
+        RoutingProfile::Allowlist | RoutingProfile::Gfwlist => "DIRECT".into(),
+        RoutingProfile::Group | RoutingProfile::Chinadirect => {
+            let via = strategy.unmatched_via.trim();
+            if via.is_empty() || via.eq_ignore_ascii_case("direct") {
+                if strategy.routing_profile == RoutingProfile::Chinadirect {
+                    default_group(strategy).to_string()
+                } else {
+                    "DIRECT".into()
+                }
+            } else {
+                via_target(via, strategy)
+            }
+        }
+    }
+}
+
+pub fn unmatched_is_direct(strategy: &Strategy) -> bool {
+    unmatched_target(strategy).eq_ignore_ascii_case("DIRECT")
+}
+
+pub fn default_group(strategy: &Strategy) -> &str {
+    strategy.default_group_name()
+}
+
+fn default_group_alias(name: &str) -> bool {
+    name.eq_ignore_ascii_case("default") || name.eq_ignore_ascii_case("proxy")
 }
 
 impl Strategy {
@@ -617,22 +706,28 @@ impl Strategy {
 
     /// Validate persisted intent without fetching subscriptions or touching the running core.
     pub fn validate(&self) -> Result<()> {
-        let controller = self
-            .mixed_port
-            .checked_add(107)
-            .filter(|_| self.mixed_port != 0)
-            .context("mixed port must be between 1 and 65428")?;
+        use crate::endpoints::{
+            controller_port, network_extension_socks_port, tailscale_socks_port, DNS_LISTEN_PORT,
+            MAX_MIXED_PORT, MAX_TAILSCALE_MIXED_PORT,
+        };
+        if !(1..=MAX_MIXED_PORT).contains(&self.mixed_port) {
+            anyhow::bail!("mixed port must be between 1 and {MAX_MIXED_PORT}");
+        }
+        if self.tailscale && self.mixed_port > MAX_TAILSCALE_MIXED_PORT {
+            anyhow::bail!("Tailscale needs a mixed port no higher than {MAX_TAILSCALE_MIXED_PORT}");
+        }
         if self.tun && self.system_extension {
             anyhow::bail!("TUN and System Extension cannot both be enabled");
         }
         if self.tun || self.system_extension {
-            let dns = crate::compile::DNS_LISTEN_PORT;
+            let dns = DNS_LISTEN_PORT;
             if self.mixed_port == dns
-                || controller == dns
-                || (self.system_extension && self.mixed_port + 1 == dns)
+                || controller_port(self.mixed_port) == dns
+                || (self.system_extension && network_extension_socks_port(self.mixed_port) == dns)
+                || (self.tailscale && tailscale_socks_port(self.mixed_port) == dns)
             {
                 anyhow::bail!(
-                    "mixed/controller/System Extension listener conflicts with DNS port {dns}"
+                    "mixed/controller/System Extension/Tailscale listener conflicts with DNS port {dns}"
                 );
             }
         }
@@ -686,6 +781,23 @@ impl Strategy {
             if set.matchers.is_empty() {
                 anyhow::bail!("rule {} needs at least one matcher", set.name);
             }
+            if set.dns_ipv4_only
+                && !set
+                    .matchers
+                    .iter()
+                    .any(|matcher| matches!(matcher.kind.as_str(), "domain" | "suffix"))
+            {
+                anyhow::bail!(
+                    "rule {}: DNS IPv4-only requires a domain or suffix matcher",
+                    set.name
+                );
+            }
+            if set.dns_ipv4_only && !set.via.eq_ignore_ascii_case("DIRECT") {
+                anyhow::bail!(
+                    "rule {}: DNS IPv4-only is available only for DIRECT rules",
+                    set.name
+                );
+            }
             self.validate_target(&set.via, None)
                 .with_context(|| format!("rule {} target", set.name))?;
             for matcher in &set.matchers {
@@ -721,36 +833,11 @@ impl Strategy {
         Ok(())
     }
 
-    /// Candidate validation uses the catalog that will actually be applied.
-    /// Saved intent may refer to nodes from subscriptions that have not refreshed yet.
-    pub fn validate_catalog(&self, catalog: &crate::catalog::Catalog) -> Result<()> {
-        catalog.validate()?;
-        for node in &catalog.nodes {
-            if self
-                .groups
-                .iter()
-                .any(|group| group.name.eq_ignore_ascii_case(&node.name))
-            {
-                anyhow::bail!("node name conflicts with a group: {}", node.name);
-            }
-        }
-        for set in &self.rule_sets {
-            self.validate_target(&set.via, Some(catalog))
-                .with_context(|| format!("rule {} target", set.name))?;
-        }
-        if matches!(
-            self.routing_profile,
-            RoutingProfile::Group | RoutingProfile::Chinadirect
-        ) {
-            self.validate_target(&self.unmatched_via, Some(catalog))
-                .context("unmatched target")?;
-        }
-        // Historical selector picks are checked against live members when restored;
-        // a removed subscription node must not prevent a safe default from loading.
-        Ok(())
-    }
-
-    fn validate_target(&self, raw: &str, catalog: Option<&crate::catalog::Catalog>) -> Result<()> {
+    pub(crate) fn validate_target(
+        &self,
+        raw: &str,
+        has_node: Option<&dyn Fn(&str) -> bool>,
+    ) -> Result<()> {
         validate_name("target", raw)?;
         let gfw = crate::gfw::gfw_group(raw);
         let target = gfw.unwrap_or(raw);
@@ -775,8 +862,8 @@ impl Strategy {
                 return Ok(());
             }
         }
-        if let Some(catalog) = catalog {
-            if !catalog.nodes.iter().any(|node| node.name == target) {
+        if let Some(has_node) = has_node {
+            if !has_node(target) {
                 anyhow::bail!("target does not exist: {target}");
             }
         } else if target.eq_ignore_ascii_case(GLOBAL_GROUP) || target.ends_with(':') {
@@ -790,10 +877,8 @@ impl Strategy {
             .iter()
             .find(|group| group.name.eq_ignore_ascii_case(name))
             .or_else(|| {
-                if name.eq_ignore_ascii_case("default") || name.eq_ignore_ascii_case("proxy") {
-                    self.groups
-                        .iter()
-                        .find(|group| group.name == self.default_group_name())
+                if default_group_alias(name) {
+                    self.default_group()
                 } else {
                     None
                 }
@@ -843,6 +928,13 @@ impl Strategy {
         }
         if self.schema < 7 {
             self.migrate_routing_profile();
+        }
+        if self.schema < 8 {
+            // `dns_ipv4_only` defaults to false through serde. Bump the schema
+            // so older writers do not silently round-trip the new option.
+        }
+        if self.schema < 9 {
+            // `tailscale` defaults to false through serde, as above.
         }
         self.schema = STRATEGY_SCHEMA;
         true
@@ -895,25 +987,22 @@ impl Strategy {
         true
     }
 
-    pub fn default_group_name(&self) -> &str {
+    fn default_group(&self) -> Option<&Group> {
         self.groups
             .iter()
             .find(|group| group.name == "PROXY" || group.name.eq_ignore_ascii_case("default"))
             .or_else(|| self.groups.first())
-            .map(|group| group.name.as_str())
-            .unwrap_or("DIRECT")
+    }
+
+    pub fn default_group_name(&self) -> &str {
+        self.default_group().map_or("DIRECT", |group| group.name.as_str())
     }
 
     fn ensure_telegram_routing(&mut self) -> bool {
         let mut changed = false;
         if !self.groups.iter().any(|g| g.name == TELEGRAM_GROUP) {
             let mut group = Group::all_nodes(TELEGRAM_GROUP.into(), "select".into());
-            if let Some(base) = self
-                .groups
-                .iter()
-                .find(|g| g.name.eq_ignore_ascii_case("default") || g.name == "PROXY")
-                .or_else(|| self.groups.first())
-            {
+            if let Some(base) = self.default_group() {
                 group.sources = base.sources.clone();
             }
             self.groups.push(group);
@@ -1087,6 +1176,7 @@ impl Strategy {
             id: Uuid::new_v4().to_string(),
             name,
             via,
+            dns_ipv4_only: false,
             matchers: vec![matcher],
         }))
     }
@@ -1255,7 +1345,7 @@ fn node_owner_index(subscriptions: &[Subscription], raw: &str) -> Option<usize> 
         .iter()
         .enumerate()
         .filter(|(_, sub)| {
-            crate::catalog::strip_node_display_prefix(raw, &sub.name).is_some()
+            strip_node_display_prefix(raw, &sub.name).is_some()
         })
         .max_by_key(|(_, sub)| sub.name.len())
         .map(|(index, _)| index)
@@ -1285,8 +1375,8 @@ fn rewrite_owned_node_name(
         return None;
     }
     let old = &subscriptions[index].name;
-    let rest = crate::catalog::strip_node_display_prefix(raw, old)?;
-    Some(crate::catalog::node_display_name(new, rest))
+    let rest = strip_node_display_prefix(raw, old)?;
+    Some(node_display_name(new, rest))
 }
 
 fn rewrite_target_ref(
@@ -1326,7 +1416,7 @@ pub(crate) fn reserved_proxy_name(name: &str) -> bool {
     matches!(
         name.to_ascii_uppercase().as_str(),
         "DIRECT" | "REJECT" | "GLOBAL" | "REJECT-DROP" | "PASS" | "COMPATIBLE"
-    )
+    ) || name.eq_ignore_ascii_case(crate::tailscale::PROXY_NAME)
 }
 
 fn rename_target(target: &mut String, name: &str) {
@@ -1588,6 +1678,7 @@ impl RuleSet {
             id: rule.id,
             name,
             via: rule.via,
+            dns_ipv4_only: false,
             matchers: vec![matcher],
         }
     }
@@ -1755,6 +1846,7 @@ mod tests {
         let mut strategy: Strategy = serde_json::from_str(json).expect("parse schema 5");
         assert_eq!(strategy.mixed_mode, InboundMode::Rule);
         assert_eq!(strategy.extension_mode, InboundMode::Rule);
+        assert!(!strategy.mixed_lan);
         assert!(strategy.migrate());
         assert_eq!(strategy.schema, STRATEGY_SCHEMA);
         assert_eq!(strategy.mixed_mode, InboundMode::Rule);
@@ -1777,6 +1869,70 @@ mod tests {
         assert!(strategy.migrate());
         assert_eq!(strategy.schema, STRATEGY_SCHEMA);
         assert_eq!(strategy.routing_profile, RoutingProfile::Allowlist);
+    }
+
+    #[test]
+    fn schema_seven_defaults_dns_ipv4_only_and_migrates_to_eight() {
+        let json = r#"{
+            "schema": 7,
+            "exclude_filter": "",
+            "subscriptions": [],
+            "groups": [],
+            "rule_sets": [{
+                "id": "bili",
+                "name": "Bilibili",
+                "via": "DIRECT",
+                "matchers": [{"kind": "suffix", "value": "bilivideo.com"}]
+            }]
+        }"#;
+        let mut strategy: Strategy = serde_json::from_str(json).expect("parse schema 7");
+        assert!(!strategy.rule_sets[0].dns_ipv4_only);
+        assert!(strategy.migrate());
+        assert_eq!(strategy.schema, STRATEGY_SCHEMA);
+        assert!(!strategy.rule_sets[0].dns_ipv4_only);
+    }
+
+    #[test]
+    fn schema_eight_defaults_tailscale_off_and_migrates_to_nine() {
+        assert!(!Strategy::default().tailscale);
+        let json = r#"{
+            "schema": 8,
+            "exclude_filter": "",
+            "subscriptions": [],
+            "groups": [],
+            "rule_sets": []
+        }"#;
+        let mut strategy: Strategy = serde_json::from_str(json).expect("parse schema 8");
+        assert!(!strategy.tailscale);
+        assert!(strategy.migrate());
+        assert_eq!(strategy.schema, 9);
+        assert!(!strategy.tailscale);
+    }
+
+    #[test]
+    fn tailscale_port_must_fit_and_avoid_dns() {
+        let mut strategy = Strategy {
+            tailscale: true,
+            ..Strategy::default()
+        };
+        assert!(strategy.validate().is_ok());
+        strategy.mixed_port = crate::endpoints::MAX_MIXED_PORT;
+        assert!(strategy.validate().is_err());
+        strategy.tailscale = false;
+        assert!(strategy.validate().is_ok());
+        strategy.tailscale = true;
+        strategy.mixed_port = crate::endpoints::DNS_LISTEN_PORT - 108;
+        strategy.system_extension = true;
+        assert!(strategy.validate().is_err());
+    }
+
+    #[test]
+    fn tailscale_proxy_name_is_reserved() {
+        let mut strategy = Strategy::default();
+        strategy
+            .groups
+            .push(Group::all_nodes("MyProxy-Tailscale".into(), "select".into()));
+        assert!(strategy.validate().is_err());
     }
 
     #[test]
@@ -1832,6 +1988,20 @@ mod tests {
         assert!(strategy.set_global_selected("DIRECT".into()));
         assert_eq!(strategy.global_selected, "DIRECT");
         assert!(!strategy.set_global_selected("  ".into()));
+    }
+
+    #[test]
+    fn mixed_port_must_leave_room_for_private_listeners() {
+        let mut strategy = Strategy::default();
+        for (port, valid) in [(0, false), (1, true), (65428, true), (65429, false)] {
+            strategy.mixed_port = port;
+            assert_eq!(strategy.validate().is_ok(), valid, "port {port}");
+        }
+        strategy.system_extension = true;
+        for port in [946, 1052, 1053] {
+            strategy.mixed_port = port;
+            assert!(strategy.validate().is_err(), "DNS collision at {port}");
+        }
     }
 
     fn temp_json(name: &str) -> PathBuf {
@@ -2027,24 +2197,28 @@ mod tests {
             id: "r1".into(),
             name: "r1".into(),
             via: "node:Old · via".into(),
+            dns_ipv4_only: false,
             matchers: vec![],
         }];
         strategy.rule_sets.push(RuleSet {
             id: "r2".into(),
             name: "r2".into(),
             via: "gfw:PROXY".into(),
+            dns_ipv4_only: false,
             matchers: vec![],
         });
         strategy.rule_sets.push(RuleSet {
             id: "r3".into(),
             name: "r3".into(),
             via: "DIRECT".into(),
+            dns_ipv4_only: false,
             matchers: vec![],
         });
         strategy.rule_sets.push(RuleSet {
             id: "r4".into(),
             name: "r4".into(),
             via: "group:PROXY".into(),
+            dns_ipv4_only: false,
             matchers: vec![],
         });
 
@@ -2113,6 +2287,7 @@ mod tests {
             id: "r1".into(),
             name: "r1".into(),
             via: "Old · x".into(),
+            dns_ipv4_only: false,
             matchers: vec![],
         }];
         strategy
@@ -2149,5 +2324,33 @@ mod tests {
         assert!(!second.changed());
         assert_eq!(second.refs_rewritten, 0);
         assert_eq!(strategy.groups[0].sources, vec!["New".to_string()]);
+    }
+
+    #[test]
+    fn dns_ipv4_only_requires_a_domain_or_suffix_matcher() {
+        let mut strategy = Strategy::default();
+        strategy.rule_sets = vec![RuleSet {
+            id: "app-only".into(),
+            name: "App only".into(),
+            via: "DIRECT".into(),
+            dns_ipv4_only: true,
+            matchers: vec![Matcher::app("Safari".into())],
+        }];
+        let error = strategy.validate().expect_err("app-only DNS rule must fail");
+        assert!(error.to_string().contains("domain or suffix"));
+    }
+
+    #[test]
+    fn dns_ipv4_only_requires_a_direct_rule() {
+        let mut strategy = Strategy::default();
+        strategy.rule_sets = vec![RuleSet {
+            id: "proxy-domain".into(),
+            name: "Proxy domain".into(),
+            via: "PROXY".into(),
+            dns_ipv4_only: true,
+            matchers: vec![Matcher::suffix("example.com".into())],
+        }];
+        let error = strategy.validate().expect_err("proxy DNS rule must fail");
+        assert!(error.to_string().contains("DIRECT"));
     }
 }

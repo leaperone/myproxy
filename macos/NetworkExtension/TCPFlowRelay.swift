@@ -7,6 +7,7 @@ enum TCPFlowRelayError: Error, LocalizedError, Sendable {
     case cancelled
     case capacityExceeded
     case handshakeTimedOut
+    case idleTimedOut
     case upstreamClosedDuringHandshake
     case upstreamFailed(String)
     case flowOpenFailed(String)
@@ -21,6 +22,8 @@ enum TCPFlowRelayError: Error, LocalizedError, Sendable {
             "myproxy reached the active TCP relay safety limit."
         case .handshakeTimedOut:
             "The local mihomo SOCKS5 handshake timed out."
+        case .idleTimedOut:
+            "The TCP relay exceeded its idle timeout."
         case .upstreamClosedDuringHandshake:
             "The local mihomo SOCKS5 listener closed during handshake."
         case let .upstreamFailed(message):
@@ -76,6 +79,12 @@ final class TCPFlowRelay: @unchecked Sendable {
 
     private var connection: NWConnection?
     private var handshakeTimeout: DispatchWorkItem?
+    private lazy var idleTimer = RelayIdleTimer(
+        queue: queue,
+        timeoutSeconds: NetworkRelayLimits.tcpIdleTimeoutSeconds
+    ) { [weak self] in
+        self?.finish(error: TCPFlowRelayError.idleTimedOut)
+    }
     private var methodDecoder = SOCKS5MethodSelectionDecoder()
     private var authenticationDecoder = SOCKS5UsernamePasswordResponseDecoder()
     private var commandDecoder = SOCKS5CommandReplyDecoder()
@@ -143,6 +152,10 @@ final class TCPFlowRelay: @unchecked Sendable {
             handshakeStarted = true
             relayLocalPort = Self.localPort(of: connection)
             beginSOCKSHandshake()
+        case let .waiting(error):
+            // The SOCKS endpoint is always loopback, so waiting means the
+            // listener is gone; no path change will make it ready.
+            finish(error: TCPFlowRelayError.upstreamFailed(error.localizedDescription))
         case let .failed(error):
             finish(error: TCPFlowRelayError.upstreamFailed(error.localizedDescription))
         case .cancelled:
@@ -304,6 +317,7 @@ final class TCPFlowRelay: @unchecked Sendable {
                 }
                 self.openedFlow = true
                 self.report(.ready)
+                self.resetIdleTimeout()
                 if initialUpstreamPayload.isEmpty {
                     self.startPumps()
                 } else {
@@ -341,6 +355,7 @@ final class TCPFlowRelay: @unchecked Sendable {
                 }
                 guard let data, !data.isEmpty else {
                     self.halfCloseState.markAppReadEnded()
+                    self.resetIdleTimeout()
                     guard let connection = self.connection else {
                         self.finish(error: TCPFlowRelayError.upstreamFailed(
                             "The connection disappeared before the upload half closed."
@@ -383,6 +398,7 @@ final class TCPFlowRelay: @unchecked Sendable {
                         } else {
                             self.backpressureState.end(.appToUpstream)
                             self.byteLedger.recordUpstreamAccepted(data.count)
+                            self.resetIdleTimeout()
                             self.failoverState.markApplicationPayloadForwarded()
                             self.report(.relaying)
                             self.readFromFlow()
@@ -442,6 +458,7 @@ final class TCPFlowRelay: @unchecked Sendable {
                         error.localizedDescription
                     ))
                 } else if !self.finished {
+                    self.resetIdleTimeout()
                     next()
                 }
             }
@@ -450,6 +467,7 @@ final class TCPFlowRelay: @unchecked Sendable {
 
     private func markUpstreamReadFinished() {
         halfCloseState.markUpstreamReadEnded()
+        resetIdleTimeout()
         flow.closeWriteWithError(nil)
         finishIfBothHalvesClosed()
     }
@@ -475,6 +493,7 @@ final class TCPFlowRelay: @unchecked Sendable {
         finished = true
         handshakeTimeout?.cancel()
         handshakeTimeout = nil
+        idleTimer.cancel()
         connection?.stateUpdateHandler = nil
         connection?.cancel()
         connection = nil
@@ -497,10 +516,15 @@ final class TCPFlowRelay: @unchecked Sendable {
         finished = true
         handshakeTimeout?.cancel()
         handshakeTimeout = nil
+        idleTimer.cancel()
         connection?.stateUpdateHandler = nil
         connection?.cancel()
         connection = nil
         completion(id, .directFallback(error.localizedDescription))
+    }
+
+    private func resetIdleTimeout() {
+        idleTimer.touch()
     }
 
     private func report(_ state: AppRoutingRelayState, error: String? = nil) {
@@ -522,11 +546,12 @@ final class TCPFlowRelay: @unchecked Sendable {
 }
 
 final class TCPFlowRelayRegistry: @unchecked Sendable {
-    private static let maximumActiveRelays = 512
+    private static var maximumActiveRelays: Int { RelayResourceLimits.maximumActiveRelays }
     private let lock = NSLock()
     private var mihomoRelays: [UUID: TCPFlowRelay] = [:]
     private var directRelays: [UUID: DirectTCPFlowRelay] = [:]
     private var generation = UUID()
+    private var capacityRejections = 0
 
     func startMihomo(
         flow: NEAppProxyTCPFlow,
@@ -549,7 +574,14 @@ final class TCPFlowRelayRegistry: @unchecked Sendable {
             return
         }
         guard mihomoRelays.count + directRelays.count < Self.maximumActiveRelays else {
+            let active = mihomoRelays.count + directRelays.count
+            capacityRejections += 1
+            let rejected = capacityRejections
             lock.unlock()
+            AppLog.warn(
+                "NetworkExtension.TCPRelay",
+                "capacity_rejected active=\(active) limit=\(Self.maximumActiveRelays) rejected=\(rejected)"
+            )
             rejectBeforeStart(
                 flow,
                 error: .capacityExceeded,
@@ -660,7 +692,14 @@ final class TCPFlowRelayRegistry: @unchecked Sendable {
             }
         } else {
             guard mihomoRelays.count + directRelays.count < Self.maximumActiveRelays else {
+                let active = mihomoRelays.count + directRelays.count
+                capacityRejections += 1
+                let rejected = capacityRejections
                 lock.unlock()
+                AppLog.warn(
+                    "NetworkExtension.TCPRelay",
+                    "capacity_rejected active=\(active) limit=\(Self.maximumActiveRelays) rejected=\(rejected)"
+                )
                 rejectBeforeStart(
                     flow,
                     error: .capacityExceeded,

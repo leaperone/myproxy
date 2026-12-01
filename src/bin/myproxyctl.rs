@@ -10,6 +10,7 @@ use myproxy::strategy::{
 };
 use myproxy::supervisor::Supervisor;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use myproxy::tailscale::TailscaleState;
 
 #[derive(Parser)]
 #[command(name = "myproxyctl", version = myproxy::updates::VERSION, about = "Configure myproxy without the window")]
@@ -45,10 +46,18 @@ enum Commands {
     Port {
         port: u16,
     },
+    /// Bind Mixed on every interface. Controller, DNS, and extension listeners stay local.
+    MixedLan {
+        state: String,
+    },
     Tun {
         state: String,
     },
     Extension {
+        state: String,
+    },
+    /// Embedded tailscaled that carries tailnet destinations.
+    Tailscale {
         state: String,
     },
     /// Mixed inbound routing: `rule`, `proxy`, `global`, or `direct`.
@@ -209,6 +218,17 @@ fn main() -> std::process::ExitCode {
     }
 }
 
+fn tailscale_summary(state: &TailscaleState) -> String {
+    match state {
+        TailscaleState::Off => "off".into(),
+        TailscaleState::Starting => "starting".into(),
+        TailscaleState::NeedsLogin { url: Some(url) } => format!("needs login: {url}"),
+        TailscaleState::NeedsLogin { url: None } => "needs login".into(),
+        TailscaleState::Running { ips } => format!("running {}", ips.join(" ")),
+        TailscaleState::Failed { reason } => format!("failed: {reason}"),
+    }
+}
+
 fn save_strategy(strategy: &Strategy) -> Result<()> {
     host_control::refuse_unbundled_extension_enable(strategy.system_extension)?;
     strategy.save()
@@ -224,8 +244,10 @@ fn run(cli: Cli) -> Result<()> {
                 "connect",
                 "disconnect",
                 "port",
+                "mixed-lan",
                 "tun",
                 "extension",
+                "tailscale",
                 "mixed-mode",
                 "extension-mode",
                 "global",
@@ -316,9 +338,14 @@ fn run(cli: Cli) -> Result<()> {
             let core_health = snapshot.core_health;
             let extension = snapshot.extension;
             let extension_warnings = snapshot.extension_warnings;
-            let unmatched = myproxy::compile::unmatched_target(&strategy);
+            let unmatched = myproxy::strategy::unmatched_target(&strategy);
+            // The node answers on its own socket, so no Host IPC is needed.
+            let node = myproxy::tailscale::query();
+            let mut tailscale = serde_json::to_value(&node)?;
+            tailscale["enabled"] = strategy.tailscale.into();
             emit(json, serde_json::json!({
                 "mixed_port": strategy.mixed_port,
+                "mixed_lan": strategy.mixed_lan,
                 "mixed_mode": strategy.mixed_mode.as_str(),
                 "global": strategy.global_selected,
                 "tun": strategy.tun,
@@ -338,17 +365,20 @@ fn run(cli: Cli) -> Result<()> {
                 "runtime": runtime.as_ref().map(|identity| serde_json::json!({
                     "generation": identity.generation,
                     "mixed_port": identity.mixed_port,
+                    "mixed_lan": identity.mixed_lan,
                     "controller_ready": controller_ready,
                 })),
                 "extension_runtime": extension,
                 "extension_warnings": &extension_warnings,
+                "tailscale": tailscale,
                 "strategy": paths::strategy_path()?.display().to_string(),
             }), format!(
-                "saved mixed-port {}  mixed-mode {}  tun {}  extension {}  routing {}  unmatched {}\nruntime {}  controller {}  core {} proxy {} failures {} recoveries {} egress {}  extension {}  DNS {}\nsubs {}  nodes {}  excluded {}  groups {}  rules {}",
-                strategy.mixed_port, strategy.mixed_mode.as_str(), strategy.tun,
+                "saved mixed-port {}  mixed-lan {}  mixed-mode {}  tun {}  extension {}  routing {}  unmatched {}\nruntime {}  mixed-lan {}  controller {}  core {} proxy {} failures {} recoveries {} egress {}  extension {}  DNS {}\nsubs {}  nodes {}  excluded {}  groups {}  rules {}",
+                strategy.mixed_port, strategy.mixed_lan, strategy.mixed_mode.as_str(), strategy.tun,
                 strategy.system_extension, strategy.routing_profile.as_str(), unmatched,
                 runtime.as_ref().map(|identity| format!("mixed-port {} (generation {})", identity.mixed_port, identity.generation))
                     .unwrap_or_else(|| "disconnected / unverified".into()),
+                runtime.as_ref().map(|identity| identity.mixed_lan).unwrap_or(false),
                 if controller_ready { "ready" } else { "unavailable" },
                 if core_health.ready { "ready" } else { "unavailable" },
                 if core_health.proxy_now.is_empty() { "-" } else { &core_health.proxy_now },
@@ -373,6 +403,11 @@ fn run(cli: Cli) -> Result<()> {
                 for warning in &extension_warnings {
                     println!("warning: {warning}");
                 }
+                println!(
+                    "tailscale {}  node {}",
+                    if strategy.tailscale { "on" } else { "off" },
+                    tailscale_summary(&node)
+                );
                 println!("strategy {}", paths::strategy_path()?.display());
             }
         }
@@ -439,6 +474,24 @@ fn run(cli: Cli) -> Result<()> {
                 format!("saved mixed-port {port}; apply/connect to activate"),
             );
         }
+        Commands::MixedLan { state } => {
+            let on = match state.as_str() {
+                "on" | "true" | "1" => true,
+                "off" | "false" | "0" => false,
+                _ => bail!("mixed-lan on|off"),
+            };
+            let mut strategy = Strategy::load()?;
+            strategy.mixed_lan = on;
+            strategy.save()?;
+            emit(
+                json,
+                serde_json::json!({"mixed_lan": on, "mixed_port": strategy.mixed_port, "status": "saved", "applied": false}),
+                format!(
+                    "saved mixed-lan {}; apply/connect to activate",
+                    if on { "on" } else { "off" }
+                ),
+            );
+        }
         Commands::Tun { state } => {
             let on = match state.as_str() {
                 "on" | "true" | "1" => true,
@@ -477,6 +530,24 @@ fn run(cli: Cli) -> Result<()> {
                 serde_json::json!({"extension": on, "tun": strategy.tun, "status": "saved", "applied": false}),
                 format!(
                     "saved extension {}; apply/connect to activate",
+                    if on { "on" } else { "off" }
+                ),
+            );
+        }
+        Commands::Tailscale { state } => {
+            let on = match state.as_str() {
+                "on" | "true" | "1" => true,
+                "off" | "false" | "0" => false,
+                _ => bail!("tailscale on|off"),
+            };
+            let mut strategy = Strategy::load()?;
+            strategy.tailscale = on;
+            save_strategy(&strategy)?;
+            emit(
+                json,
+                serde_json::json!({"tailscale": on, "status": "saved", "applied": false}),
+                format!(
+                    "saved tailscale {}; apply/connect to activate",
                     if on { "on" } else { "off" }
                 ),
             );
@@ -605,7 +676,7 @@ fn run(cli: Cli) -> Result<()> {
                             bail!("routing group <via>");
                         }
                         strategy.unmatched_via = if via.eq_ignore_ascii_case("group") {
-                            myproxy::compile::default_group(&strategy).to_string()
+                            strategy.default_group_name().to_string()
                         } else {
                             via.to_string()
                         };
@@ -613,7 +684,7 @@ fn run(cli: Cli) -> Result<()> {
                 }
                 save_strategy(&strategy)?;
             }
-            let unmatched = myproxy::compile::unmatched_target(&strategy);
+            let unmatched = myproxy::strategy::unmatched_target(&strategy);
             emit(
                 json,
                 serde_json::json!({
@@ -640,7 +711,7 @@ fn run(cli: Cli) -> Result<()> {
                     strategy.unmatched_via = "DIRECT".into();
                 } else if via.eq_ignore_ascii_case("group") {
                     strategy.set_routing_profile(RoutingProfile::Group);
-                    strategy.unmatched_via = myproxy::compile::default_group(&strategy).to_string();
+                    strategy.unmatched_via = strategy.default_group_name().to_string();
                 } else if via.eq_ignore_ascii_case("gfwlist") || via.eq_ignore_ascii_case("gfw") {
                     strategy.set_routing_profile(RoutingProfile::Gfwlist);
                 } else if via.eq_ignore_ascii_case("chinadirect")
@@ -653,14 +724,14 @@ fn run(cli: Cli) -> Result<()> {
                 }
                 save_strategy(&strategy)?;
             }
-            let unmatched = myproxy::compile::unmatched_target(&strategy);
+            let unmatched = myproxy::strategy::unmatched_target(&strategy);
             emit(
                 json,
                 serde_json::json!({
                     "routing": strategy.routing_profile.as_str(),
                     "unmatched": unmatched,
                     "unmatched_via": strategy.unmatched_via,
-                    "direct": myproxy::compile::unmatched_is_direct(&strategy),
+                    "direct": myproxy::strategy::unmatched_is_direct(&strategy),
                 }),
                 format!(
                     "routing {} unmatched {}",
@@ -961,6 +1032,7 @@ fn run(cli: Cli) -> Result<()> {
                     id: uuid::Uuid::new_v4().to_string(),
                     name,
                     via: via.trim().to_string(),
+                    dns_ipv4_only: false,
                     matchers,
                 });
                 let value = serde_json::json!({"status": "added", "id": set.id, "name": set.name, "via": set.via, "matchers": set.matchers.len(), "applied": false});

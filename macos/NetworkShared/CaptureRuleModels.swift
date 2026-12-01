@@ -26,6 +26,8 @@ public struct ApplicationSourceMatcher: Codable, Hashable, Sendable {
 
 public struct ApplicationIdentifierPatternMatcher: Codable, Hashable, Sendable {
     public let pattern: String
+    private let patternCharacters: [Character]
+    private let hasWildcard: Bool
 
     public init(pattern: String) throws {
         let normalized = pattern.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -40,14 +42,24 @@ public struct ApplicationIdentifierPatternMatcher: Codable, Hashable, Sendable {
             )
         }
         self.pattern = normalized
+        patternCharacters = Array(normalized)
+        hasWildcard = normalized.contains("*") || normalized.contains("?")
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.pattern == rhs.pattern
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(pattern)
     }
 
     public func matches(_ candidate: String) -> Bool {
         let candidate = candidate.lowercased()
-        guard pattern.contains("*") || pattern.contains("?") else {
+        guard hasWildcard else {
             return pattern.elementsEqual(candidate)
         }
-        return Self.wildcardMatch(pattern: Array(pattern), candidate: Array(candidate))
+        return Self.wildcardMatch(pattern: patternCharacters, candidate: Array(candidate))
     }
 
     private static func wildcardMatch(pattern: [Character], candidate: [Character]) -> Bool {
@@ -237,6 +249,7 @@ public struct HostMatcher: Codable, Hashable, Sendable {
 /// while imported masks such as `*github*` retain their wildcard behavior.
 public struct HostPatternMatcher: Codable, Hashable, Sendable {
     public let pattern: String
+    private let patternCharacters: [Character]
 
     public init(pattern: String) throws {
         let normalized = pattern.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -251,6 +264,15 @@ public struct HostPatternMatcher: Codable, Hashable, Sendable {
             throw NetworkRuleValidationError.invalidDomain(pattern)
         }
         self.pattern = normalized
+        patternCharacters = Array(normalized)
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.pattern == rhs.pattern
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(pattern)
     }
 
     public func matches(_ hostname: String) -> Bool {
@@ -258,7 +280,7 @@ public struct HostPatternMatcher: Codable, Hashable, Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
             .trimmingCharacters(in: CharacterSet(charactersIn: "."))
-        return Self.wildcardMatch(pattern: Array(pattern), candidate: Array(candidate))
+        return Self.wildcardMatch(pattern: patternCharacters, candidate: Array(candidate))
     }
 
     /// Returns the literal suffix for the common `*example.com` form. The
@@ -543,6 +565,64 @@ public struct CaptureRule: Codable, Hashable, Identifiable, Sendable {
         try container.encode(portRanges, forKey: .portRanges)
         try container.encode(action, forKey: .action)
         try container.encode(unavailableFallback, forKey: .unavailableFallback)
+    }
+}
+
+/// Destinations used by Bilibili's live player are direct by default. Keeping
+/// this in the capture layer makes the policy survive app-level proxy pins.
+public enum BuiltInDirectCaptureRules {
+    public static let bilibiliLiveCDNSuffixes = [
+        "bilivideo.com",
+        "bilivideo.cn",
+        "bilivideo.net",
+    ]
+
+    public static func bilibiliLiveCDN(priority: Int = 0) throws -> CaptureRule {
+        let destinations = try bilibiliLiveCDNSuffixes.map {
+            DestinationMatcher.host(try HostMatcher(kind: .suffix, value: $0))
+        }
+        return try CaptureRule(
+            id: "builtin-bilibili-live-cdn-direct",
+            priority: priority,
+            destinations: destinations,
+            action: .direct,
+            unavailableFallback: .direct
+        )
+    }
+}
+
+/// Destinations of myproxy's embedded tailscaled, mirrored from
+/// `tailscale::TAILNET_IPV4`, `TAILNET_IPV6` and `MAGICDNS_SUFFIX`. Profile
+/// rules carry them to Mihomo, whose matching rules lead to the node.
+public enum BuiltInTailnetCaptureRule {
+    public static let networks = ["100.64.0.0/10", "fd7a:115c:a1e0::/48"]
+    public static let magicDNSSuffix = "ts.net"
+
+    /// The transparent proxy sees a system-resolver lookup as a flow to
+    /// `<name>:53`. Owning it would relay the query through SOCKS to a public
+    /// resolver, which has no MagicDNS records. DIRECT returns the flow to
+    /// macOS, so the DNS provider answers it from Mihomo's fake-ip DNS.
+    public static func rules(priority: Int = 0) throws -> [CaptureRule] {
+        let suffix = DestinationMatcher.host(
+            try HostMatcher(kind: .suffix, value: magicDNSSuffix)
+        )
+        return [
+            try CaptureRule(
+                id: "builtin-tailnet-dns-direct",
+                priority: priority,
+                destinations: [suffix],
+                portRanges: [try PortRange(DNSProxyUpstreamResolver.defaultPort)],
+                action: .direct,
+                unavailableFallback: .direct
+            ),
+            try CaptureRule(
+                id: "builtin-tailnet-profile-rules",
+                priority: priority + 1,
+                destinations: networks.map { .network(try IPNetwork($0)) } + [suffix],
+                action: .mihomo(.profileRules),
+                unavailableFallback: .direct
+            ),
+        ]
     }
 }
 

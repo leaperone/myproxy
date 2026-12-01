@@ -19,6 +19,8 @@ pub fn copy_agent_skill(cx: &App) {
 struct OnboardState {
     #[serde(default)]
     cli_done: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    overview_seen: Option<bool>,
 }
 
 fn load() -> OnboardState {
@@ -46,6 +48,29 @@ pub fn mark_cli_done() {
         return;
     }
     state.cli_done = true;
+    save(&state);
+}
+
+fn infer_overview_seen(stored_seen: Option<bool>, subscriptions: usize, nodes: usize) -> bool {
+    stored_seen.unwrap_or(subscriptions > 0 || nodes > 0)
+}
+
+pub fn overview_seen_for(subscriptions: usize, nodes: usize) -> bool {
+    let mut state = load();
+    let seen = infer_overview_seen(state.overview_seen, subscriptions, nodes);
+    if state.overview_seen.is_none() && seen {
+        state.overview_seen = Some(true);
+        save(&state);
+    }
+    seen
+}
+
+pub fn mark_overview_seen() {
+    let mut state = load();
+    if state.overview_seen == Some(true) {
+        return;
+    }
+    state.overview_seen = Some(true);
     save(&state);
 }
 
@@ -110,7 +135,7 @@ impl Render for OnboardView {
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child("之后若打开「系统接管」，请到系统设置 › 通用 › 登录项与扩展 允许 myproxy。"),
+                    .child("之后若打开「自动代理」，请到系统设置 › 通用 › 登录项与扩展允许 myproxy。"),
             )
             .child(
                 div()
@@ -197,4 +222,41 @@ pub fn open(
             )
             .child(view.clone())
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{infer_overview_seen, OnboardState};
+
+    #[test]
+    fn legacy_cli_state_keeps_overview_unseen() {
+        let state: OnboardState = serde_json::from_str(r#"{"cli_done":true}"#).unwrap();
+        assert!(state.cli_done);
+        assert_eq!(state.overview_seen, None);
+
+        let empty: OnboardState = serde_json::from_str("{}").unwrap();
+        assert!(!empty.cli_done);
+        assert_eq!(empty.overview_seen, None);
+    }
+
+    #[test]
+    fn overview_state_roundtrips_independently_of_cli() {
+        let state = OnboardState {
+            cli_done: false,
+            overview_seen: Some(true),
+        };
+        let saved = serde_json::to_string(&state).unwrap();
+        let restored: OnboardState = serde_json::from_str(&saved).unwrap();
+        assert!(!restored.cli_done);
+        assert_eq!(restored.overview_seen, Some(true));
+    }
+
+    #[test]
+    fn configured_legacy_users_are_seen_but_empty_installs_are_not() {
+        assert!(!infer_overview_seen(None, 0, 0));
+        assert!(infer_overview_seen(None, 1, 0));
+        assert!(infer_overview_seen(None, 0, 1));
+        assert!(!infer_overview_seen(Some(false), 1, 1));
+        assert!(infer_overview_seen(Some(true), 0, 0));
+    }
 }

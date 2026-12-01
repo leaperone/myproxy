@@ -19,6 +19,7 @@ use crate::compile;
 use crate::controller;
 use crate::log;
 use crate::paths;
+use crate::process;
 use crate::strategy::{InboundMode, Strategy, GLOBAL_GROUP};
 
 const HEALTH_INTERVAL: Duration = Duration::from_secs(2);
@@ -27,6 +28,7 @@ const RECOVER_INTERVAL: Duration = Duration::from_secs(8);
 const MAX_RECOVERIES: u32 = 5;
 const MIHOMO_LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
 const EGRESS_PROBE_INTERVAL: Duration = Duration::from_secs(30);
+const EXTENSION_STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug)]
 struct CaptureStopUnconfirmed;
@@ -139,6 +141,9 @@ struct HealthWatch {
     last: CoreHealth,
     fails: u32,
     recoveries: u32,
+    recovery_generation: Option<u64>,
+    recovery_committed: bool,
+    pending_since: Option<Instant>,
     released: Option<String>,
     last_recovery_at: Option<u64>,
     last_failure: Option<String>,
@@ -147,6 +152,7 @@ struct HealthWatch {
     egress_delay_ms: Option<u32>,
     egress_checked_at: Option<u64>,
     egress_error: Option<String>,
+    system_proxy_error: Option<String>,
 }
 
 impl Default for HealthWatch {
@@ -157,6 +163,9 @@ impl Default for HealthWatch {
             last: CoreHealth::idle(),
             fails: 0,
             recoveries: 0,
+            recovery_generation: None,
+            recovery_committed: false,
+            pending_since: None,
             released: None,
             last_recovery_at: None,
             last_failure: None,
@@ -165,7 +174,65 @@ impl Default for HealthWatch {
             egress_delay_ms: None,
             egress_checked_at: None,
             egress_error: None,
+            system_proxy_error: None,
         }
+    }
+}
+
+impl HealthWatch {
+    fn recovery_submitted(&mut self, activation_generation: u64, now: Instant) {
+        self.recovery_generation = Some(activation_generation);
+        self.recovery_committed = true;
+        self.pending_since = Some(now);
+    }
+
+    fn observe_runtime(
+        &mut self,
+        runtime: &RuntimeConfig,
+        probe: Result<CoreHealth>,
+        extension: Option<&crate::network_extension::RuntimeStatus>,
+        now: Instant,
+    ) -> Result<CoreHealth> {
+        if self
+            .recovery_generation
+            .is_some_and(|generation| generation != runtime.activation_generation)
+        {
+            *self = Self::default();
+        }
+        self.last_check = Some(now);
+        let health = probe?;
+        // A retained core cannot complete a failed startup or snapshot commit.
+        if self.recoveries > 0 && !self.recovery_committed {
+            bail!("上次运行恢复未完成");
+        }
+        if health.ready {
+            self.fails = 0;
+            self.recoveries = 0;
+            self.recovery_generation = None;
+            self.recovery_committed = false;
+            self.pending_since = None;
+        } else if extension.is_some_and(|status| {
+            status.observed
+                && matches!(
+                    status.phase,
+                    crate::network_extension::Phase::WaitingApproval
+                        | crate::network_extension::Phase::RequiresReboot
+                )
+        }) {
+            self.fails = 0;
+            self.pending_since = None;
+        } else {
+            let since = *self.pending_since.get_or_insert(now);
+            if now.duration_since(since) >= EXTENSION_STARTUP_TIMEOUT {
+                bail!(
+                    "等待系统接管和 DNS 就绪超时；{}",
+                    health.note.as_deref().unwrap_or("运行状态未知")
+                );
+            }
+            self.fails = 0;
+        }
+        self.last = health.clone();
+        Ok(health)
     }
 }
 
@@ -173,6 +240,8 @@ impl Default for HealthWatch {
 pub struct RuntimeIdentity {
     pub generation: u64,
     pub mixed_port: u16,
+    #[serde(default)]
+    pub mixed_lan: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -203,6 +272,8 @@ struct RuntimeConfig {
     #[serde(default)]
     extension_request: Option<crate::network_extension::EnableRequest>,
     generation: u64,
+    #[serde(default)]
+    activation_generation: u64,
 }
 
 impl RuntimeConfig {
@@ -232,6 +303,7 @@ impl RuntimeConfig {
         RuntimeIdentity {
             generation: self.generation,
             mixed_port: self.strategy.mixed_port,
+            mixed_lan: self.strategy.mixed_lan,
         }
     }
 }
@@ -285,6 +357,12 @@ fn acquire_operation_with_timeout(timeout: Duration) -> Result<OperationGuard> {
     let state = loop {
         match OPERATION.try_lock() {
             Ok(state) => break state,
+            // A panic inside an earlier operation must not block every later
+            // connect or disconnect until restart.
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                OPERATION.clear_poison();
+                break poisoned.into_inner();
+            }
             Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
             Err(_) => bail!("另一个核心操作正在进行中，请稍后重试"),
         }
@@ -422,6 +500,9 @@ impl Supervisor {
             *self.running_tun.lock().expect("supervisor lock") = runtime.strategy.tun;
             *self.running_se.lock().expect("supervisor lock") = runtime.strategy.system_extension;
             self.remember_mixed_port(Some(runtime.strategy.mixed_port));
+            if runtime.strategy.tailscale {
+                crate::tailscale::adopt(runtime.strategy.mixed_port);
+            }
         }
     }
 
@@ -431,6 +512,7 @@ impl Supervisor {
         if !self.is_running() && !self.is_busy() {
             let _ = set_wanted(false);
             self.reset_health();
+            crate::tailscale::stop();
         }
     }
 
@@ -458,6 +540,12 @@ impl Supervisor {
         health.egress_delay_ms = watch.egress_delay_ms;
         health.egress_checked_at = watch.egress_checked_at;
         health.egress_error = watch.egress_error.clone();
+        if let Some(error) = &watch.system_proxy_error {
+            health.note = Some(match health.note.take() {
+                Some(note) => format!("{note}；{error}"),
+                None => error.clone(),
+            });
+        }
         health
     }
 
@@ -480,6 +568,8 @@ impl Supervisor {
                 bail!("连接操作已取消");
             }
             self.reset_health();
+            // A new session reports only its own sync result.
+            self.health.lock().expect("supervisor health lock").system_proxy_error = None;
             self.activate(candidate, true)
         })();
         let result = self.finish_cancelled(result);
@@ -553,6 +643,7 @@ impl Supervisor {
             yaml,
             extension_request,
             generation: next_generation(0),
+            activation_generation: 0,
         })
     }
 
@@ -605,18 +696,14 @@ impl Supervisor {
             if should_run && !is_wanted() {
                 bail!("连接操作已取消");
             }
+            candidate.activation_generation = candidate.generation;
             candidate.save()?;
-            if should_run {
-                if let Err(err) = crate::system_proxy::sync(
-                    candidate.strategy.system_proxy,
-                    candidate.strategy.mixed_port,
-                ) {
-                    log::warn("system-proxy", format!("sync failed: {err:#}"));
-                }
-            }
             if let Some(health) = health {
-                self.mark_ready(health.proxy_now.clone());
+                self.reset_health();
                 self.store_health(health);
+            }
+            if should_run {
+                self.sync_system_proxy(&candidate.strategy);
             }
             Ok(())
         })();
@@ -642,8 +729,9 @@ impl Supervisor {
                         self.disconnect_inner(None)?;
                         let health = self.start_runtime(&mut previous)?;
                         previous.generation = next_generation(candidate.generation);
+                        previous.activation_generation = previous.generation;
                         previous.save()?;
-                        self.mark_ready(health.proxy_now.clone());
+                        self.reset_health();
                         self.store_health(health);
                     } else if should_run {
                         self.disconnect_inner(None)?;
@@ -686,7 +774,7 @@ impl Supervisor {
         if !is_wanted() {
             bail!("连接操作已取消");
         }
-        reclaim_owned_mihomo(Some(strategy.mixed_port), None);
+        reclaim_owned_mihomo(Some(strategy.mixed_port), None)?;
         wait_for_owned_ports_free(strategy.mixed_port);
         let bin = paths::bundled_mihomo();
         let mut log_file = open_mihomo_log(runtime.generation)?;
@@ -781,19 +869,33 @@ impl Supervisor {
                 .clone();
         }
         let now = self.probe_strategy(strategy)?;
-        if strategy.system_extension {
+        let extension = if strategy.system_extension {
             let request = runtime
                 .extension_request
                 .as_ref()
                 .context("missing applied Network Extension request")?;
             crate::network_extension::enable_request_async(request)?;
-        }
+            Some(crate::network_extension::status())
+        } else {
+            None
+        };
         if !is_wanted() {
             bail!("连接操作已取消");
         }
-        let mut health = CoreHealth::ready(now);
+        // A node failure shows in its own status and never fails the core.
+        if runtime.strategy.tailscale {
+            crate::tailscale::start(runtime.strategy.mixed_port);
+        } else {
+            crate::tailscale::stop();
+        }
+        let mut health = runtime_health(runtime, now, extension.as_ref())
+            .unwrap_or_else(|error| CoreHealth::failing(&format!("{error:#}")));
         if !notes.is_empty() {
-            health.note = Some(notes.join("；"));
+            let notes = notes.join("；");
+            health.note = Some(match health.note {
+                Some(note) => format!("{note}；{notes}"),
+                None => notes,
+            });
         }
         Ok(health)
     }
@@ -826,9 +928,24 @@ impl Supervisor {
         result
     }
 
+    /// Runs after any health reset so the failure stays visible in `last_health`.
+    fn sync_system_proxy(&self, strategy: &Strategy) {
+        let error = crate::system_proxy::sync(strategy.system_proxy, strategy.mixed_port)
+            .err()
+            .map(|err| {
+                log::warn("system-proxy", format!("sync failed: {err:#}"));
+                format!("系统代理设置未生效：{err:#}")
+            });
+        self.health.lock().expect("supervisor health lock").system_proxy_error = error;
+    }
+
     fn disconnect_inner(&self, mixed_port: Option<u16>) -> Result<()> {
-        if let Err(err) = crate::system_proxy::restore() {
+        let proxy_note = crate::system_proxy::restore().err().map(|err| {
             log::warn("system-proxy", format!("restore failed: {err:#}"));
+            format!("系统代理未能恢复，请在系统设置中关闭网页代理和 SOCKS 代理：{err:#}")
+        });
+        if proxy_note.is_none() {
+            self.health.lock().expect("supervisor health lock").system_proxy_error = None;
         }
         crate::network_extension::disable_async()
             .and_then(|()| crate::network_extension::wait_disabled(Duration::from_secs(30)))
@@ -847,13 +964,21 @@ impl Supervisor {
             let _ = child.kill();
             let _ = child.wait();
         }
-        let stopped = reclaim_owned_mihomo(port, child_pid);
-        if let Ok(path) = paths::pid_path() {
-            let _ = fs::remove_file(path);
+        let reclaimed = reclaim_owned_mihomo(port, child_pid);
+        crate::tailscale::stop();
+        // A surviving leftover keeps the pid file so the next attempt still finds it.
+        if reclaimed.is_ok() {
+            if let Ok(path) = paths::pid_path() {
+                let _ = fs::remove_file(path);
+            }
         }
         *self.running_tun.lock().expect("supervisor lock") = false;
         *self.running_se.lock().expect("supervisor lock") = false;
         self.remember_mixed_port(None);
+        if let Some(note) = proxy_note {
+            self.health.lock().expect("supervisor health lock").released = Some(note);
+        }
+        let stopped = reclaimed?;
         if stopped || child_pid.is_some() {
             log::info("supervisor", "disconnect");
         }
@@ -965,12 +1090,12 @@ impl Supervisor {
         let target = match strategy.mixed_mode {
             InboundMode::Direct => "DIRECT",
             InboundMode::Global => GLOBAL_GROUP,
-            _ => compile::default_group(strategy),
+            _ => strategy.default_group_name(),
         };
         controller::probe(strategy.mixed_port, target)
     }
 
-    pub fn observe(&self, _draft: &Strategy) -> CoreHealth {
+    pub fn observe(&self) -> CoreHealth {
         if !is_wanted() {
             return self.last_health();
         }
@@ -997,7 +1122,16 @@ impl Supervisor {
             }
             watch.last_check = Some(now);
         }
-        let probe = self.probe_strategy(&runtime.strategy);
+        if runtime.strategy.tailscale {
+            crate::tailscale::poll();
+        }
+        let extension = runtime
+            .strategy
+            .system_extension
+            .then(crate::network_extension::status);
+        let probe = self
+            .probe_strategy(&runtime.strategy)
+            .and_then(|proxy_now| runtime_health(&runtime, proxy_now, extension.as_ref()));
         if self.is_busy()
             || RuntimeConfig::load()
                 .ok()
@@ -1007,10 +1141,15 @@ impl Supervisor {
         {
             return self.last_health();
         }
+        let probe = {
+            let mut watch = self.health.lock().expect("supervisor health lock");
+            watch.observe_runtime(&runtime, probe, extension.as_ref(), now)
+        };
         match probe {
-            Ok(proxy_now) => {
-                self.mark_ready(proxy_now.clone());
-                self.observe_egress(runtime.strategy.mixed_port, &proxy_now);
+            Ok(health) => {
+                if health.ready {
+                    self.observe_egress(runtime.strategy.mixed_port, &health.proxy_now);
+                }
                 self.last_health()
             }
             Err(error) => self.note_failure(runtime, now, &format!("{error:#}")),
@@ -1061,23 +1200,15 @@ impl Supervisor {
         watch.last = health;
     }
 
-    fn mark_ready(&self, proxy_now: String) {
-        let mut watch = self.health.lock().expect("supervisor health lock");
-        watch.last_check = Some(Instant::now());
-        watch.fails = 0;
-        let mut health = CoreHealth::ready(proxy_now);
-        health.recoveries = watch.recoveries;
-        health.last_recovery_at = watch.last_recovery_at;
-        health.last_failure = watch.last_failure.clone();
-        health.egress_ok = watch.egress_ok;
-        health.egress_delay_ms = watch.egress_delay_ms;
-        health.egress_checked_at = watch.egress_checked_at;
-        health.egress_error = watch.egress_error.clone();
-        watch.last = health;
-    }
-
+    /// Keeps `system_proxy_error`: only the next sync may clear it, and it is
+    /// hidden while disconnected.
     fn reset_health(&self) {
-        *self.health.lock().expect("supervisor health lock") = HealthWatch::default();
+        let mut watch = self.health.lock().expect("supervisor health lock");
+        let system_proxy_error = watch.system_proxy_error.take();
+        *watch = HealthWatch {
+            system_proxy_error,
+            ..HealthWatch::default()
+        };
     }
 
     fn note_failure(&self, runtime: RuntimeConfig, now: Instant, reason: &str) -> CoreHealth {
@@ -1134,13 +1265,19 @@ impl Supervisor {
         {
             return self.last_health();
         }
-        log::error("supervisor", format!("core recovery exhausted: {reason}"));
+        log::error(
+            "supervisor",
+            format!("runtime recovery exhausted: {reason}"),
+        );
         let _ = operation.show(OperationState::Disconnecting);
         let result = self.disconnect_inner(None).and_then(|()| set_wanted(false));
         match result {
             Ok(()) => {
-                let note = format!("核心多次恢复失败，已自动断开并恢复系统网络设置：{reason}");
                 let mut watch = self.health.lock().expect("supervisor health lock");
+                let note = match watch.released.take() {
+                    None => format!("运行状态多次恢复失败，已自动断开并恢复系统网络设置：{reason}"),
+                    Some(proxy) => format!("运行状态多次恢复失败，已自动断开：{reason}。{proxy}"),
+                };
                 *watch = HealthWatch::default();
                 watch.released = Some(note.clone());
                 CoreHealth {
@@ -1154,8 +1291,9 @@ impl Supervisor {
                     format!("give-up disconnect failed: {error:#}"),
                 );
                 OPERATION_STATE.store(OperationState::Error as u8, Ordering::Release);
-                let health =
-                    CoreHealth::failing(&format!("核心多次恢复失败，自动断开未完成，将重试：{error:#}"));
+                let health = CoreHealth::failing(&format!(
+                    "运行状态多次恢复失败，自动断开未完成，将重试：{error:#}"
+                ));
                 let mut watch = self.health.lock().expect("supervisor health lock");
                 watch.last_recover = Some(Instant::now());
                 watch.last_failure = health.last_failure.clone();
@@ -1188,6 +1326,9 @@ impl Supervisor {
             let mut watch = self.health.lock().expect("supervisor health lock");
             watch.last_recover = Some(now);
             watch.recoveries = watch.recoveries.saturating_add(1);
+            watch.recovery_generation = Some(runtime.activation_generation);
+            watch.recovery_committed = false;
+            watch.pending_since = None;
             watch.fails = 0;
             watch.last_recovery_at = Some(now_millis());
         }
@@ -1202,36 +1343,59 @@ impl Supervisor {
                 runtime.generation
             ),
         );
+        let mut core_changed = false;
         let result = (|| -> Result<CoreHealth> {
             runtime.validate_extension_snapshot()?;
             paths::atomic_write(&paths::runtime_yaml_path()?, runtime.yaml.as_bytes())?;
             self.disconnect_inner(None)?;
+            core_changed = true;
             let health = self.start_runtime(&mut runtime)?;
             runtime.generation = next_generation(runtime.generation);
+            runtime.activation_generation = runtime.generation;
             runtime.save()?;
+            if !is_wanted() {
+                bail!("连接操作已取消");
+            }
+            self.sync_system_proxy(&runtime.strategy);
+            self.health
+                .lock()
+                .expect("supervisor health lock")
+                .recovery_submitted(runtime.activation_generation, Instant::now());
             Ok(health)
         })();
+        let result = result.or_else(|error| {
+            if core_changed {
+                self.disconnect_inner(None)
+                    .context(format!("恢复失败后清理未完成；原错误：{error:#}"))?;
+            }
+            Err(error)
+        });
         let result = self.finish_cancelled(result);
         let health = match result {
             Ok(mut health) => {
-                self.mark_ready(health.proxy_now.clone());
+                if health.ready {
+                    self.reset_health();
+                }
+                let note = if health.ready {
+                    "已使用上次有效配置恢复运行"
+                } else {
+                    "恢复请求已提交"
+                };
                 health.note = Some(match health.note {
-                    Some(note) => format!("已使用上次有效配置恢复核心；{note}"),
-                    None => "已使用上次有效配置恢复核心".into(),
+                    Some(detail) => format!("{note}；{detail}"),
+                    None => note.into(),
                 });
                 health
             }
             Err(error) => {
                 OPERATION_STATE.store(OperationState::Error as u8, Ordering::Release);
-                let reason = format!("核心恢复失败：{error:#}");
-                let mut watch = self.health.lock().expect("supervisor health lock");
-                watch.last_failure = Some(reason.clone());
-                watch.fails = 1;
-                let mut health = CoreHealth::failing(&reason);
-                health.consecutive_failures = watch.fails;
-                health.recoveries = watch.recoveries;
-                health.last_recovery_at = watch.last_recovery_at;
-                health
+                let reason = format!("运行恢复失败：{error:#}");
+                log::warn("supervisor", &reason);
+                self.health
+                    .lock()
+                    .expect("supervisor health lock")
+                    .last_failure = Some(reason.clone());
+                CoreHealth::failing(&reason)
             }
         };
         self.store_health(health.clone());
@@ -1304,6 +1468,57 @@ fn open_mihomo_log(generation: u64) -> Result<File> {
         .append(true)
         .open(path)
         .context("mihomo.log")
+}
+
+fn runtime_health(
+    runtime: &RuntimeConfig,
+    proxy_now: String,
+    extension: Option<&crate::network_extension::RuntimeStatus>,
+) -> Result<CoreHealth> {
+    use crate::network_extension::{DnsPhase, Phase};
+
+    if !runtime.strategy.system_extension {
+        return Ok(CoreHealth::ready(proxy_now));
+    }
+    let request = runtime
+        .extension_request
+        .as_ref()
+        .context("运行快照缺少系统接管凭据，请先断开再连接")?;
+    let status = extension.context("无法读取系统接管状态")?;
+    if status.is_running_for(request.revision) {
+        return Ok(CoreHealth::ready(proxy_now));
+    }
+    let capture = status.message.as_deref().unwrap_or(status.phase_label());
+    let dns = status.dns_message.as_deref().unwrap_or(status.dns_label());
+    let note = format!("系统接管：{capture}；DNS：{dns}");
+    if status.observed {
+        if status.desired_revision != request.revision {
+            bail!("系统接管配置修订不匹配；{note}");
+        }
+        if status.dns_phase == DnsPhase::Failed {
+            bail!("{note}");
+        }
+        let pending = status.is_pending()
+            || matches!(status.phase, Phase::WaitingApproval | Phase::RequiresReboot)
+            || (status.phase == Phase::Running
+                && status.capture_enabled
+                && status.applied_revision == Some(request.revision)
+                && matches!(
+                    status.dns_phase,
+                    DnsPhase::Waiting | DnsPhase::Unknown | DnsPhase::Stopping
+                ));
+        if !pending {
+            bail!("{note}");
+        }
+    }
+    Ok(CoreHealth {
+        wanted: true,
+        ready: false,
+        note: Some(format!("核心已就绪；{note}")),
+        proxy_now,
+        last_checked_at: Some(now_millis()),
+        ..CoreHealth::idle()
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1488,57 +1703,50 @@ fn mixed_listening(port: u16) -> bool {
 fn owned_listen_ports(mixed_port: u16) -> [u16; 4] {
     [
         mixed_port,
-        compile::network_extension_socks_port(mixed_port),
-        compile::controller_port(mixed_port),
-        compile::DNS_LISTEN_PORT,
+        crate::endpoints::network_extension_socks_port(mixed_port),
+        crate::endpoints::controller_port(mixed_port),
+        crate::endpoints::DNS_LISTEN_PORT,
     ]
 }
 
-fn reclaim_owned_mihomo(mixed_port: Option<u16>, already_stopped: Option<i32>) -> bool {
+fn reclaim_owned_mihomo(mixed_port: Option<u16>, already_stopped: Option<i32>) -> Result<bool> {
     let mut pids = BTreeSet::new();
     if let Some(pid) = read_pid_file() {
         pids.insert(pid);
     }
-    pids.extend(pids_named_mihomo());
+    pids.extend(process::pids_named("mihomo"));
     if let Some(port) = mixed_port {
         for owned in owned_listen_ports(port) {
             pids.extend(pids_listening_tcp(owned));
-            if owned == compile::DNS_LISTEN_PORT {
+            if owned == crate::endpoints::DNS_LISTEN_PORT {
                 pids.extend(pids_bound_udp(owned));
             }
         }
     }
     let mut stopped = already_stopped.is_some();
+    let mut survivors = Vec::new();
     for pid in pids {
         if already_stopped == Some(pid) || !is_leftover_mihomo_pid(pid) {
             continue;
         }
         log::info("supervisor", format!("stopping leftover mihomo pid {pid}"));
-        terminate_pid(pid);
+        if !process::terminate_pid(pid) {
+            survivors.push(pid);
+        }
         stopped = true;
+    }
+    if !survivors.is_empty() {
+        bail!("遗留的 mihomo 进程未能退出（pid {survivors:?}），端口仍被占用");
     }
     if let Some(port) = mixed_port {
         wait_for_port_free(port);
     }
-    stopped
+    Ok(stopped)
 }
 
 fn read_pid_file() -> Option<i32> {
     let path = paths::pid_path().ok()?;
     fs::read_to_string(path).ok()?.trim().parse().ok()
-}
-
-fn terminate_pid(pid: i32) {
-    unsafe {
-        libc::kill(pid, libc::SIGTERM);
-    }
-    wait_for_pid_exit(pid);
-    if unsafe { libc::kill(pid, 0) } == 0 {
-        unsafe {
-            libc::kill(pid, libc::SIGKILL);
-        }
-        wait_for_pid_exit(pid);
-    }
 }
 
 fn wait_for_port_free(port: u16) {
@@ -1552,7 +1760,7 @@ fn wait_for_owned_ports_free(mixed_port: u16) {
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
         let busy = owned_listen_ports(mixed_port).iter().any(|port| {
-            if *port == compile::DNS_LISTEN_PORT {
+            if *port == crate::endpoints::DNS_LISTEN_PORT {
                 !pids_listening_tcp(*port).is_empty() || !pids_bound_udp(*port).is_empty()
             } else {
                 !pids_listening_tcp(*port).is_empty()
@@ -1571,8 +1779,8 @@ fn pid_owns_tcp_listen(pid: i32, port: u16) -> bool {
 }
 
 fn pid_owns_dns(pid: i32) -> bool {
-    pid_owns_tcp_listen(pid, compile::DNS_LISTEN_PORT)
-        || pids_bound_udp(compile::DNS_LISTEN_PORT).contains(&pid)
+    pid_owns_tcp_listen(pid, crate::endpoints::DNS_LISTEN_PORT)
+        || pids_bound_udp(crate::endpoints::DNS_LISTEN_PORT).contains(&pid)
 }
 
 fn lsof_bin() -> &'static str {
@@ -1583,28 +1791,12 @@ fn lsof_bin() -> &'static str {
     }
 }
 
-fn pgrep_bin() -> &'static str {
-    if Path::new("/usr/bin/pgrep").is_file() {
-        "/usr/bin/pgrep"
-    } else {
-        "pgrep"
-    }
-}
-
-fn parse_pid_lines(bytes: &[u8]) -> Vec<i32> {
-    String::from_utf8_lossy(bytes)
-        .lines()
-        .filter_map(|line| line.trim().parse().ok())
-        .filter(|pid| *pid > 1)
-        .collect()
-}
-
 fn pids_from_lsof(args: &[&str]) -> Vec<i32> {
     let Ok(output) = Command::new(lsof_bin()).args(args).output() else {
         log::warn("supervisor", "lsof unavailable while reclaiming mihomo");
         return Vec::new();
     };
-    parse_pid_lines(&output.stdout)
+    process::parse_pid_lines(&output.stdout)
 }
 
 fn pids_listening_tcp(port: u16) -> Vec<i32> {
@@ -1615,14 +1807,6 @@ fn pids_listening_tcp(port: u16) -> Vec<i32> {
 fn pids_bound_udp(port: u16) -> Vec<i32> {
     let spec = format!("-iUDP:{port}");
     pids_from_lsof(&["-nP", &spec, "-t"])
-}
-
-fn pids_named_mihomo() -> Vec<i32> {
-    let Ok(output) = Command::new(pgrep_bin()).arg("-x").arg("mihomo").output() else {
-        log::warn("supervisor", "pgrep unavailable while reclaiming mihomo");
-        return Vec::new();
-    };
-    parse_pid_lines(&output.stdout)
 }
 
 fn is_our_mihomo_exe(exe: &Path) -> bool {
@@ -1654,7 +1838,7 @@ fn is_our_mihomo_pid(pid: i32) -> bool {
 fn is_leftover_mihomo_pid(pid: i32) -> bool {
     match process_exe(pid) {
         Some(exe) => is_our_mihomo_exe(&exe),
-        None => match (paths::data_dir(), process_command(pid)) {
+        None => match (paths::data_dir(), process::process_command(pid)) {
             (Ok(data_dir), Some(command)) => is_mihomo_command_for(&command, &data_dir),
             _ => false,
         },
@@ -1670,15 +1854,6 @@ fn is_mihomo_command_for(command: &str, data_dir: &Path) -> bool {
         && args
             .strip_prefix(data_dir.as_ref())
             .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
-}
-
-fn process_command(pid: i32) -> Option<String> {
-    let output = Command::new("/bin/ps")
-        .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
-        .output()
-        .ok()?;
-    let command = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    (!command.is_empty()).then_some(command)
 }
 
 fn process_exe(pid: i32) -> Option<PathBuf> {
@@ -1740,13 +1915,6 @@ fn needs_reconnect(
         || (!running && wanted)
 }
 
-fn wait_for_pid_exit(pid: i32) {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while unsafe { libc::kill(pid, 0) == 0 } && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
 fn pid_file_alive(port: Option<u16>) -> bool {
     let Ok(path) = paths::pid_path() else {
         return false;
@@ -1772,6 +1940,306 @@ fn pid_file_alive(port: Option<u16>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::network_extension::{DnsPhase, Phase, RuntimeStatus};
+
+    #[test]
+    fn runtime_identity_keeps_mixed_lan_compatible_with_old_snapshots() {
+        let old: RuntimeIdentity =
+            serde_json::from_str(r#"{"generation":1,"mixed_port":7890}"#).expect("old identity");
+        assert!(!old.mixed_lan);
+        let current = RuntimeIdentity {
+            generation: 2,
+            mixed_port: 7890,
+            mixed_lan: true,
+        };
+        assert_eq!(
+            serde_json::to_value(current)
+                .expect("identity")
+                .get("mixed_lan")
+                .and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+    }
+
+    fn extension_runtime() -> (RuntimeConfig, RuntimeStatus) {
+        let strategy = Strategy {
+            system_extension: true,
+            ..Strategy::default()
+        };
+        let request = crate::network_extension::inbound_plan(&strategy);
+        let status = RuntimeStatus {
+            phase: Phase::Running,
+            dns_phase: DnsPhase::Running,
+            observed: true,
+            desired_revision: request.revision,
+            applied_revision: Some(request.revision),
+            capture_enabled: true,
+            fail_open: true,
+            message: None,
+            dns_message: None,
+        };
+        let runtime = RuntimeConfig {
+            strategy,
+            catalog: Catalog::default(),
+            yaml: String::new(),
+            extension_request: Some(request),
+            generation: 41,
+            activation_generation: 17,
+        };
+        (runtime, status)
+    }
+
+    #[test]
+    fn healthy_core_does_not_hide_failed_capture_or_dns() {
+        let (runtime, mut status) = extension_runtime();
+        assert!(
+            runtime_health(&runtime, "node".into(), Some(&status))
+                .unwrap()
+                .ready
+        );
+        status.phase = Phase::Failed;
+        status.message = Some("capture disconnected".into());
+        assert!(runtime_health(&runtime, "node".into(), Some(&status)).is_err());
+        status.phase = Phase::Running;
+        status.dns_phase = DnsPhase::Failed;
+        status.dns_message = Some("DNS startup failed".into());
+        assert!(runtime_health(&runtime, "node".into(), Some(&status)).is_err());
+    }
+
+    #[test]
+    fn applied_extension_health_requires_capture_and_matching_revisions() {
+        let (mut runtime, status) = extension_runtime();
+        let mut disabled = status.clone();
+        disabled.capture_enabled = false;
+        assert!(runtime_health(&runtime, "node".into(), Some(&disabled)).is_err());
+        let mut stale = status.clone();
+        stale.applied_revision = Some(status.desired_revision + 1);
+        assert!(runtime_health(&runtime, "node".into(), Some(&stale)).is_err());
+        stale = status.clone();
+        stale.desired_revision += 1;
+        assert!(runtime_health(&runtime, "node".into(), Some(&stale)).is_err());
+
+        // Only the applied strategy decides whether capture is required.
+        runtime.strategy.system_extension = false;
+        assert!(
+            runtime_health(&runtime, "node".into(), Some(&disabled))
+                .unwrap()
+                .ready
+        );
+        runtime.extension_request = None;
+        assert!(runtime_health(&runtime, "node".into(), None).unwrap().ready);
+        runtime.strategy.system_extension = true;
+        assert!(runtime_health(&runtime, "node".into(), Some(&status)).is_err());
+    }
+
+    #[test]
+    fn extension_startup_and_unknown_status_have_a_bounded_wait() {
+        let (runtime, status) = extension_runtime();
+        let now = Instant::now();
+        for (phase, dns_phase, observed) in [
+            (Phase::Requesting, DnsPhase::Waiting, true),
+            (Phase::Stopping, DnsPhase::Stopping, true),
+            (Phase::Running, DnsPhase::Waiting, true),
+            (Phase::Running, DnsPhase::Unknown, true),
+            (Phase::Running, DnsPhase::Running, false),
+        ] {
+            let pending = RuntimeStatus {
+                phase,
+                dns_phase,
+                observed,
+                ..status.clone()
+            };
+            let mut watch = HealthWatch::default();
+            for at in [now, now + EXTENSION_STARTUP_TIMEOUT - HEALTH_INTERVAL] {
+                let health = watch
+                    .observe_runtime(
+                        &runtime,
+                        runtime_health(&runtime, "node".into(), Some(&pending)),
+                        Some(&pending),
+                        at,
+                    )
+                    .unwrap();
+                assert!(!health.ready);
+                assert_eq!(watch.fails, 0);
+            }
+            watch.fails = FAIL_BEFORE_RETRY - 1;
+            let error = watch
+                .observe_runtime(
+                    &runtime,
+                    runtime_health(&runtime, "node".into(), Some(&pending)),
+                    Some(&pending),
+                    now + EXTENSION_STARTUP_TIMEOUT,
+                )
+                .unwrap_err();
+            assert!(error.to_string().contains("就绪超时"));
+            assert_eq!(watch.fails, FAIL_BEFORE_RETRY - 1);
+            assert_eq!(
+                recovery_step(watch.fails + 1, watch.recoveries, None, now),
+                RecoveryStep::Recover
+            );
+        }
+    }
+
+    #[test]
+    fn authorization_and_reboot_waits_do_not_restart_a_healthy_core() {
+        let (runtime, status) = extension_runtime();
+        let now = Instant::now();
+        for phase in [Phase::WaitingApproval, Phase::RequiresReboot] {
+            let pending = RuntimeStatus {
+                phase,
+                dns_phase: DnsPhase::Unknown,
+                ..status.clone()
+            };
+            let mut watch = HealthWatch {
+                recoveries: 2,
+                ..HealthWatch::default()
+            };
+            watch.recovery_submitted(runtime.activation_generation, now);
+            for at in [now, now + EXTENSION_STARTUP_TIMEOUT * 10] {
+                assert!(
+                    !watch
+                        .observe_runtime(
+                            &runtime,
+                            runtime_health(&runtime, "node".into(), Some(&pending)),
+                            Some(&pending),
+                            at,
+                        )
+                        .unwrap()
+                        .ready
+                );
+                assert_eq!(watch.recoveries, 2);
+                assert_eq!(watch.fails, 0);
+                assert!(watch.pending_since.is_none());
+            }
+            assert!(watch
+                .observe_runtime(
+                    &runtime,
+                    Err(anyhow::anyhow!("core exited")),
+                    Some(&pending),
+                    now,
+                )
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn async_recovery_keeps_attempts_until_capture_and_dns_are_current() {
+        let (mut runtime, status) = extension_runtime();
+        let now = Instant::now();
+        let mut watch = HealthWatch {
+            recoveries: MAX_RECOVERIES,
+            recovery_generation: Some(runtime.activation_generation),
+            ..HealthWatch::default()
+        };
+        assert!(watch
+            .observe_runtime(
+                &runtime,
+                runtime_health(&runtime, "node".into(), Some(&status)),
+                Some(&status),
+                now,
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("恢复未完成"));
+
+        runtime.generation += 1;
+        runtime.activation_generation = runtime.generation;
+        watch.recovery_submitted(runtime.activation_generation, now);
+        let mut pending = RuntimeStatus {
+            phase: Phase::Requesting,
+            dns_phase: DnsPhase::Waiting,
+            ..status.clone()
+        };
+        for selection in 0..2 {
+            runtime.generation += selection;
+            assert!(
+                !watch
+                    .observe_runtime(
+                        &runtime,
+                        runtime_health(&runtime, "node".into(), Some(&pending)),
+                        Some(&pending),
+                        now,
+                    )
+                    .unwrap()
+                    .ready
+            );
+            assert_eq!(watch.recoveries, MAX_RECOVERIES);
+            assert_eq!(
+                watch.recovery_generation,
+                Some(runtime.activation_generation)
+            );
+        }
+        pending.phase = Phase::Running;
+        pending.dns_phase = DnsPhase::Failed;
+        assert!(watch
+            .observe_runtime(
+                &runtime,
+                runtime_health(&runtime, "node".into(), Some(&pending)),
+                Some(&pending),
+                now,
+            )
+            .is_err());
+        assert_eq!(
+            recovery_step(FAIL_BEFORE_RETRY, watch.recoveries, None, now),
+            RecoveryStep::GiveUp
+        );
+        assert!(
+            watch
+                .observe_runtime(
+                    &runtime,
+                    runtime_health(&runtime, "node".into(), Some(&status)),
+                    Some(&status),
+                    now,
+                )
+                .unwrap()
+                .ready
+        );
+        assert_eq!(watch.recoveries, 0);
+        assert!(watch.recovery_generation.is_none());
+    }
+
+    #[test]
+    fn a_new_user_activation_resets_previous_recovery_attempts() {
+        let (runtime, status) = extension_runtime();
+        let mut watch = HealthWatch {
+            recoveries: MAX_RECOVERIES,
+            recovery_generation: Some(runtime.activation_generation - 1),
+            ..HealthWatch::default()
+        };
+        assert!(
+            watch
+                .observe_runtime(
+                    &runtime,
+                    runtime_health(&runtime, "node".into(), Some(&status)),
+                    Some(&status),
+                    Instant::now(),
+                )
+                .unwrap()
+                .ready
+        );
+        assert_eq!(watch.recoveries, 0);
+    }
+
+    #[test]
+    fn runtime_snapshot_activation_identity_is_backward_compatible() {
+        for activation_generation in [None, Some(17_u64)] {
+            let mut snapshot = serde_json::json!({
+                "strategy": Strategy::default(),
+                "catalog": Catalog::default(),
+                "yaml": "",
+                "generation": 41,
+            });
+            if let Some(generation) = activation_generation {
+                snapshot["activation_generation"] = generation.into();
+            }
+            let runtime: RuntimeConfig = serde_json::from_value(snapshot).unwrap();
+            let persisted = serde_json::to_value(&runtime).unwrap();
+            assert_eq!(
+                persisted["activation_generation"],
+                activation_generation.unwrap_or(0)
+            );
+        }
+    }
 
     #[test]
     fn queued_apply_observes_shutdown() {
@@ -1906,9 +2374,9 @@ mod tests {
     fn owned_listen_ports_cover_mixed_controller_ne_and_dns() {
         let ports = owned_listen_ports(7891);
         assert_eq!(ports[0], 7891);
-        assert_eq!(ports[1], compile::network_extension_socks_port(7891));
-        assert_eq!(ports[2], compile::controller_port(7891));
-        assert_eq!(ports[3], compile::DNS_LISTEN_PORT);
+        assert_eq!(ports[1], crate::endpoints::network_extension_socks_port(7891));
+        assert_eq!(ports[2], crate::endpoints::controller_port(7891));
+        assert_eq!(ports[3], crate::endpoints::DNS_LISTEN_PORT);
     }
 
     #[test]

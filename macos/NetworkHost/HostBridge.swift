@@ -34,6 +34,8 @@ private struct HostEnableRequest: Decodable, Sendable {
     /// Upstream resolvers for system lookups macOS reports as a name endpoint.
     let dnsResolvers: [String]?
     let capturePrivateNetworks: Bool?
+    /// The embedded Tailscale node is on, so tailnet destinations precede user rules.
+    let tailnet: Bool?
 }
 
 /// Shared by the GUI and installed CLI. Atomic replacement defines the latest
@@ -629,17 +631,17 @@ private func providerConfigurations(
         encodedCaptureSnapshot: encodedSnapshot
     ).encoded()
     let transparent: [String: NSObject] = [
-        "revision": NSNumber(value: request.revision),
-        "activationIdentifier": activationIdentifier.uuidString as NSString,
-        "dnsProxyBootstrap": bootstrap as NSData,
-        "captureEnabled": NSNumber(value: true),
-        "failOpen": NSNumber(value: true),
-        "captureConfigurationSnapshot": encodedSnapshot as NSData,
-        "mihomoRouteProxyCatalog": catalog as NSData,
-        "mihomoSOCKSHost": "127.0.0.1" as NSString,
-        "mihomoSOCKSPort": NSNumber(value: request.socksPort),
-        "mihomoSOCKSUsername": request.username as NSString,
-        "mihomoSOCKSPassword": request.password as NSString,
+        ProviderConfigurationKey.revision: NSNumber(value: request.revision),
+        ProviderConfigurationKey.activationIdentifier: activationIdentifier.uuidString as NSString,
+        ProviderConfigurationKey.dnsProxyBootstrap: bootstrap as NSData,
+        ProviderConfigurationKey.captureEnabled: NSNumber(value: true),
+        ProviderConfigurationKey.failOpen: NSNumber(value: true),
+        ProviderConfigurationKey.captureConfigurationSnapshot: encodedSnapshot as NSData,
+        ProviderConfigurationKey.mihomoRouteProxyCatalog: catalog as NSData,
+        ProviderConfigurationKey.mihomoSOCKSHost: "127.0.0.1" as NSString,
+        ProviderConfigurationKey.mihomoSOCKSPort: NSNumber(value: request.socksPort),
+        ProviderConfigurationKey.mihomoSOCKSUsername: request.username as NSString,
+        ProviderConfigurationKey.mihomoSOCKSPassword: request.password as NSString,
     ]
     return HostProviderConfigurations(transparent: transparent, dnsBootstrap: bootstrap)
 }
@@ -671,6 +673,15 @@ private func captureSnapshot(
             unavailableFallback: captureFallback(via: via)
         ))
     }
+
+    // A user's DIRECT rule for the official client's ranges must not keep
+    // tailnet traffic away from Mihomo, which hands it to the embedded node.
+    if request.tailnet == true {
+        rules.append(contentsOf: try BuiltInTailnetCaptureRule.rules(priority: rules.count))
+    }
+    // Bilibili live CDN traffic must remain direct even when the browser has
+    // an application-level proxy rule; this is a built-in destination policy.
+    rules.append(try BuiltInDirectCaptureRules.bilibiliLiveCDN(priority: rules.count))
 
     enum OrderedInput {
         case process(Int, HostEnableRequest.ProcessRule)
@@ -723,7 +734,8 @@ private func captureSnapshot(
     return try CaptureConfigurationSnapshot(
         revision: request.revision,
         rules: rules,
-        capturePrivateNetworks: request.capturePrivateNetworks ?? false
+        capturePrivateNetworks: request.capturePrivateNetworks ?? false,
+        tailnet: request.tailnet == true
     )
 }
 
@@ -1038,17 +1050,21 @@ public func myproxy_ne_activity_batch(
     let semaphore = DispatchSemaphore(value: 0)
     Task {
         do {
-            boxed.value = try await HostController.shared.activityBatch(
+            boxed.store(try await HostController.shared.activityBatch(
                 cursor: cursor,
                 limit: max(1, min(Int(limit), 500))
-            )
+            ))
         } catch {
-            boxed.value = HostActivityProcessBatch(nil)
+            boxed.store(HostActivityProcessBatch(nil))
         }
         semaphore.signal()
     }
-    _ = semaphore.wait(timeout: .now() + 0.8)
-    guard let batch = boxed.value,
+    let waited = semaphore.wait(timeout: .now() + 0.8)
+    // The task may still finish after a timeout; closing the box makes that
+    // late store a no-op instead of a race with this read.
+    let value = boxed.close()
+    guard waited == .success,
+          let batch = value,
           let data = try? JSONEncoder().encode(batch),
           let json = String(data: data, encoding: .utf8) else {
         return duplicateString("{\"entries\":[],\"nextCursor\":0,\"hasMore\":false}")
@@ -1057,7 +1073,22 @@ public func myproxy_ne_activity_batch(
 }
 
 private final class ActivityBatchBox: @unchecked Sendable {
-    var value: HostActivityProcessBatch?
+    private let lock = NSLock()
+    private var value: HostActivityProcessBatch?
+    private var closed = false
+
+    func store(_ batch: HostActivityProcessBatch) {
+        lock.lock()
+        defer { lock.unlock() }
+        if !closed { value = batch }
+    }
+
+    func close() -> HostActivityProcessBatch? {
+        lock.lock()
+        defer { lock.unlock() }
+        closed = true
+        return value
+    }
 }
 
 @_cdecl("myproxy_ne_status")

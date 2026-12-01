@@ -26,6 +26,7 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
         options: [String: Any]? = nil,
         completionHandler: @escaping (Error?) -> Void
     ) {
+        RelayResourceLimits.prepare()
         let providerConfiguration =
             (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
         let configuration = providerConfiguration ?? options
@@ -72,6 +73,9 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
             let plan = flowDecisionCoordinator.planTCPFlow(tcpFlow)
             let activity = Self.annotatedActivity(plan.activity)
             activities.upsert(activity)
+            if activity.isLiveManagedFlow {
+                Self.logRelayMetrics(activities, lifecycle: activity.relayState)
+            }
             Self.logDecision(activity)
             decision = plan.decision
             guard InitialFlowOwnershipPolicy.owns(decision.disposition) else {
@@ -127,9 +131,7 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
         _ flow: NEAppProxyUDPFlow,
         initialRemoteEndpoint remoteEndpoint: NetworkExtension.__NWEndpoint
     ) -> Bool {
-        guard InitialFlowOwnershipPolicy.shouldEvaluate(
-            metadataSigningIdentifier: flow.metaData.sourceAppSigningIdentifier
-        ) else { return false }
+        guard InitialFlowOwnershipPolicy.shouldEvaluateUDP(flow.metaData) else { return false }
 
         let parentFlowIdentifier = UUID()
         let plan = flowDecisionCoordinator.planLegacyUDPFlow(
@@ -151,6 +153,9 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
     ) -> Bool {
         let activity = Self.annotatedActivity(plan.activity)
         activities.upsert(activity)
+        if activity.isLiveManagedFlow {
+            Self.logRelayMetrics(activities, lifecycle: activity.relayState)
+        }
         Self.logDecision(activity)
         // A Direct initial UDP decision stays on the original macOS path.
         // Per-destination Direct fallback remains available only inside a flow
@@ -344,22 +349,32 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
                 response = runtime.apply(request)
             case .prepareDNS:
                 let snapshot = runtime.apply(request)
-                guard snapshot.accepted,
-                      snapshot.running,
-                      let revision = request.revision,
-                      revision == snapshot.revision,
-                      let activationIdentifier = request.activationIdentifier,
-                      let payload = request.dnsProxyBootstrap,
-                      let bootstrap = try? DNSProxyBootstrapConfiguration.decode(payload),
-                      bootstrap.revision == revision,
-                      bootstrap.activationIdentifier == activationIdentifier,
-                      DNSProxyRuntimeRegistry.shared.prepare(bootstrap)
-                else {
-                    response = Self.response(
-                        from: snapshot,
-                        accepted: false,
-                        message: "DNS activation preparation requires the active revision and an activation identifier"
-                    )
+                guard snapshot.accepted else {
+                    response = snapshot
+                    break
+                }
+                let rejection: String?
+                if !snapshot.running {
+                    rejection = "Transparent proxy is not running"
+                } else if request.revision != snapshot.revision {
+                    rejection = "DNS preparation revision does not match the active capture revision"
+                } else if request.activationIdentifier == nil {
+                    rejection = "DNS preparation is missing its activation identifier"
+                } else if let payload = request.dnsProxyBootstrap,
+                          let bootstrap = try? DNSProxyBootstrapConfiguration.decode(payload) {
+                    if bootstrap.revision != snapshot.revision ||
+                        bootstrap.activationIdentifier != request.activationIdentifier {
+                        rejection = "DNS bootstrap identity does not match the preparation request"
+                    } else if !DNSProxyRuntimeRegistry.shared.prepare(bootstrap) {
+                        rejection = "DNS provider rejected the live bootstrap update"
+                    } else {
+                        rejection = nil
+                    }
+                } else {
+                    rejection = "DNS preparation bootstrap is missing or invalid"
+                }
+                if let rejection {
+                    response = Self.response(from: snapshot, accepted: false, message: rejection)
                     break
                 }
                 response = snapshot
@@ -547,16 +562,16 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
                     "App Routing reached its active UDP flow safety limit"
             ]
         )
-        guard var activity = activities.activity(for: original.flowIdentifier) else { return }
-        activity.relayState = .failed
-        activity.relayError = error.localizedDescription
-        activity.endedAt = Date()
-        activities.upsert(activity)
         AppProxyFlowCompatibility.open(flow) { completionError in
             let terminalError = completionError ?? error
             flow.closeReadWithError(terminalError)
             flow.closeWriteWithError(terminalError)
         }
+        guard var activity = activities.activity(for: original.flowIdentifier) else { return }
+        activity.relayState = .failed
+        activity.relayError = error.localizedDescription
+        activity.endedAt = Date()
+        activities.upsert(activity)
     }
 
     private func recordDirectRelayUnavailable(_ original: AppRoutingActivity) {
@@ -662,7 +677,28 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
                 activity.endedAt = nil
             }
             activities.upsert(activity)
+            switch snapshot.state {
+            case .connecting, .ready, .completed, .failed:
+                Self.logRelayMetrics(activities, lifecycle: snapshot.state)
+            case .notApplicable, .pending, .relaying:
+                break
+            }
         }
+    }
+
+    private static func logRelayMetrics(
+        _ activities: AppRoutingActivityRing,
+        lifecycle: AppRoutingRelayState
+    ) {
+        guard AppLog.isDebugEnabled else { return }
+        let distribution = activities.activeSourceCounts()
+            .sorted { $0.key < $1.key }
+            .map { "\($0.key)=\($0.value)" }
+            .joined(separator: ",")
+        AppLog.debug(
+            "NetworkExtension.Relays",
+            "lifecycle=\(lifecycle.rawValue) active=\(activities.activeCount) by_app=\(distribution.isEmpty ? "none" : distribution)"
+        )
     }
 
     override func sleep(completionHandler: @escaping () -> Void) {
@@ -695,9 +731,7 @@ extension TransparentProxyProvider: NEAppProxyUDPFlowHandling {
         _ flow: NEAppProxyUDPFlow,
         initialRemoteFlowEndpoint remoteEndpoint: Network.NWEndpoint
     ) -> Bool {
-        guard InitialFlowOwnershipPolicy.shouldEvaluate(
-            metadataSigningIdentifier: flow.metaData.sourceAppSigningIdentifier
-        ) else { return false }
+        guard InitialFlowOwnershipPolicy.shouldEvaluateUDP(flow.metaData) else { return false }
 
         let parentFlowIdentifier = UUID()
         let plan = flowDecisionCoordinator.planUDPFlow(

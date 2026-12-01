@@ -1,12 +1,15 @@
 use anyhow::{Context, Result};
+use std::collections::HashSet;
 
 use crate::catalog::{self, Catalog};
+pub use crate::endpoints::{
+    controller_port, network_extension_socks_port, CONTROLLER_SECRET, DNS_LISTEN_PORT, DNS_NAMESERVERS,
+};
 use crate::gfw;
 use crate::log;
 use crate::paths;
+pub use crate::strategy::{default_group, unmatched_is_direct, unmatched_target, via_target};
 use crate::strategy::{InboundMode, RoutingProfile, Strategy};
-
-pub const CONTROLLER_SECRET: &str = "myproxy-local";
 
 /// Addresses and names that must stay on the local network. These rules are
 /// compiled ahead of user rules so a broad user matcher cannot send local
@@ -32,17 +35,18 @@ const DEFAULT_DIRECT_RULES: &[&str] = &[
     "IP-CIDR6,ff00::/8,DIRECT,no-resolve",
 ];
 
-/// Mirrored by `DNSProxyUpstreamResolver.mihomoDNS`, where the Network
-/// Extension DNS provider relays public system lookups.
-pub const DNS_LISTEN_PORT: u16 = 1053;
+const BUILTIN_BILIBILI_LIVE_CDN_RULES: &[&str] = &[
+    "DOMAIN-SUFFIX,bilivideo.com,DIRECT",
+    "DOMAIN-SUFFIX,bilivideo.cn,DIRECT",
+    "DOMAIN-SUFFIX,bilivideo.net,DIRECT",
+];
 
-/// Resolvers Mihomo uses for its own lookups.
-///
-/// macOS hands the Network Extension DNS provider the *queried name* as the
-/// flow endpoint instead of the resolver address. When a LAN name, or any
-/// name while Mihomo is unavailable, has to be answered directly, the
-/// provider dials this list instead of the endpoint it sees.
-pub const DNS_NAMESERVERS: [&str; 2] = ["1.1.1.1", "8.8.8.8"];
+/// The resolver fragment keeps AAAA, SVCB, and HTTPS IPv6 hints out while
+/// leaving global IPv6 enabled for domains without the user rule toggle.
+const DNS_IPV4_ONLY_NAMESERVERS: [&str; 2] = [
+    "udp://1.1.1.1#disable-ipv6=true&disable-qtype-64=true&disable-qtype-65=true",
+    "udp://8.8.8.8#disable-ipv6=true&disable-qtype-64=true&disable-qtype-65=true",
+];
 
 /// Health-check URL for fallback / url-test groups.
 const AUTO_GROUP_PROBE_URL: &str = "https://www.gstatic.com/generate_204";
@@ -52,10 +56,6 @@ const AUTO_GROUP_PROBE_INTERVAL_SECS: i64 = 30;
 const AUTO_GROUP_PROBE_TIMEOUT_MS: i64 = 3000;
 /// Mark a member down after this many failed probes, then use the next alive one.
 const AUTO_GROUP_MAX_FAILED_TIMES: i64 = 2;
-
-pub fn controller_port(mixed_port: u16) -> u16 {
-    mixed_port.saturating_add(107)
-}
 
 pub fn compile(strategy: &Strategy, catalog: &Catalog) -> Result<String> {
     let request = if strategy.system_extension {
@@ -83,13 +83,14 @@ pub fn compile_with_inbound_plan(
     log::info(
         "compile",
         format!(
-            "runtime.yaml nodes={} groups={} rule_sets={} compiled_rules={} tun={} se={} mixed={} extension={} routing={}",
+            "runtime.yaml nodes={} groups={} rule_sets={} compiled_rules={} tun={} se={} tailscale={} mixed={} extension={} routing={}",
             catalog.nodes.len(),
             strategy.groups.len(),
             strategy.rule_sets.len(),
             compiled,
             strategy.tun,
             strategy.system_extension,
+            strategy.tailscale,
             strategy.mixed_mode.as_str(),
             strategy.extension_mode.as_str(),
             strategy.routing_profile.as_str()
@@ -114,7 +115,7 @@ fn try_compile_root(
     request: Option<&crate::network_extension::EnableRequest>,
 ) -> Result<serde_yaml::Mapping> {
     let mut root = serde_yaml::Mapping::new();
-    root.insert("allow-lan".into(), false.into());
+    root.insert("allow-lan".into(), strategy.mixed_lan.into());
     root.insert("bind-address".into(), "127.0.0.1".into());
     root.insert("mode".into(), "rule".into());
     root.insert("log-level".into(), "info".into());
@@ -134,16 +135,26 @@ fn try_compile_root(
         // for those relays (and for proxy-server name resolution), but leave
         // packet-level hijacking to the DNS provider; `dns-hijack` only makes
         // sense on the TUN/utun path.
-        insert_dns(&mut root, false);
+        insert_dns(&mut root, false, strategy);
     } else if strategy.tun {
-        insert_tun_intercept(&mut root);
+        insert_tun_intercept(&mut root, strategy);
     }
 
-    let proxies: Vec<serde_yaml::Value> = catalog.nodes.iter().map(|n| n.raw.clone()).collect();
+    let mut proxies: Vec<serde_yaml::Value> =
+        catalog.nodes.iter().map(|n| n.raw.clone()).collect();
+    if strategy.tailscale {
+        proxies.push(tailscale_proxy(strategy.mixed_port));
+    }
     root.insert("proxies".into(), serde_yaml::Value::Sequence(proxies));
 
     let mut groups = Vec::new();
     for group in &strategy.groups {
+        for pin in catalog::missing_pins(group, catalog) {
+            log::warn(
+                "catalog",
+                format!("group {} skip missing pin {}", group.name, pin),
+            );
+        }
         let mut members = catalog::resolve_group_members(group, catalog);
         if members.is_empty() {
             log::warn(
@@ -172,7 +183,15 @@ fn try_compile_root(
     insert_rule_providers(&mut root, strategy);
 
     let mut rules = Vec::new();
+    if strategy.tailscale {
+        append_tailnet_rules(&mut rules);
+    }
     append_default_direct_rules(&mut rules);
+    rules.extend(
+        BUILTIN_BILIBILI_LIVE_CDN_RULES
+            .iter()
+            .map(|rule| (*rule).to_string()),
+    );
     append_gfw_inlet_rules(&mut rules, strategy, request);
     for set in &strategy.rule_sets {
         for matcher in &set.matchers {
@@ -180,7 +199,7 @@ fn try_compile_root(
                 continue;
             };
             let routed = wrap_gfw_condition(&condition, &set.via, matcher.kind.as_str());
-            let target = rule_via_target(&set.via, strategy);
+            let target = via_target(&set.via, strategy);
             let se_app = matcher.kind == "app" && strategy.system_extension;
             let inlet_names = se_app.then(|| network_extension_inlet_names(request));
             if se_app {
@@ -228,6 +247,31 @@ fn try_compile_root(
 
 fn append_default_direct_rules(rules: &mut Vec<String>) {
     rules.extend(DEFAULT_DIRECT_RULES.iter().map(|rule| (*rule).to_string()));
+}
+
+fn tailscale_proxy(mixed_port: u16) -> serde_yaml::Value {
+    let mut item = serde_yaml::Mapping::new();
+    item.insert("name".into(), crate::tailscale::PROXY_NAME.into());
+    item.insert("type".into(), "socks5".into());
+    item.insert("server".into(), "127.0.0.1".into());
+    item.insert(
+        "port".into(),
+        crate::endpoints::tailscale_socks_port(mixed_port).into(),
+    );
+    item.insert("udp".into(), true.into());
+    serde_yaml::Value::Mapping(item)
+}
+
+/// Tailnet rules precede the local DIRECT bypasses (`fd7a:115c:a1e0::/48` is
+/// inside `fc00::/7`) and every user rule, including a user's own Tailscale
+/// DIRECT rule left from the official client.
+fn append_tailnet_rules(rules: &mut Vec<String>) {
+    use crate::tailscale::{MAGICDNS_SUFFIX, PROXY_NAME, TAILNET_IPV4, TAILNET_IPV6};
+    // Under TUN the node's own WireGuard and control traffic would loop back into it.
+    rules.push("PROCESS-NAME,tailscaled,DIRECT".into());
+    rules.push(format!("IP-CIDR,{TAILNET_IPV4},{PROXY_NAME},no-resolve"));
+    rules.push(format!("IP-CIDR6,{TAILNET_IPV6},{PROXY_NAME},no-resolve"));
+    rules.push(format!("DOMAIN-SUFFIX,{MAGICDNS_SUFFIX},{PROXY_NAME}"));
 }
 
 fn matcher_condition(matcher: &crate::strategy::Matcher) -> Option<String> {
@@ -291,27 +335,12 @@ fn wrap_gfw_condition(condition: &str, via: &str, kind: &str) -> String {
     }
 }
 
-fn rule_via_target(via: &str, strategy: &Strategy) -> String {
-    if let Some(group) = gfw::gfw_group(via) {
-        return via_target(group, strategy);
-    }
-    via_target(via, strategy)
-}
-
 fn gfw_socks_prefix(port: u16) -> String {
     format!("myproxy-network-extension-socks-gfw-{port}")
 }
 
 fn gfw_sub_rule_name(port: u16) -> String {
     format!("gfw-{port}")
-}
-
-fn gfw_inlet_group(name: &str, strategy: &Strategy) -> String {
-    if let Some(group) = gfw::gfw_group(name) {
-        via_target(group, strategy)
-    } else {
-        via_target(name, strategy)
-    }
 }
 
 fn network_extension_inlet_names(
@@ -342,7 +371,7 @@ fn append_gfw_inlet_rules(
     for port in &plan.gfw_ports {
         let prefix = gfw_socks_prefix(port.port);
         let names = format!("{prefix}-ipv4/{prefix}-ipv6");
-        let group = gfw_inlet_group(&port.name, strategy);
+        let group = via_target(&port.name, strategy);
         rules.push(format!(
             "AND,((IN-NAME,{names}),(RULE-SET,{})),{group}",
             gfw::PROVIDER
@@ -364,7 +393,7 @@ fn insert_gfw_sub_rules(
     }
     let mut sub = serde_yaml::Mapping::new();
     for port in &plan.gfw_ports {
-        let group = gfw_inlet_group(&port.name, strategy);
+        let group = via_target(&port.name, strategy);
         let items = vec![
             serde_yaml::Value::String(format!("RULE-SET,{},{group}", gfw::PROVIDER)),
             serde_yaml::Value::String("MATCH,DIRECT".into()),
@@ -431,7 +460,67 @@ fn yaml_strings(items: &[&str]) -> serde_yaml::Value {
 /// packets sent to arbitrary resolvers; the Network Extension DNS provider
 /// performs that interception on the system resolver path, so SE omits the
 /// `dns-hijack` option while sharing the resolver configuration.
-fn insert_dns(root: &mut serde_yaml::Mapping, hijack: bool) {
+fn dns_ipv4_only_domains(strategy: &Strategy) -> Vec<(String, String)> {
+    let mut seen = HashSet::new();
+    let mut domains = Vec::new();
+    for set in &strategy.rule_sets {
+        if !set.dns_ipv4_only {
+            continue;
+        }
+        for matcher in &set.matchers {
+            let (rule_kind, policy_domain, value) = match matcher.kind.as_str() {
+                "suffix" => (
+                    "DOMAIN-SUFFIX",
+                    format!(
+                        "+.{}",
+                        matcher
+                            .value
+                            .trim_start_matches("*.")
+                            .trim_start_matches('.')
+                    ),
+                    matcher
+                        .value
+                        .trim_start_matches("*.")
+                        .trim_start_matches('.')
+                        .to_string(),
+                ),
+                "domain" if matcher.value.starts_with("*.") => (
+                    "DOMAIN-SUFFIX",
+                    format!(
+                        "+.{}",
+                        matcher
+                            .value
+                            .trim_start_matches("*.")
+                            .trim_start_matches('.')
+                    ),
+                    matcher
+                        .value
+                        .trim_start_matches("*.")
+                        .trim_start_matches('.')
+                        .to_string(),
+                ),
+                "domain" => (
+                    "DOMAIN",
+                    matcher.value.clone(),
+                    matcher.value.clone(),
+                ),
+                _ => continue,
+            };
+            let value = value.trim().trim_end_matches('.').to_ascii_lowercase();
+            let policy_domain = policy_domain.trim().trim_end_matches('.').to_ascii_lowercase();
+            if value.is_empty() || policy_domain.is_empty() {
+                continue;
+            }
+            let rule = format!("{rule_kind},{value},real-ip");
+            if seen.insert((rule.clone(), policy_domain.clone())) {
+                domains.push((rule, policy_domain));
+            }
+        }
+    }
+    domains
+}
+
+fn insert_dns(root: &mut serde_yaml::Mapping, hijack: bool, strategy: &Strategy) {
     let mut dns = serde_yaml::Mapping::new();
     dns.insert("enable".into(), true.into());
     dns.insert(
@@ -442,15 +531,48 @@ fn insert_dns(root: &mut serde_yaml::Mapping, hijack: bool) {
     dns.insert("enhanced-mode".into(), "fake-ip".into());
     // Mirrored by `DNSProxyUpstreamResolver.mihomoFakeIPNetwork`.
     dns.insert("fake-ip-range".into(), "198.18.0.1/16".into());
+    dns.insert("fake-ip-filter-mode".into(), "rule".into());
+    // MagicDNS names only resolve inside the node, so they must keep a fake-ip
+    // even if a user rule asks for real IPv4 answers. The first match wins.
+    let tailnet = format!("DOMAIN-SUFFIX,{},fake-ip", crate::tailscale::MAGICDNS_SUFFIX);
+    let mut fake_ip_filter = Vec::new();
+    if strategy.tailscale {
+        fake_ip_filter.push(tailnet.as_str());
+    }
+    fake_ip_filter.extend([
+        "DOMAIN-SUFFIX,lan,real-ip",
+        "DOMAIN-SUFFIX,local,real-ip",
+        "DOMAIN,localhost,real-ip",
+    ]);
+    let ipv4_domains = dns_ipv4_only_domains(strategy);
+    fake_ip_filter.extend(ipv4_domains.iter().map(|(rule, _)| rule.as_str()));
     dns.insert(
         "fake-ip-filter".into(),
-        yaml_strings(&["*.lan", "*.local", "localhost"]),
+        serde_yaml::Value::Sequence(
+            fake_ip_filter
+                .into_iter()
+                .map(|value| serde_yaml::Value::String(value.into()))
+                .collect(),
+        ),
     );
     dns.insert(
         "default-nameserver".into(),
         yaml_strings(&["8.8.8.8", "1.1.1.1"]),
     );
     dns.insert("nameserver".into(), yaml_strings(&DNS_NAMESERVERS));
+    let mut nameserver_policy = serde_yaml::Mapping::new();
+    for (_, domain) in &ipv4_domains {
+        nameserver_policy.insert(
+            domain.clone().into(),
+            yaml_strings(&DNS_IPV4_ONLY_NAMESERVERS),
+        );
+    }
+    if !nameserver_policy.is_empty() {
+        dns.insert(
+            "nameserver-policy".into(),
+            serde_yaml::Value::Mapping(nameserver_policy),
+        );
+    }
     dns.insert(
         "proxy-server-nameserver".into(),
         yaml_strings(&["8.8.8.8", "1.1.1.1"]),
@@ -468,7 +590,7 @@ fn insert_dns(root: &mut serde_yaml::Mapping, hijack: bool) {
     }
 }
 
-fn insert_tun_intercept(root: &mut serde_yaml::Mapping) {
+fn insert_tun_intercept(root: &mut serde_yaml::Mapping, strategy: &Strategy) {
     let mut tun = serde_yaml::Mapping::new();
     tun.insert("enable".into(), true.into());
     tun.insert("stack".into(), "system".into());
@@ -477,7 +599,7 @@ fn insert_tun_intercept(root: &mut serde_yaml::Mapping) {
     tun.insert("auto-detect-interface".into(), true.into());
     root.insert("tun".into(), serde_yaml::Value::Mapping(tun));
 
-    insert_dns(root, true);
+    insert_dns(root, true, strategy);
 
     let mut http = serde_yaml::Mapping::new();
     http.insert(
@@ -511,15 +633,6 @@ fn insert_tun_intercept(root: &mut serde_yaml::Mapping) {
     root.insert("sniffer".into(), serde_yaml::Value::Mapping(sniffer));
 }
 
-pub fn network_extension_socks_port(mixed_port: u16) -> u16 {
-    let port = mixed_port.saturating_add(1);
-    if port == controller_port(mixed_port) {
-        port.saturating_add(1)
-    } else {
-        port
-    }
-}
-
 pub fn inbound_proxy(mode: InboundMode, strategy: &Strategy) -> Option<String> {
     match mode {
         InboundMode::Rule => None,
@@ -545,10 +658,16 @@ fn insert_inbound_listeners(
 }
 
 fn push_mixed_listener(listeners: &mut Vec<serde_yaml::Value>, strategy: &Strategy) {
+    // Mihomo's Go listener makes :: dual-stack; two wildcard sockets collide on macOS and Linux.
+    let host = if strategy.mixed_lan {
+        "::"
+    } else {
+        "127.0.0.1"
+    };
     let mut item = serde_yaml::Mapping::new();
     item.insert("name".into(), "myproxy-mixed".into());
     item.insert("type".into(), "mixed".into());
-    item.insert("listen".into(), "127.0.0.1".into());
+    item.insert("listen".into(), host.into());
     item.insert("port".into(), strategy.mixed_port.into());
     if let Some(proxy) = inbound_proxy(strategy.mixed_mode, strategy) {
         item.insert("proxy".into(), proxy.into());
@@ -626,66 +745,6 @@ fn push_socks_pair(
         );
         listeners.push(serde_yaml::Value::Mapping(item));
     }
-}
-
-pub fn via_target(via: &str, strategy: &Strategy) -> String {
-    let via = via.trim();
-    if let Some(group) = gfw::gfw_group(via) {
-        return via_target(group, strategy);
-    }
-    match via.to_ascii_lowercase().as_str() {
-        "direct" => "DIRECT".into(),
-        "reject" => "REJECT".into(),
-        _ => {
-            if let Some(name) = via.strip_prefix("node:") {
-                name.to_string()
-            } else if let Some(name) = via.strip_prefix("group:") {
-                resolve_group_target(name, strategy)
-            } else {
-                resolve_group_target(via, strategy)
-            }
-        }
-    }
-}
-
-fn resolve_group_target(via: &str, strategy: &Strategy) -> String {
-    if let Some(group) = strategy
-        .groups
-        .iter()
-        .find(|group| group.name.eq_ignore_ascii_case(via))
-    {
-        return group.name.clone();
-    }
-    if via.eq_ignore_ascii_case("default") || via.eq_ignore_ascii_case("proxy") {
-        return default_group(strategy).to_string();
-    }
-    via.to_string()
-}
-
-pub fn unmatched_target(strategy: &Strategy) -> String {
-    match strategy.routing_profile {
-        RoutingProfile::Allowlist | RoutingProfile::Gfwlist => "DIRECT".into(),
-        RoutingProfile::Group | RoutingProfile::Chinadirect => {
-            let via = strategy.unmatched_via.trim();
-            if via.is_empty() || via.eq_ignore_ascii_case("direct") {
-                if strategy.routing_profile == RoutingProfile::Chinadirect {
-                    default_group(strategy).to_string()
-                } else {
-                    "DIRECT".into()
-                }
-            } else {
-                via_target(via, strategy)
-            }
-        }
-    }
-}
-
-pub fn unmatched_is_direct(strategy: &Strategy) -> bool {
-    unmatched_target(strategy).eq_ignore_ascii_case("DIRECT")
-}
-
-pub fn default_group(strategy: &Strategy) -> &str {
-    strategy.default_group_name()
 }
 
 #[cfg(test)]
@@ -773,11 +832,40 @@ mod tests {
         let root = compiled(&strategy);
         assert!(!root.contains_key("rule-providers"));
         let rules = rule_strings(&root);
+        assert!(rules.contains(&"DOMAIN-SUFFIX,bilivideo.com,DIRECT"));
+        assert!(rules.contains(&"DOMAIN-SUFFIX,bilivideo.cn,DIRECT"));
+        assert!(rules.contains(&"DOMAIN-SUFFIX,bilivideo.net,DIRECT"));
         assert!(rules
             .iter()
             .any(|rule| rule.starts_with("DOMAIN-SUFFIX,telegram.org,")));
         assert!(!rules.iter().any(|rule| rule.starts_with("RULE-SET,")));
         assert_eq!(rules.last().copied(), Some("MATCH,DIRECT"));
+    }
+
+    #[test]
+    fn builtin_bilibili_direct_precedes_user_proxy_rule() {
+        let mut strategy = Strategy::default();
+        strategy.rule_sets.push(crate::strategy::RuleSet {
+            id: "bilibili-proxy".into(),
+            name: "Bilibili proxy override".into(),
+            via: "PROXY".into(),
+            dns_ipv4_only: false,
+            matchers: vec![crate::strategy::Matcher {
+                kind: "suffix".into(),
+                value: "bilivideo.com".into(),
+            }],
+        });
+        let root = compiled(&strategy);
+        let rules = rule_strings(&root);
+        let builtin = rules
+            .iter()
+            .position(|rule| *rule == "DOMAIN-SUFFIX,bilivideo.com,DIRECT")
+            .expect("builtin Bilibili direct rule");
+        let proxy = rules
+            .iter()
+            .position(|rule| *rule == "DOMAIN-SUFFIX,bilivideo.com,PROXY")
+            .expect("user Bilibili proxy rule");
+        assert!(builtin < proxy, "builtin={builtin} proxy={proxy}");
     }
 
     #[test]
@@ -927,7 +1015,7 @@ mod tests {
     #[test]
     fn system_extension_dns_engine_has_no_packet_hijack() {
         let mut root = serde_yaml::Mapping::new();
-        insert_dns(&mut root, false);
+        insert_dns(&mut root, false, &Strategy::default());
 
         let dns = root
             .get("dns")
@@ -941,13 +1029,69 @@ mod tests {
             )))
         );
         assert!(!dns.contains_key("dns-hijack"));
+        assert!(!dns.contains_key("nameserver-policy"));
         assert!(!root.contains_key("tun"));
+    }
+
+    #[test]
+    fn dns_engine_uses_real_ipv4_answers_for_enabled_rule_domains() {
+        let mut strategy = Strategy::default();
+        strategy.rule_sets.push(crate::strategy::RuleSet {
+            id: "bilibili".into(),
+            name: "Bilibili".into(),
+            via: "DIRECT".into(),
+            dns_ipv4_only: true,
+            matchers: vec![crate::strategy::Matcher {
+                kind: "suffix".into(),
+                value: "bilivideo.com".into(),
+            }],
+        });
+        let mut root = serde_yaml::Mapping::new();
+        insert_dns(&mut root, false, &strategy);
+
+        let dns = root
+            .get("dns")
+            .and_then(serde_yaml::Value::as_mapping)
+            .expect("DNS mapping");
+        assert_eq!(dns.get("ipv6"), Some(&serde_yaml::Value::Bool(true)));
+        assert_eq!(
+            dns.get("fake-ip-filter-mode"),
+            Some(&serde_yaml::Value::String("rule".into()))
+        );
+
+        let filters = dns
+            .get("fake-ip-filter")
+            .and_then(serde_yaml::Value::as_sequence)
+            .expect("fake-ip filter")
+            .iter()
+            .map(|value| value.as_str().expect("filter entry"))
+            .collect::<Vec<_>>();
+        assert!(filters.contains(&"DOMAIN-SUFFIX,lan,real-ip"));
+        assert!(filters.contains(&"DOMAIN-SUFFIX,local,real-ip"));
+        assert!(filters.contains(&"DOMAIN,localhost,real-ip"));
+        assert!(filters.contains(&"DOMAIN-SUFFIX,bilivideo.com,real-ip"));
+
+        let policy = dns
+            .get("nameserver-policy")
+            .and_then(serde_yaml::Value::as_mapping)
+            .expect("nameserver policy");
+        let servers = policy
+            .get("+.bilivideo.com")
+            .and_then(serde_yaml::Value::as_sequence)
+            .expect("IPv4-only policy servers");
+        assert_eq!(
+            servers,
+            &DNS_IPV4_ONLY_NAMESERVERS
+                .iter()
+                .map(|server| serde_yaml::Value::String((*server).into()))
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
     fn dns_engine_nameservers_match_the_provider_fallback_list() {
         let mut root = serde_yaml::Mapping::new();
-        insert_dns(&mut root, false);
+        insert_dns(&mut root, false, &Strategy::default());
 
         let nameservers = root
             .get("dns")
@@ -971,7 +1115,7 @@ mod tests {
     #[test]
     fn tun_dns_engine_hijacks_udp_and_tcp_port_53() {
         let mut root = serde_yaml::Mapping::new();
-        insert_tun_intercept(&mut root);
+        insert_tun_intercept(&mut root, &Strategy::default());
 
         let tun = root
             .get("tun")
@@ -1057,6 +1201,76 @@ mod tests {
             Some(u64::from(strategy.mixed_port))
         );
         assert_eq!(proxy_field(mixed), None);
+        assert_eq!(
+            root.get("allow-lan").and_then(serde_yaml::Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            listeners(&root)
+                .into_iter()
+                .filter(|item| {
+                    item.get("type").and_then(serde_yaml::Value::as_str) == Some("mixed")
+                })
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn mixed_lan_opens_mixed_only() {
+        let mut strategy = Strategy::default();
+        strategy.mixed_lan = true;
+        strategy.system_extension = true;
+        let root = compiled(&strategy);
+        assert_eq!(
+            root.get("allow-lan").and_then(serde_yaml::Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            root.get("bind-address").and_then(serde_yaml::Value::as_str),
+            Some("127.0.0.1")
+        );
+        assert_eq!(
+            root.get("external-controller")
+                .and_then(serde_yaml::Value::as_str)
+                .and_then(|value| value.split(':').next()),
+            Some("127.0.0.1")
+        );
+        let mixed = mixed_listener(&root);
+        assert_eq!(
+            mixed.get("listen").and_then(serde_yaml::Value::as_str),
+            Some("::")
+        );
+        assert_eq!(
+            listeners(&root)
+                .into_iter()
+                .filter(|item| {
+                    item.get("type").and_then(serde_yaml::Value::as_str) == Some("mixed")
+                })
+                .count(),
+            1
+        );
+        assert!(listeners(&root)
+            .into_iter()
+            .all(|item| listener_name(item) != "myproxy-mixed-ipv6"));
+        assert_eq!(proxy_field(mixed), None);
+        for listener in listeners(&root) {
+            if listener_name(listener) == "myproxy-mixed" {
+                continue;
+            }
+            assert!(matches!(
+                listener.get("listen").and_then(serde_yaml::Value::as_str),
+                Some("127.0.0.1") | Some("::1")
+            ));
+        }
+        let dns = root
+            .get("dns")
+            .and_then(serde_yaml::Value::as_mapping)
+            .expect("dns");
+        assert_eq!(
+            dns.get("listen").and_then(serde_yaml::Value::as_str),
+            Some("127.0.0.1:1053")
+        );
     }
 
     #[test]
@@ -1144,6 +1358,7 @@ mod tests {
             id: "safari".into(),
             name: "Safari".into(),
             via: "gfw:Default".into(),
+            dns_ipv4_only: false,
             matchers: vec![crate::strategy::Matcher {
                 kind: "suffix".into(),
                 value: "example.com".into(),
@@ -1229,6 +1444,7 @@ mod tests {
             id: "safari".into(),
             name: "Safari".into(),
             via: "gfw:Default".into(),
+            dns_ipv4_only: false,
             matchers: vec![crate::strategy::Matcher {
                 kind: "suffix".into(),
                 value: "example.com".into(),
@@ -1257,17 +1473,98 @@ mod tests {
     }
 
     #[test]
-    fn gfwlist_runtime_passes_mihomo_test() {
+    fn tailscale_off_emits_no_tailnet_proxy_or_rules() {
+        let mut strategy = Strategy::default();
+        strategy.system_extension = true;
+        let root = compiled(&strategy);
+        assert!(!serde_yaml::to_string(&root)
+            .expect("yaml")
+            .contains(crate::tailscale::PROXY_NAME));
+        assert!(!rule_strings(&root)
+            .iter()
+            .any(|rule| rule.contains("tailscaled") || rule.contains("ts.net")));
+        assert_eq!(rule_strings(&root)[0], DEFAULT_DIRECT_RULES[0]);
+    }
+
+    #[test]
+    fn tailscale_routes_the_tailnet_before_local_and_user_direct_rules() {
+        let mut strategy = Strategy::default();
+        strategy.tailscale = true;
+        strategy.system_extension = true;
+        strategy.rule_sets.insert(
+            0,
+            crate::strategy::RuleSet {
+                id: "tailscale".into(),
+                name: "Tailscale".into(),
+                via: "DIRECT".into(),
+                dns_ipv4_only: true,
+                matchers: vec![
+                    crate::strategy::Matcher::cidr("100.64.0.0/10".into()),
+                    crate::strategy::Matcher::cidr("fd7a:115c:a1e0::/48".into()),
+                    crate::strategy::Matcher::suffix("ts.net".into()),
+                    crate::strategy::Matcher::app("Tailscale".into()),
+                ],
+            },
+        );
+        let root = compiled(&strategy);
+        let rules = rule_strings(&root);
+        assert_eq!(
+            rules[..4],
+            [
+                "PROCESS-NAME,tailscaled,DIRECT",
+                "IP-CIDR,100.64.0.0/10,myproxy-tailscale,no-resolve",
+                "IP-CIDR6,fd7a:115c:a1e0::/48,myproxy-tailscale,no-resolve",
+                "DOMAIN-SUFFIX,ts.net,myproxy-tailscale",
+            ]
+        );
+        let position = |rule: &str| rules.iter().position(|item| *item == rule).expect(rule);
+        assert!(position("IP-CIDR6,fc00::/7,DIRECT,no-resolve") > 3);
+        assert!(position("IP-CIDR,100.64.0.0/10,DIRECT,no-resolve") > 3);
+        assert!(position("DOMAIN-SUFFIX,ts.net,DIRECT") > 3);
+
+        let proxy = root
+            .get("proxies")
+            .and_then(serde_yaml::Value::as_sequence)
+            .and_then(|proxies| {
+                proxies.iter().find(|item| {
+                    item.get("name").and_then(serde_yaml::Value::as_str)
+                        == Some(crate::tailscale::PROXY_NAME)
+                })
+            })
+            .expect("tailscale proxy");
+        assert_eq!(proxy.get("type").and_then(serde_yaml::Value::as_str), Some("socks5"));
+        assert_eq!(
+            proxy.get("server").and_then(serde_yaml::Value::as_str),
+            Some("127.0.0.1")
+        );
+        assert_eq!(
+            proxy.get("port").and_then(serde_yaml::Value::as_u64),
+            Some(u64::from(crate::endpoints::tailscale_socks_port(
+                strategy.mixed_port
+            )))
+        );
+        assert_eq!(proxy.get("udp").and_then(serde_yaml::Value::as_bool), Some(true));
+
+        let filter: Vec<&str> = root["dns"]["fake-ip-filter"]
+            .as_sequence()
+            .expect("fake-ip-filter")
+            .iter()
+            .map(|item| item.as_str().expect("filter rule"))
+            .collect();
+        assert_eq!(filter[0], "DOMAIN-SUFFIX,ts.net,fake-ip");
+        assert!(filter.contains(&"DOMAIN-SUFFIX,ts.net,real-ip"));
+        assert!(mihomo_accepts(root, "tailscale"));
+    }
+
+    /// `true` when the bundled core is absent, so checkouts without it still test.
+    fn mihomo_accepts(root: serde_yaml::Mapping, label: &str) -> bool {
         let bin = crate::paths::bundled_mihomo();
         if !bin.is_file() {
-            return;
+            return true;
         }
-        let mut strategy = Strategy::default();
-        strategy.routing_profile = RoutingProfile::Gfwlist;
-        let root = compiled(&strategy);
         let yaml = serde_yaml::to_string(&serde_yaml::Value::Mapping(root)).expect("yaml");
         let dir = std::env::temp_dir().join(format!(
-            "myproxy-gfw-t-{}-{}",
+            "myproxy-{label}-t-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1286,6 +1583,13 @@ mod tests {
             .status()
             .expect("mihomo -t");
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(status.success(), "mihomo -t failed: {status}");
+        status.success()
+    }
+
+    #[test]
+    fn gfwlist_runtime_passes_mihomo_test() {
+        let mut strategy = Strategy::default();
+        strategy.routing_profile = RoutingProfile::Gfwlist;
+        assert!(mihomo_accepts(compiled(&strategy), "gfw"), "mihomo -t failed");
     }
 }

@@ -14,6 +14,9 @@ fi
 if [[ ! -x resources/mihomo/mihomo ]]; then
   scripts/fetch-mihomo.sh
 fi
+if [[ ! -x resources/tailscale/tailscaled || ! -x resources/tailscale/tailscale ]]; then
+  scripts/fetch-tailscale.sh
+fi
 
 host_profile="${MYPROXY_HOST_DEVID_PROFILE_PATH:-}"
 extension_profile="${MYPROXY_NETWORK_EXTENSION_DEVID_PROFILE_PATH:-}"
@@ -48,6 +51,8 @@ fi
 cp target/release/myproxy "$app/Contents/MacOS/myproxy"
 cp target/release/myproxyctl "$app/Contents/MacOS/myproxyctl"
 cp resources/mihomo/mihomo "$app/Contents/MacOS/mihomo"
+cp resources/tailscale/tailscaled "$app/Contents/MacOS/tailscaled"
+cp resources/tailscale/tailscale "$app/Contents/MacOS/tailscale"
 cp -R resources/sparkle/Sparkle.framework "$app/Contents/Frameworks/Sparkle.framework"
 cp packaging/macos/zh-Hans.lproj/InfoPlist.strings \
   "$app/Contents/Resources/zh-Hans.lproj/InfoPlist.strings"
@@ -89,6 +94,11 @@ sign_nested() {
   fi
   codesign --force "${extra[@]}" --identifier local.harry.myproxy.mihomo \
     --sign "$sign_identity" "$app/Contents/MacOS/mihomo"
+  # The Network Extension trusts this identifier, so the node's own traffic stays native.
+  codesign --force "${extra[@]}" --identifier local.harry.myproxy.tailscaled \
+    --sign "$sign_identity" "$app/Contents/MacOS/tailscaled"
+  codesign --force "${extra[@]}" --identifier local.harry.myproxy.tailscale-cli \
+    --sign "$sign_identity" "$app/Contents/MacOS/tailscale"
   codesign --force "${extra[@]}" --sign "$sign_identity" "$app/Contents/MacOS/myproxyctl"
   if [[ -d "$app/Contents/Frameworks/Sparkle.framework/Versions/B" ]]; then
     local sparkle="$app/Contents/Frameworks/Sparkle.framework/Versions/B"

@@ -153,7 +153,7 @@ fn execute(request: Request) -> Result<Snapshot> {
         }
     };
     let core_health = if matches!(request, Request::Status) {
-        supervisor.observe(&strategy)
+        supervisor.observe()
     } else {
         supervisor.last_health()
     };
@@ -244,6 +244,7 @@ mod tests {
             runtime: Some(RuntimeIdentity {
                 generation: 1,
                 mixed_port: 7890,
+                mixed_lan: false,
             }),
             controller_ready: true,
             core_health: crate::supervisor::CoreHealth::ready("Default"),

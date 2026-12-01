@@ -5,11 +5,10 @@ import MyproxyNetworkShared
 
 enum UDPFlowSessionError: Error, LocalizedError, Sendable {
     case cancelled
+    case idleTimedOut
     case flowOpenFailed(String)
     case flowReadFailed(String)
     case flowWriteFailed(String)
-    case datagramTooLarge(limit: Int, actual: Int)
-    case outboundQueueFull(maximumDatagrams: Int, maximumBytes: Int)
     case responseQueueFull(maximumDatagrams: Int, maximumBytes: Int)
     case tooManyConversations(limit: Int)
     case globalConversationLimit(limit: Int)
@@ -24,16 +23,14 @@ enum UDPFlowSessionError: Error, LocalizedError, Sendable {
         switch self {
         case .cancelled:
             "The UDP flow stopped because App Routing stopped, slept, or changed generation."
+        case .idleTimedOut:
+            "The UDP conversation exceeded its idle timeout."
         case let .flowOpenFailed(message):
             "The intercepted UDP flow could not be opened: \(message)"
         case let .flowReadFailed(message):
             "Reading the intercepted UDP flow failed: \(message)"
         case let .flowWriteFailed(message):
             "Writing the intercepted UDP flow failed: \(message)"
-        case let .datagramTooLarge(limit, actual):
-            "The intercepted UDP datagram is \(actual) bytes; limit is \(limit)."
-        case let .outboundQueueFull(datagrams, bytes):
-            "The UDP outbound queue reached its safety limit of \(datagrams) datagrams or \(bytes) bytes."
         case let .responseQueueFull(datagrams, bytes):
             "The UDP response queue reached its safety limit of \(datagrams) datagrams or \(bytes) bytes."
         case let .tooManyConversations(limit):
@@ -72,6 +69,7 @@ private protocol UDPConversation: AnyObject, Sendable {
         completion: @escaping @Sendable (Error?) -> Void
     )
     func responseDelivered(bytes: Int)
+    func recordDropped()
     func resumeReceiving()
     func stop(error: Error?, reportTerminal: Bool)
 }
@@ -88,6 +86,8 @@ final class UDPFlowSession: @unchecked Sendable {
         static let maximumQueuedOutboundBytes = 4 * 1_024 * 1_024
         static let maximumQueuedResponseDatagrams = 128
         static let maximumQueuedResponseBytes = 4 * 1_024 * 1_024
+        static let idleTimeoutNanoseconds =
+            UInt64(NetworkRelayLimits.udpIdleTimeoutSeconds) * 1_000_000_000
     }
 
     private struct ConversationKey: Hashable, Sendable {
@@ -100,6 +100,9 @@ final class UDPFlowSession: @unchecked Sendable {
         let key: ConversationKey
         let plan: UDPFlowInterceptionPlan
         var conversation: (any UDPConversation)?
+        var lastActivity: UInt64 = 0
+        var rejection: String?
+        var droppedDatagrams: UInt64 = 0
         var pendingPayloads: ArraySlice<Data?> = []
         var ready = false
         var sendInFlight = false
@@ -113,6 +116,7 @@ final class UDPFlowSession: @unchecked Sendable {
     }
 
     private struct PendingResponse: Sendable {
+        let id = UUID()
         let conversationIdentifier: UUID
         let datagram: UDPFlowDatagram
     }
@@ -146,6 +150,11 @@ final class UDPFlowSession: @unchecked Sendable {
     private var writeInFlight = false
     private var opened = false
     private var finished = false
+    private var idleTimer: DispatchSourceTimer?
+    private var emptySince: UInt64?
+    private var parentState: AppRoutingRelayState = .connecting
+    private var parentDroppedDatagrams: UInt64 = 0
+    private var parentHadConversation = false
 
     init(
         id: UUID,
@@ -189,6 +198,8 @@ final class UDPFlowSession: @unchecked Sendable {
                         return
                     }
                     self.opened = true
+                    self.emptySince = DispatchTime.now().uptimeNanoseconds
+                    self.ensureIdleTimer()
                     self.readFromFlowIfPossible()
                 }
             }
@@ -219,7 +230,9 @@ final class UDPFlowSession: @unchecked Sendable {
               outboundBudget.byteCount
                 < Limits.maximumQueuedOutboundBytes * 3 / 4 else { return }
         readInFlight = true
-        UDPAppProxyFlowCompatibility.read(from: flow) { [weak self] datagrams, error in
+        UDPAppProxyFlowCompatibility.readSkippingUnsupported(
+            from: flow
+        ) { [weak self] datagrams, skipped, error in
             guard let self else { return }
             self.queue.async {
                 self.readInFlight = false
@@ -229,47 +242,93 @@ final class UDPFlowSession: @unchecked Sendable {
                     ))
                     return
                 }
-                guard let datagrams, !datagrams.isEmpty else {
+                guard let datagrams, !datagrams.isEmpty || skipped > 0 else {
                     self.finish(error: nil)
                     return
                 }
-                do {
-                    for datagram in datagrams {
-                        try self.enqueue(datagram)
-                    }
-                    self.readFromFlowIfPossible()
-                } catch {
-                    self.finish(error: error)
+                for _ in 0..<skipped {
+                    self.recordSessionDrop()
                 }
+                for datagram in datagrams where !self.finished {
+                    self.enqueue(datagram)
+                }
+                self.readFromFlowIfPossible()
             }
         }
     }
 
-    private func enqueue(_ datagram: UDPFlowDatagram) throws {
-        guard datagram.payload.count <= SOCKS5Limits.maximumUDPDatagramBytes else {
-            throw UDPFlowSessionError.datagramTooLarge(
-                limit: SOCKS5Limits.maximumUDPDatagramBytes,
-                actual: datagram.payload.count
-            )
-        }
-        guard outboundBudget.reserve(bytes: datagram.payload.count) else {
-            throw UDPFlowSessionError.outboundQueueFull(
-                maximumDatagrams: Limits.maximumQueuedOutboundDatagrams,
-                maximumBytes: Limits.maximumQueuedOutboundBytes
-            )
+    /// A datagram this session cannot route is dropped on its own; the other
+    /// destinations on the same socket keep relaying.
+    private func enqueue(_ datagram: UDPFlowDatagram) {
+        guard datagram.payload.count <= SOCKS5Limits.maximumUDPDatagramBytes,
+              outboundBudget.reserve(bytes: datagram.payload.count)
+        else {
+            recordSessionDrop()
+            return
         }
 
+        let record: ConversationRecord
         do {
-            let record = try conversationRecord(
+            record = try conversationRecord(
                 for: datagram.endpoint,
                 queryScope: queryScope(datagram.payload)
             )
-            record.pendingPayloads.append(datagram.payload)
-            drain(record)
         } catch {
             outboundBudget.release(bytes: datagram.payload.count)
-            throw error
+            recordSessionDrop()
+            return
         }
+        if let rejection = record.rejection {
+            outboundBudget.release(bytes: datagram.payload.count)
+            record.droppedDatagrams = Self.increment(record.droppedDatagrams)
+            record.lastActivity = DispatchTime.now().uptimeNanoseconds
+            publishRejection(record, reason: rejection)
+            // A socket that only reaches rejected destinations ends as before,
+            // so it does not hold a session slot until the idle timeout.
+            if !records.values.contains(where: { $0.conversation != nil }) {
+                finish(error: UDPFlowSessionError.rejected(rejection))
+            }
+            return
+        }
+        record.pendingPayloads.append(datagram.payload)
+        drain(record)
+    }
+
+    /// Counts a drop that has no conversation of its own against the flow's
+    /// parent activity.
+    private func recordSessionDrop() {
+        let parentIdentifier = initialPlan.activity.flowIdentifier
+        if let owner = records.values.first(where: {
+            $0.plan.activity.flowIdentifier == parentIdentifier
+        }) {
+            if let conversation = owner.conversation {
+                conversation.recordDropped()
+                return
+            }
+            if let rejection = owner.rejection {
+                owner.droppedDatagrams = Self.increment(owner.droppedDatagrams)
+                publishRejection(owner, reason: rejection)
+                return
+            }
+        }
+        // Once the parent's own conversation has reported, its activity holds
+        // real state and bytes; a bare snapshot here would overwrite them.
+        guard !parentHadConversation else { return }
+        parentDroppedDatagrams = Self.increment(parentDroppedDatagrams)
+        observerFactory(parentIdentifier)(
+            AppRoutingRelaySnapshot(
+                state: parentState,
+                uploadBytes: 0,
+                downloadBytes: 0,
+                error: nil,
+                localPort: nil,
+                droppedDatagrams: parentDroppedDatagrams
+            )
+        )
+    }
+
+    private static func increment(_ value: UInt64) -> UInt64 {
+        value == .max ? .max : value + 1
     }
 
     private func conversationRecord(
@@ -304,6 +363,7 @@ final class UDPFlowSession: @unchecked Sendable {
             } else {
                 // The payload refined the route, so the activity published at
                 // start never gets a conversation of its own.
+                parentState = .completed
                 observerFactory(initialPlan.activity.flowIdentifier)(
                     AppRoutingRelaySnapshot(
                         state: .completed,
@@ -320,10 +380,15 @@ final class UDPFlowSession: @unchecked Sendable {
         }
 
         let record = ConversationRecord(key: key, plan: plan)
+        if plan.activity.flowIdentifier == initialPlan.activity.flowIdentifier {
+            parentHadConversation = true
+        }
         record.admissionHeld = true
         records[key] = record
+        emptySince = nil
         do {
             try configure(record)
+            resetIdleTimeout(for: record)
             return record
         } catch {
             remove(record)
@@ -350,9 +415,9 @@ final class UDPFlowSession: @unchecked Sendable {
                 note: "The UDP flow was already owned when fail-open was requested; myproxy relayed this destination directly and measured it instead of silently losing the packet."
             )
         case .reject:
-            publishRejection(record, reason: "A matching App Routing rule rejected this UDP destination.")
-            throw UDPFlowSessionError.rejected(
-                "UDP destination \(Self.description(record.key.destination)) was rejected by App Routing."
+            holdRejection(
+                record,
+                reason: "A matching App Routing rule rejected this UDP destination."
             )
         case .mihomo:
             guard let proxy = record.plan.proxy else {
@@ -368,12 +433,9 @@ final class UDPFlowSession: @unchecked Sendable {
                         note: "The requested Mihomo UDP group listener was unavailable; this destination used the original path because profile-rules could not be selected here."
                     )
                 case .reject:
-                    publishRejection(
+                    holdRejection(
                         record,
                         reason: "The requested Mihomo UDP route was unavailable and this rule rejects fallback."
-                    )
-                    throw UDPFlowSessionError.rejected(
-                        "The requested Mihomo UDP route was unavailable and fallback is Reject."
                     )
                 }
                 return
@@ -473,10 +535,11 @@ final class UDPFlowSession: @unchecked Sendable {
         conversation.send(payload) { [weak self] error in
             guard let self else { return }
             self.queue.async {
-                guard !self.finished else { return }
+                guard !self.finished,
+                      self.records[record.key] === record else { return }
                 record.sendInFlight = false
                 if let error {
-                    self.finish(error: error)
+                    self.remove(record, error: error, reportTerminal: true)
                     return
                 }
                 if record.conversation is MihomoUDPConversation {
@@ -485,6 +548,7 @@ final class UDPFlowSession: @unchecked Sendable {
                 record.pendingPayloads[record.pendingPayloads.startIndex] = nil
                 record.pendingPayloads.removeFirst()
                 self.outboundBudget.release(bytes: payload.count)
+                self.resetIdleTimeout(for: record)
                 self.drain(record)
                 self.readFromFlowIfPossible()
             }
@@ -514,6 +578,11 @@ final class UDPFlowSession: @unchecked Sendable {
             self.queue.async {
                 guard !self.finished else { return }
                 self.writeInFlight = false
+                guard let pending = self.pendingResponses.first ?? nil,
+                      pending.id == response.id else {
+                    self.writeNextResponseIfNeeded()
+                    return
+                }
                 if let error {
                     self.finish(error: UDPFlowSessionError.flowWriteFailed(
                         error.localizedDescription
@@ -526,6 +595,7 @@ final class UDPFlowSession: @unchecked Sendable {
                 if let record = self.record(forConversation: response.conversationIdentifier),
                    let conversation = record.conversation {
                     conversation.responseDelivered(bytes: response.datagram.payload.count)
+                    self.resetIdleTimeout(for: record)
                     conversation.resumeReceiving()
                 }
                 self.writeNextResponseIfNeeded()
@@ -552,9 +622,20 @@ final class UDPFlowSession: @unchecked Sendable {
                 record,
                 note: "Mihomo SOCKS5 UDP setup failed before payload forwarding; this destination used the rule's Direct fallback. \(error.localizedDescription)"
             )
+            resetIdleTimeout(for: record)
             return
         }
-        finish(error: error)
+        remove(record, error: error, reportTerminal: true)
+    }
+
+    /// Keeps the rejected destination as a record without an upstream so later
+    /// datagrams to it are counted as drops instead of being re-planned.
+    private func holdRejection(_ record: ConversationRecord, reason: String) {
+        record.rejection = reason
+        if record.admissionHeld {
+            record.admissionHeld = false
+            releaseConversationAdmission()
+        }
     }
 
     private func publishRejection(
@@ -571,7 +652,7 @@ final class UDPFlowSession: @unchecked Sendable {
                 effectiveAction: .reject,
                 uploadDatagrams: 0,
                 downloadDatagrams: 0,
-                droppedDatagrams: 1,
+                droppedDatagrams: record.droppedDatagrams,
                 lastPayloadAt: Date()
             )
         )
@@ -582,21 +663,108 @@ final class UDPFlowSession: @unchecked Sendable {
         return records[key]
     }
 
-    private func remove(_ record: ConversationRecord) {
-        if let conversation = record.conversation {
-            recordKeyByConversationID.removeValue(forKey: conversation.id)
-            conversation.stop(error: nil, reportTerminal: false)
+    private func resetIdleTimeout(for record: ConversationRecord) {
+        record.lastActivity = DispatchTime.now().uptimeNanoseconds
+        ensureIdleTimer()
+    }
+
+    private func ensureIdleTimer() {
+        guard !finished, idleTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.setEventHandler { [weak self] in
+            self?.sweepIdle()
         }
+        timer.schedule(deadline: .now() + .nanoseconds(Int(Limits.idleTimeoutNanoseconds)))
+        idleTimer = timer
+        timer.resume()
+    }
+
+    /// Expires idle destinations, then ends the whole session once it has had
+    /// no destination for a full idle interval so its admission slot returns.
+    private func sweepIdle() {
+        guard !finished, let idleTimer else { return }
+        let timeout = Limits.idleTimeoutNanoseconds
+        let now = DispatchTime.now().uptimeNanoseconds
+        var next = timeout
+        for record in Array(records.values) {
+            let elapsed = now &- record.lastActivity
+            if elapsed >= timeout {
+                expire(record: record)
+            } else {
+                next = min(next, timeout - elapsed)
+            }
+        }
+        guard !finished else { return }
+        if records.isEmpty {
+            let since = emptySince ?? now
+            emptySince = since
+            let elapsed = now &- since
+            if elapsed >= timeout {
+                finish(error: nil)
+                return
+            }
+            next = min(next, timeout - elapsed)
+        }
+        idleTimer.schedule(deadline: .now() + .nanoseconds(Int(next)))
+    }
+
+    private func expire(record: ConversationRecord) {
+        guard !finished,
+              records[record.key] === record else { return }
+        remove(
+            record,
+            error: UDPFlowSessionError.idleTimedOut,
+            reportTerminal: true
+        )
+    }
+
+    private func remove(
+        _ record: ConversationRecord,
+        error: Error? = nil,
+        reportTerminal: Bool = false
+    ) {
+        if let conversation = record.conversation {
+            let conversationIdentifier = conversation.id
+            recordKeyByConversationID.removeValue(forKey: conversationIdentifier)
+            pendingResponses.removeAll { response in
+                guard let response,
+                      response.conversationIdentifier == conversationIdentifier else {
+                    return false
+                }
+                responseBudget.release(bytes: response.datagram.payload.count)
+                return true
+            }
+            conversation.stop(error: error, reportTerminal: reportTerminal)
+        }
+        record.conversation = nil
+        record.ready = false
+        record.sendInFlight = false
+        for payload in record.pendingPayloads {
+            if let payload {
+                outboundBudget.release(bytes: payload.count)
+            }
+        }
+        record.pendingPayloads.removeAll()
         records.removeValue(forKey: record.key)
+        if records.isEmpty {
+            emptySince = DispatchTime.now().uptimeNanoseconds
+        }
         if record.admissionHeld {
             record.admissionHeld = false
             releaseConversationAdmission()
         }
+        readFromFlowIfPossible()
     }
 
     private func finish(error: Error?) {
         guard !finished else { return }
         finished = true
+        idleTimer?.cancel()
+        idleTimer = nil
+        let parentFlowIdentifier = initialPlan.activity.flowIdentifier
+        let parentIsReportedByConversation = records.values.contains {
+            $0.plan.activity.flowIdentifier == parentFlowIdentifier
+        }
         for record in records.values {
             record.conversation?.stop(error: error, reportTerminal: true)
             if record.admissionHeld {
@@ -607,6 +775,17 @@ final class UDPFlowSession: @unchecked Sendable {
         records.removeAll(keepingCapacity: false)
         recordKeyByConversationID.removeAll(keepingCapacity: false)
         pendingResponses.removeAll(keepingCapacity: false)
+        if !parentIsReportedByConversation {
+            observerFactory(parentFlowIdentifier)(
+                AppRoutingRelaySnapshot(
+                    state: error == nil ? .completed : .failed,
+                    uploadBytes: 0,
+                    downloadBytes: 0,
+                    error: error?.localizedDescription,
+                    localPort: nil
+                )
+            )
+        }
         if let error {
             flow.closeReadWithError(error)
             flow.closeWriteWithError(error)
@@ -620,13 +799,6 @@ final class UDPFlowSession: @unchecked Sendable {
     private func directFallbackNote(for plan: UDPFlowInterceptionPlan) -> String? {
         guard case .mihomoUnavailable = plan.decision.reason else { return nil }
         return "Mihomo was unavailable when this destination was decided, so the rule's Direct fallback was used."
-    }
-
-    private static func description(_ endpoint: SOCKS5Endpoint) -> String {
-        let host = endpoint.address.ipAddress?.presentation
-            ?? endpoint.address.domain
-            ?? "unknown"
-        return "\(host):\(endpoint.port)"
     }
 }
 
@@ -652,6 +824,7 @@ private final class DirectUDPConversation: UDPConversation, @unchecked Sendable 
     private var byteLedger = UDPRelayByteLedger()
     private var uploadDatagrams: UInt64 = 0
     private var downloadDatagrams: UInt64 = 0
+    private var droppedDatagrams: UInt64 = 0
     private var localPort: UInt16?
     private var lastPayloadAt: Date?
 
@@ -746,6 +919,12 @@ private final class DirectUDPConversation: UDPConversation, @unchecked Sendable 
         report(.relaying)
     }
 
+    func recordDropped() {
+        guard !finished else { return }
+        droppedDatagrams = Self.increment(droppedDatagrams)
+        report(ready ? .relaying : .connecting)
+    }
+
     func resumeReceiving() {
         receiveNext()
     }
@@ -831,7 +1010,7 @@ private final class DirectUDPConversation: UDPConversation, @unchecked Sendable 
             effectiveAction: .direct,
             uploadDatagrams: uploadDatagrams,
             downloadDatagrams: downloadDatagrams,
-            droppedDatagrams: 0,
+            droppedDatagrams: droppedDatagrams,
             lastPayloadAt: lastPayloadAt
         ))
     }
@@ -876,6 +1055,7 @@ private final class MihomoUDPConversation: UDPConversation, @unchecked Sendable 
     private var byteLedger = UDPRelayByteLedger()
     private var uploadDatagrams: UInt64 = 0
     private var downloadDatagrams: UInt64 = 0
+    private var droppedDatagrams: UInt64 = 0
     private var localPort: UInt16?
     private var lastPayloadAt: Date?
 
@@ -968,6 +1148,12 @@ private final class MihomoUDPConversation: UDPConversation, @unchecked Sendable 
         downloadDatagrams = Self.increment(downloadDatagrams)
         lastPayloadAt = Date()
         report(.relaying)
+    }
+
+    func recordDropped() {
+        guard !finished else { return }
+        droppedDatagrams = Self.increment(droppedDatagrams)
+        report(ready ? .relaying : .connecting)
     }
 
     func resumeReceiving() {
@@ -1295,7 +1481,7 @@ private final class MihomoUDPConversation: UDPConversation, @unchecked Sendable 
             localPort: localPort,
             uploadDatagrams: uploadDatagrams,
             downloadDatagrams: downloadDatagrams,
-            droppedDatagrams: 0,
+            droppedDatagrams: droppedDatagrams,
             lastPayloadAt: lastPayloadAt
         ))
     }
@@ -1313,13 +1499,15 @@ private final class MihomoUDPConversation: UDPConversation, @unchecked Sendable 
 }
 
 final class UDPFlowSessionRegistry: @unchecked Sendable {
-    static let maximumActiveConversations = 1_024
+    static let maximumActiveConversations = NetworkRelayLimits.maximumActiveUDPConversations
     private static let maximumActiveSessions = 256
 
     private let lock = NSLock()
     private var generation = UUID()
     private var sessions: [UUID: UDPFlowSession] = [:]
     private var activeConversations = 0
+    private var sessionCapacityRejections = 0
+    private var conversationCapacityRejections = 0
 
     @discardableResult
     func start(
@@ -1335,7 +1523,14 @@ final class UDPFlowSessionRegistry: @unchecked Sendable {
     ) -> Bool {
         lock.lock()
         guard sessions.count < Self.maximumActiveSessions else {
+            sessionCapacityRejections += 1
+            let rejected = sessionCapacityRejections
+            let active = sessions.count
             lock.unlock()
+            AppLog.warn(
+                "NetworkExtension.UDPSession",
+                "session_capacity_rejected active=\(active) limit=\(Self.maximumActiveSessions) rejected=\(rejected)"
+            )
             return false
         }
         let expectedGeneration = generation
@@ -1375,9 +1570,19 @@ final class UDPFlowSessionRegistry: @unchecked Sendable {
 
     private func acquireConversation() -> Bool {
         lock.lock()
-        defer { lock.unlock() }
-        guard activeConversations < Self.maximumActiveConversations else { return false }
+        guard activeConversations < Self.maximumActiveConversations else {
+            let active = activeConversations
+            conversationCapacityRejections += 1
+            let rejected = conversationCapacityRejections
+            lock.unlock()
+            AppLog.warn(
+                "NetworkExtension.UDPSession",
+                "conversation_capacity_rejected active=\(active) limit=\(Self.maximumActiveConversations) rejected=\(rejected)"
+            )
+            return false
+        }
         activeConversations += 1
+        lock.unlock()
         return true
     }
 

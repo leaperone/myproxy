@@ -7,6 +7,7 @@ enum DirectTCPFlowRelayError: Error, LocalizedError, Sendable {
     case cancelled
     case invalidDestination
     case connectionTimedOut
+    case idleTimedOut
     case upstreamFailed(String)
     case flowOpenFailed(String)
     case flowReadFailed(String)
@@ -20,6 +21,8 @@ enum DirectTCPFlowRelayError: Error, LocalizedError, Sendable {
             "The direct TCP destination is invalid."
         case .connectionTimedOut:
             "The direct TCP connection timed out."
+        case .idleTimedOut:
+            "The direct TCP relay exceeded its idle timeout."
         case let .upstreamFailed(message):
             "The direct TCP connection failed: \(message)"
         case let .flowOpenFailed(message):
@@ -49,6 +52,12 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
 
     private var connection: NWConnection?
     private var connectionTimeout: DispatchWorkItem?
+    private lazy var idleTimer = RelayIdleTimer(
+        queue: queue,
+        timeoutSeconds: NetworkRelayLimits.tcpIdleTimeoutSeconds
+    ) { [weak self] in
+        self?.finish(error: DirectTCPFlowRelayError.idleTimedOut)
+    }
     private var openedFlow = false
     private var openingFlow = false
     private var halfCloseState = TCPRelayHalfCloseState()
@@ -154,6 +163,7 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
                 }
                 self.openedFlow = true
                 self.report(.ready)
+                self.resetIdleTimeout()
                 self.readFromFlow()
                 self.readFromUpstream()
             }
@@ -176,6 +186,7 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
                 }
                 guard let data, !data.isEmpty else {
                     self.halfCloseState.markAppReadEnded()
+                    self.resetIdleTimeout()
                     self.sendUpstreamEOF()
                     return
                 }
@@ -198,6 +209,7 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
                         } else if !self.finished {
                             self.backpressureState.end(.appToUpstream)
                             self.byteLedger.recordUpstreamAccepted(data.count)
+                            self.resetIdleTimeout()
                             self.report(.relaying)
                             self.readFromFlow()
                         }
@@ -281,6 +293,7 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
                         error.localizedDescription
                     ))
                 } else if !self.finished {
+                    self.resetIdleTimeout()
                     next()
                 }
             }
@@ -289,6 +302,7 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
 
     private func markUpstreamReadFinished() {
         halfCloseState.markUpstreamReadEnded()
+        resetIdleTimeout()
         flow.closeWriteWithError(nil)
         finishIfBothHalvesClosed()
     }
@@ -304,6 +318,7 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
         finished = true
         connectionTimeout?.cancel()
         connectionTimeout = nil
+        idleTimer.cancel()
         connection?.stateUpdateHandler = nil
         connection?.cancel()
         connection = nil
@@ -320,6 +335,10 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
             error: error?.localizedDescription
         )
         completion(id)
+    }
+
+    private func resetIdleTimeout() {
+        idleTimer.touch()
     }
 
     private func report(_ state: AppRoutingRelayState, error: String? = nil) {

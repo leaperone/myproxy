@@ -2,7 +2,9 @@
 
 macOS menu-bar controller ([GPUI](https://github.com/zed-industries/zed)) for a bundled [mihomo](https://github.com/MetaCubeX/mihomo) core.
 
-Strategy JSON under `~/Library/Application Support/myproxy/` is the source of truth: subscriptions, node groups, rules, and Mixed port (HTTP + SOCKS5 on one loopback port). The UI is Chinese: **总览**, **连接**, **订阅**, **节点组**, **规则**, **设置**.
+Strategy JSON under `~/Library/Application Support/myproxy/` is the source of truth: subscriptions, node groups, rules, and Mixed port (HTTP + SOCKS5, loopback unless **设置** opens it to the LAN). The UI is Chinese: **总览**, **连接**, **订阅**, **节点组**, **规则**, **设置**.
+
+**总览 → 入门指南** expands on the first visit and starts collapsed in later windows. Reopen it at any time; **功能说明** on the other pages reveals optional explanations. Runtime status, permission prompts, and safety warnings remain visible with the controls they describe.
 
 ## Install
 
@@ -12,7 +14,7 @@ If the build is not Developer ID–notarized, macOS Gatekeeper may require a rig
 
 ## Updates
 
-Choose **正式版（Prod）** or **Nightly** under **设置 → 更新 → 更新通道**, then use **检查更新** or the menu-bar extra. The choice is saved in `strategy.json`; older configurations default to the installed build's channel. Switching back to Prod receives the next newer Prod build and does not downgrade the installed app.
+Choose **正式版（Prod）** or **Nightly** under **设置 → 高级设置 → 更新 → 更新通道**, then use **检查更新** or the menu-bar extra. The choice is saved in `strategy.json`; older configurations default to the installed build's channel. Switching back to Prod receives the next newer Prod build and does not downgrade the installed app.
 
 | Channel | Sparkle feed | CI/CD |
 | --- | --- | --- |
@@ -21,7 +23,7 @@ Choose **正式版（Prod）** or **Nightly** under **设置 → 更新 → 更�
 
 Nightly builds are GitHub prereleases with immutable build tags. The `nightly` prerelease points to the latest Nightly feed. Both channels generate Sparkle deltas from recent same-channel archives; Nightly never replaces GitHub's latest stable release. Existing published Prod tags cannot be overwritten by the workflow. While the core is connected, Check for Updates and archive/delta downloads use Mixed as an HTTP proxy.
 
-`Cargo.toml` holds the next target release version. Since `v0.0.3` is already released, `main` now targets `0.0.4`: Prod uses `v0.0.4`, while Nightly uses `v0.0.4-nightly.20260905.42.1` (UTC date, Release run number, attempt). The app displays the same version without the `v` prefix; the source commit is recorded in release notes. When a Prod release is ready, tag its matching commit, then advance `main` to the next target version. Nightly tags do not trigger the Prod workflow.
+`Cargo.toml` holds the next target release version. Prod uses `v<version>`. Nightly uses `v<version>-nightly.<YYYYMMDD>.<run_number>.<attempt>`, with the UTC date and Release workflow run number and attempt. The app displays the same version without the `v` prefix. Release notes record the source commit. When a Prod release is ready, tag its matching commit, then advance `main` to the next target version. Nightly tags do not trigger the Prod workflow.
 
 Both channels use the Release workflow's run number and attempt as `CFBundleVersion`, so Sparkle can compare builds across channels. The display version, build number, feed, and channel are validated against the packaged app before publication. A manually dispatched Prod release checks out the requested tag; its version must match `Cargo.toml` at that commit.
 
@@ -58,13 +60,13 @@ Chrome/Edge use a PAC script and Firefox uses the WebExtension proxy listener.
 Safari has no WebExtension proxy API, so its packaged resources use the native
 messaging protocol documented in [`browser-extension/safari/native-bridge.md`](browser-extension/safari/native-bridge.md).
 
-Rust 1.98+ (`rust-toolchain.toml`). Info / Warning / Error always go to `myproxy.log`; 设置 → 日志 shows the tail. Subscription URLs are never written.
+Rust 1.98+ (`rust-toolchain.toml`). Info / Warning / Error always go to `myproxy.log`; 设置 → 高级设置 → 日志 shows the tail. Subscription URLs are never written.
 
 ## CLI
 
-`myproxyctl` is included in `myproxy.app/Contents/MacOS/` and updated with the app. A first launch that does not yet have the PATH link opens a one-screen prompt to create `~/.cargo/bin/myproxyctl` and copy the official Agent skill. Skipping or installing writes `onboard.json` next to `strategy.json`, so the prompt does not return. The MacBook Air install script creates the same link automatically.
+`myproxyctl` is included in `myproxy.app/Contents/MacOS/` and updated with the app. Open **设置 → 高级设置 → 命令行工具** to create or update the `~/.cargo/bin/myproxyctl` PATH link. **复制 Agent skill** copies the official instructions from `.agents/skills/agent/SKILL.md`. **安装说明** opens the optional installation dialog. The MacBook Air install script creates the same PATH link automatically.
 
-The app's **设置 → 命令行工具** panel can create or update that link later, and copies the official Agent skill from `.agents/skills/agent/SKILL.md`. It refuses to replace an existing regular file. If a terminal cannot find `myproxyctl`, add `~/.cargo/bin` to `PATH`. You can still invoke `/Applications/myproxy.app/Contents/MacOS/myproxyctl` directly.
+The in-app installer refuses to replace an existing regular file. If a terminal cannot find `myproxyctl`, add `~/.cargo/bin` to `PATH`. You can still invoke `/Applications/myproxy.app/Contents/MacOS/myproxyctl` directly.
 
 All commands accept `--json` for one machine-readable success result on stdout. Runtime errors return a JSON `error` on stderr and a non-zero exit. The official [Agent CLI skill](.agents/skills/agent/SKILL.md) explains how to inspect and configure myproxy.
 
@@ -95,7 +97,7 @@ Automatic fallback and url-test member changes are recorded as
 the Mihomo log is appended across restarts and rotates at 10 MB. Use
 `myproxyctl log --source app|mihomo` to inspect either stream.
 
-`export` writes the current `strategy.json` (default `~/Downloads/myproxy-strategy-YYYY-MM-DD.json`). `import` replaces the live file after writing `strategy.json.bak-import-*` and does not apply; run `apply` if the core should pick it up. The **设置 → 配置** panel does the same with a file dialog.
+`export` writes the current `strategy.json` (default `~/Downloads/myproxy-strategy-YYYY-MM-DD.json`). `import` replaces the live file after writing `strategy.json.bak-import-*` and does not apply; run `apply` if the core should pick it up. The **设置 → 高级设置 → 配置** panel uses file dialogs and also creates a backup. In the app, importing while a connection is requested applies the configuration immediately; otherwise it takes effect on the next connection or apply.
 
 ```sh
 cargo run --bin myproxyctl -- subscription add 'https://…' --name Example
@@ -109,12 +111,40 @@ cargo run --bin myproxyctl -- connect
 
 Default Mixed port is **7890**.
 
+To let devices on the same LAN use this Mac as a proxy, enable **设置 → 手动代理 → 允许局域网设备使用** or run `myproxyctl mixed-lan on`. Configure the other device with this Mac's LAN IP and the manual proxy port.
+
+Mixed has no inbound password and listens on all network interfaces when enabled. Leave the switch off on untrusted networks. VPN, hotspot, and firewall rules can make the port reachable from other networks. The controller, DNS, and System Extension listeners stay on loopback. Run `myproxyctl mixed-lan off` to close the LAN listener. Apply or reconnect after changing the setting.
+
+## Where to change routing behavior
+
+| Question | Owner | Consumers |
+| --- | --- | --- |
+| What did the user configure? | `src/strategy.rs` defines saved strategy and migrations. | Both the GPUI app and `myproxyctl` use the library model. |
+| Which subscription nodes belong to a group? | `src/catalog.rs` resolves members from pins, filters and fetched nodes. | Group previews and runtime configuration use the resolved membership. |
+| What should the core and extension receive? | `src/compile.rs` emits Mihomo YAML; `src/network_extension.rs` builds the extension request. | `src/supervisor.rs` prepares and activates the candidate. |
+| Which configuration is active? | The supervisor tracks the applied configuration and runtime identity. | Controller operations address that runtime; the saved strategy can differ. |
+| Who can change macOS capture? | The signed Host controls system preferences; the provider handles flows. | The bundled CLI reaches the Host through `src/host_control.rs`. Both Swift targets use `macos/NetworkShared` for shared contracts. |
+
 ## Routing and runtime state
 
 `strategy.json` stores the saved configuration. Saving, applying, Mihomo readiness,
 System Extension activation, and DNS readiness are separate states. Apply validates
-the candidate before replacing a running configuration; a failed activation reports
-the failure and attempts to restore the previous working configuration.
+the candidate before replacing a running configuration. Synchronous activation
+failures are reported and trigger an attempt to restore the previous configuration.
+Once the Host accepts an asynchronous System Extension request, later capture or
+DNS failures are reported separately and do not trigger that rollback.
+A working Mixed listener does not prove automatic capture is active. Explicit proxy
+clients can keep working while System Extension capture or DNS interception is down.
+
+The Supervisor monitors the applied configuration, including capture and DNS when
+System Extension is required. An accepted enable request stays pending until the
+Host confirms capture, DNS, and the matching request revision. Startup or unknown
+status has a 120-second grace period; waiting for approval or a system reboot stays
+pending without automatic resubmission. Confirmed failures and startup timeouts use
+the existing bounded recovery loop with the same applied request and credentials.
+Attempts are cleared only after all required components are ready. After five
+failed recoveries, myproxy releases capture, DNS, and the system proxy as on
+disconnect. If release cannot be confirmed, it keeps the core and retries cleanup.
 
 The protected `runtime-state.json` keeps the applied YAML and matching System
 Extension request together. An older running core without this snapshot requires
@@ -129,6 +159,9 @@ application support directory.
   order, after built-in local-network bypasses, and only after traffic enters Mixed,
   System Extension, or TUN. Mixed and System Extension each have their own mode; TUN
   follows the profile rules and is mutually exclusive with System Extension.
+- Each DIRECT domain or suffix rule can enable `网站解析仅用 IPv4`. The strategy stores this as
+  `dns_ipv4_only`; proxy and reject rules keep fake-IP hostname matching. Process,
+  keyword, and CIDR matchers do not provide DNS policies.
 - `gfw:<group>` is evaluated by mihomo (`RULE-SET,gfw` then DIRECT on a miss).
   System Extension still captures the user's own process and domain/suffix/keyword/cidr
   matchers, including pins whose via is `gfw:<group>`. It does not embed the GFW
@@ -136,6 +169,14 @@ application support directory.
 - The connections page shows connections recorded by Mihomo. System Extension
   traffic passed directly to macOS or rejected before Mihomo is outside that list;
   **显示直连** reveals only DIRECT connections recorded by the core.
+- The connections page also groups high-confidence proxy traffic for mainland
+  service domains and shows the transferred bytes. Users can open a DIRECT
+  suffix rule or enable the existing **国内直连** profile. Bare IP flows are
+  shown separately as unresolved because the controller payload does not prove
+  their country; myproxy does not guess or add broad IP ranges automatically.
+- When connected, **总览** surfaces the same candidates with their aggregate
+  bytes and links directly to the detailed handling view. Dismissing a domain
+  hides it for the current app session only; it does not change saved rules.
 - System Extension DNS interception stays coupled to the core: disconnect waits
   until capture and DNS are down before stopping Mihomo. If NEDNSProxy cannot be
   disabled, the core is kept so system resolution is not blackholed.
