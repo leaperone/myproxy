@@ -321,25 +321,8 @@ pub struct LiveSnapshot {
     pub traffic_error: Option<String>,
 }
 
-static LAST_GROUPS: Mutex<Vec<LiveGroup>> = Mutex::new(Vec::new());
 static LAST_GROUP_SELECTIONS: LazyLock<Mutex<HashMap<String, String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-
-pub fn last_probed_groups() -> Vec<LiveGroup> {
-    LAST_GROUPS
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .clone()
-}
-
-pub fn proxy_now_from_groups(groups: &[LiveGroup]) -> String {
-    groups
-        .iter()
-        .find(|group| group.name == "PROXY" || group.name.eq_ignore_ascii_case("default"))
-        .map(|group| group.now.clone())
-        .filter(|name| !name.is_empty())
-        .unwrap_or_default()
-}
 
 #[derive(Deserialize)]
 struct TotalsResponse {

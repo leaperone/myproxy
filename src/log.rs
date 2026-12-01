@@ -77,6 +77,21 @@ fn lock() -> std::sync::MutexGuard<'static, State> {
 }
 
 impl State {
+    fn append(&mut self, line: &str) {
+        self.rotate_if_needed();
+        if let Some(file) = &mut self.file {
+            flock_exclusive(file);
+            let _ = writeln!(file, "{line}");
+            let _ = file.flush();
+            flock_unlock(file);
+        }
+        if self.lines.len() == RING {
+            self.lines.pop_front();
+        }
+        self.lines.push_back(line.to_string());
+        self.generation = self.generation.saturating_add(1);
+    }
+
     fn open() -> Self {
         let path = paths::app_log_path().ok();
         let file = path
@@ -122,7 +137,12 @@ pub fn init() {
     // A GUI launch has no terminal, so a panic would otherwise leave no trace.
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        error("panic", info.to_string());
+        // The default hook prints to stderr. Write the file only, and never
+        // wait for the lock: the panicking thread may already hold it.
+        if let Ok(mut st) = state().try_lock() {
+            let line = format_line(Level::Error, "panic", &info.to_string());
+            st.append(&line);
+        }
         previous(info);
     }));
 }
@@ -303,18 +323,7 @@ fn emit(level: Level, target: &str, msg: &str) {
     if !level.to_file(developer) {
         return;
     }
-    st.rotate_if_needed();
-    if let Some(file) = &mut st.file {
-        flock_exclusive(file);
-        let _ = writeln!(file, "{line}");
-        let _ = file.flush();
-        flock_unlock(file);
-    }
-    if st.lines.len() == RING {
-        st.lines.pop_front();
-    }
-    st.lines.push_back(line);
-    st.generation = st.generation.saturating_add(1);
+    st.append(&line);
 }
 
 #[cfg(test)]

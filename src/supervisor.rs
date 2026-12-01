@@ -52,10 +52,10 @@ pub struct CoreHealth {
     /// Number of consecutive failed probes since the last successful probe.
     #[serde(default)]
     pub consecutive_failures: u32,
-    /// Number of automatic core recovery attempts since the last connect.
+    /// Automatic recovery attempts of the current outage; cleared once the core is ready again.
     #[serde(default)]
     pub recoveries: u32,
-    /// Most recent probe or recovery error, retained after a later recovery.
+    /// Most recent probe or recovery error of the current outage.
     #[serde(default)]
     pub last_failure: Option<String>,
     /// Unix milliseconds when the most recent automatic recovery started.
@@ -1099,6 +1099,28 @@ impl Supervisor {
     }
 
     pub fn observe(&self) -> CoreHealth {
+        self.observe_now();
+        self.last_health()
+    }
+
+    /// Health for a status reply. It never starts a recovery: a status
+    /// command must not restart the core as a child of the CLI.
+    pub fn inspect(&self) -> CoreHealth {
+        let health = self.last_health();
+        if health.last_checked_at.is_some() || !is_wanted() {
+            return health;
+        }
+        // No observer has run in this process, as in a local CLI.
+        match RuntimeConfig::load() {
+            Ok(Some(runtime)) => match self.probe_strategy(&runtime.strategy) {
+                Ok(proxy_now) => CoreHealth::ready(proxy_now),
+                Err(error) => CoreHealth::failing(&format!("{error:#}")),
+            },
+            _ => health,
+        }
+    }
+
+    fn observe_now(&self) -> CoreHealth {
         if !is_wanted() {
             return self.last_health();
         }
@@ -1208,25 +1230,31 @@ impl Supervisor {
         let result = controller::probe_proxy_delay(mixed_port, proxy_now);
         let mut watch = self.health.lock().expect("supervisor health lock");
         watch.egress_checked_at = Some(now_millis());
+        // Log transitions only: a line every probe would bury real events.
+        let was_ok = watch.egress_ok;
         match result {
             Ok(delay) => {
                 watch.egress_ok = Some(true);
                 watch.egress_delay_ms = Some(delay);
                 watch.egress_error = None;
-                log::info(
-                    "supervisor",
-                    format!("egress probe ok proxy={} delay_ms={delay}", proxy_now),
-                );
+                if was_ok != Some(true) {
+                    log::info(
+                        "supervisor",
+                        format!("egress probe ok proxy={proxy_now} delay_ms={delay}"),
+                    );
+                }
             }
             Err(error) => {
                 let error = format!("{error:#}");
                 watch.egress_ok = Some(false);
                 watch.egress_delay_ms = None;
                 watch.egress_error = Some(error.clone());
-                log::warn(
-                    "supervisor",
-                    format!("egress probe failed proxy={proxy_now}: {error}"),
-                );
+                if was_ok != Some(false) {
+                    log::warn(
+                        "supervisor",
+                        format!("egress probe failed proxy={proxy_now}: {error}"),
+                    );
+                }
             }
         }
         let mut health = watch.last.clone();

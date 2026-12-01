@@ -153,7 +153,7 @@ fn execute(request: Request) -> Result<Snapshot> {
         }
     };
     let core_health = if matches!(request, Request::Status) {
-        supervisor.observe()
+        supervisor.inspect()
     } else {
         supervisor.last_health()
     };

@@ -341,7 +341,6 @@ impl Node {
         self.shutdown();
         self.started = Some(Instant::now());
         if let Err(error) = self.spawn(port) {
-            log::warn("tailscale", format!("start failed: {error:#}"));
             set_state(TailscaleState::Failed {
                 reason: format!("{error:#}"),
             });
