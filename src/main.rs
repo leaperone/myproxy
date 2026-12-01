@@ -123,7 +123,10 @@ fn install_app_menu(cx: &mut App) {
     cx.on_action(|_: &CheckForUpdates, _cx| sparkle::check());
     cx.on_action(|_: &CloseWindow, cx| close_window(cx));
     cx.on_action(|_: &Quit, cx| quit_app(cx));
-    cx.bind_keys([KeyBinding::new("cmd-w", CloseWindow, None)]);
+    cx.bind_keys([
+        KeyBinding::new("cmd-w", CloseWindow, None),
+        KeyBinding::new("cmd-q", Quit, None),
+    ]);
     cx.set_menus([Menu::new("MyProxy").items([
         MenuItem::action("About MyProxy", About),
         MenuItem::action("Check for Updates…", CheckForUpdates).disabled(!sparkle::available()),
@@ -187,6 +190,8 @@ fn close_window(cx: &mut App) {
 pub(crate) fn show_main_window(cx: &mut App) {
     #[cfg(target_os = "macos")]
     set_accessory(false);
+    // A tray click or reopen does not make the app frontmost, so its window never gets key events.
+    cx.activate(true);
     let handles = cx.windows();
     if handles.is_empty() {
         open_main_window(cx);
