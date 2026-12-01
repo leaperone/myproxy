@@ -1,6 +1,12 @@
 import Foundation
 import MyproxyNetworkShared
 @preconcurrency import Network
+import OSLog
+
+private let dnsHealthLogger = Logger(
+    subsystem: "local.harry.myproxy.network-extension",
+    category: "DNSHealth"
+)
 
 /// Watches Mihomo's fake-ip DNS listener. The SOCKS backend probe cannot see
 /// it: the core may be up while its DNS port is not, and a crashed core would
@@ -87,7 +93,14 @@ final class MihomoDNSHealth: @unchecked Sendable {
 
     private func setHealthy(_ value: Bool) {
         lock.lock()
+        let changed = healthy != value
         healthy = value
         lock.unlock()
+        guard changed else { return }
+        if value {
+            dnsHealthLogger.notice("mihomo DNS answers again; public lookups return to fake-ip")
+        } else {
+            dnsHealthLogger.error("mihomo DNS stopped answering; public lookups use a real resolver")
+        }
     }
 }

@@ -28,6 +28,7 @@ const RECOVER_INTERVAL: Duration = Duration::from_secs(8);
 const MAX_RECOVERIES: u32 = 5;
 const MIHOMO_LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
 const EGRESS_PROBE_INTERVAL: Duration = Duration::from_secs(30);
+const RESOURCE_SAMPLE_INTERVAL: Duration = Duration::from_secs(60);
 const EXTENSION_STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug)]
@@ -148,6 +149,7 @@ struct HealthWatch {
     last_recovery_at: Option<u64>,
     last_failure: Option<String>,
     last_egress_check: Option<Instant>,
+    last_resource_sample: Option<Instant>,
     egress_ok: Option<bool>,
     egress_delay_ms: Option<u32>,
     egress_checked_at: Option<u64>,
@@ -170,6 +172,7 @@ impl Default for HealthWatch {
             last_recovery_at: None,
             last_failure: None,
             last_egress_check: None,
+            last_resource_sample: None,
             egress_ok: None,
             egress_delay_ms: None,
             egress_checked_at: None,
@@ -1125,6 +1128,7 @@ impl Supervisor {
         if runtime.strategy.tailscale {
             crate::tailscale::poll();
         }
+        self.sample_resources(runtime.strategy.mixed_port, now);
         let extension = runtime
             .strategy
             .system_extension
@@ -1154,6 +1158,39 @@ impl Supervisor {
             }
             Err(error) => self.note_failure(runtime, now, &format!("{error:#}")),
         }
+    }
+
+    /// One `metrics` line a minute keeps a history that outlives the UI.
+    fn sample_resources(&self, mixed_port: u16, now: Instant) {
+        {
+            let mut watch = self.health.lock().expect("supervisor health lock");
+            if watch
+                .last_resource_sample
+                .is_some_and(|last| now.duration_since(last) < RESOURCE_SAMPLE_INTERVAL)
+            {
+                return;
+            }
+            watch.last_resource_sample = Some(now);
+        }
+        let connections = controller::fetch_totals(mixed_port)
+            .map(|totals| totals.connection_count.to_string())
+            .unwrap_or_else(|_| "unknown".into());
+        let processes: Vec<String> = crate::process::resource_samples()
+            .iter()
+            .map(|sample| {
+                format!(
+                    "{}_rss_mb={} {}_cpu={}",
+                    sample.name,
+                    sample.rss_kb / 1024,
+                    sample.name,
+                    sample.cpu_percent
+                )
+            })
+            .collect();
+        log::info(
+            "metrics",
+            format!("connections={connections} {}", processes.join(" ")),
+        );
     }
 
     fn observe_egress(&self, mixed_port: u16, proxy_now: &str) {

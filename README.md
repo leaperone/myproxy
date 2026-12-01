@@ -97,6 +97,19 @@ Automatic fallback and url-test member changes are recorded as
 the Mihomo log is appended across restarts and rotates at 10 MB. Use
 `myproxyctl log --source app|mihomo` to inspect either stream.
 
+Application log lines start with a UTC stamp such as `2026-12-01T02:24:00Z`.
+While connected, the app writes one `metrics` line a minute with the connection
+count and the memory and CPU of the app, the core, the Tailscale node, and the
+System Extension. `tailscale` lines record why the node failed, each home relay
+move, health warnings, and which proxy variables tailscaled inherited at start.
+A panic is written as an `error panic` line. The System Extension reports
+start, stop, sleep, wake, SOCKS backend probe failures, and Mihomo DNS health
+changes to the unified log:
+
+```sh
+log show --last 1h --predicate 'subsystem == "local.harry.myproxy.network-extension"'
+```
+
 `export` writes the current `strategy.json` (default `~/Downloads/myproxy-strategy-YYYY-MM-DD.json`). `import` replaces the live file after writing `strategy.json.bak-import-*` and does not apply; run `apply` if the core should pick it up. The **设置 → 高级设置 → 配置** panel uses file dialogs and also creates a backup. In the app, importing while a connection is requested applies the configuration immediately; otherwise it takes effect on the next connection or apply.
 
 ```sh

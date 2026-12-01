@@ -446,13 +446,6 @@ pub fn fetch(mixed_port: u16, system_extension: bool) -> Result<TrafficSnapshot>
     if connections.len() > UI_CONNECTION_CAP {
         connections.truncate(UI_CONNECTION_CAP);
     }
-    log::debug(
-        "controller",
-        format!(
-            "connections n={connection_count} shown={}",
-            connections.len()
-        ),
-    );
     Ok(TrafficSnapshot {
         connections,
         connection_count,
@@ -470,10 +463,6 @@ pub fn fetch_totals(mixed_port: u16) -> Result<TrafficTotals> {
         .with_context(|| format!("GET connections totals :{}", controller_port(mixed_port)))?;
     let parsed: TotalsResponse =
         serde_json::from_str(&body).context("parse connections totals json")?;
-    log::debug(
-        "controller",
-        format!("connections totals n={}", parsed.connections),
-    );
     Ok(TrafficTotals {
         upload_total: parsed.upload_total,
         download_total: parsed.download_total,
@@ -571,7 +560,6 @@ pub fn fetch_proxies(mixed_port: u16) -> Result<Vec<LiveGroup>> {
         .collect();
     groups.sort_by(|a, b| a.name.cmp(&b.name));
     record_group_selection_changes(&groups);
-    log::debug("controller", format!("proxies groups={}", groups.len()));
     Ok(groups)
 }
 

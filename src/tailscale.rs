@@ -130,7 +130,10 @@ pub fn poll() -> TailscaleState {
             return state();
         }
     };
-    let next = match query_socket(&socket) {
+    let next = match status_json(&socket).and_then(|json| {
+        observe_network(&json);
+        parse_status(&json)
+    }) {
         Ok(next) => next,
         Err(_) if node.started.is_some_and(|at| at.elapsed() < STARTUP_GRACE) => {
             TailscaleState::Starting
@@ -220,7 +223,12 @@ fn node() -> MutexGuard<'static, Node> {
 
 fn set_state(next: TailscaleState) {
     let mut state = STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if std::mem::discriminant(&*state) != std::mem::discriminant(&next) {
+    if let TailscaleState::Failed { reason } = &next {
+        // Without the reason a status timeout reads like a dead node.
+        if *state != next {
+            log::warn("tailscale", format!("state failed: {reason}"));
+        }
+    } else if std::mem::discriminant(&*state) != std::mem::discriminant(&next) {
         // The login URL can enrol the node, so log only the state kind.
         let kind = serde_json::to_value(&next)
             .ok()
@@ -237,7 +245,50 @@ fn cli(socket: &Path) -> Command {
     command
 }
 
+/// Home relay region and health warnings last seen by `poll`.
+static NETWORK: Mutex<(String, Vec<String>)> = Mutex::new((String::new(), Vec::new()));
+
+/// Logs home relay moves and health warnings. A relayed connection breaks
+/// whenever the home relay moves, and nothing else in myproxy.log shows it.
+fn observe_network(json: &[u8]) {
+    #[derive(Deserialize)]
+    struct Status {
+        #[serde(rename = "Self", default)]
+        own: Option<Own>,
+        #[serde(rename = "Health", default)]
+        health: Option<Vec<String>>,
+    }
+    #[derive(Deserialize)]
+    struct Own {
+        #[serde(rename = "Relay", default)]
+        relay: String,
+    }
+    let Ok(status) = serde_json::from_slice::<Status>(json) else {
+        return;
+    };
+    let relay = status.own.map(|own| own.relay).unwrap_or_default();
+    let health = status.health.unwrap_or_default();
+    let mut seen = NETWORK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !relay.is_empty() && seen.0 != relay {
+        let from = if seen.0.is_empty() { "-" } else { seen.0.as_str() };
+        log::info("tailscale", format!("home relay {from} -> {relay}"));
+        seen.0 = relay;
+    }
+    if seen.1 != health {
+        if health.is_empty() {
+            log::info("tailscale", "health warnings cleared");
+        } else {
+            log::warn("tailscale", format!("health: {}", health.join(" | ")));
+        }
+        seen.1 = health;
+    }
+}
+
 fn query_socket(socket: &Path) -> Result<TailscaleState> {
+    parse_status(&status_json(socket)?)
+}
+
+fn status_json(socket: &Path) -> Result<Vec<u8>> {
     // Without peers the reply stays far below the pipe buffer, so waiting
     // before reading cannot block the CLI.
     let mut child = cli(socket)
@@ -262,7 +313,7 @@ fn query_socket(socket: &Path) -> Result<TailscaleState> {
         .take()
         .context("tailscale status output")?
         .read_to_end(&mut output)?;
-    parse_status(&output)
+    Ok(output)
 }
 
 impl Node {
@@ -332,7 +383,23 @@ impl Node {
             std::thread::sleep(Duration::from_millis(50));
         }
         self.child = Some((child, port));
-        log::info("tailscale", format!("tailscaled started on SOCKS5 port {port}"));
+        // tailscaled dials control and its relays through an inherited proxy,
+        // so the node's path depends on how the app itself was launched.
+        let proxy_env: Vec<&str> = ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"]
+            .into_iter()
+            .filter(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+            .collect();
+        log::info(
+            "tailscale",
+            format!(
+                "tailscaled started on SOCKS5 port {port} inherited_proxy_env={}",
+                if proxy_env.is_empty() {
+                    "none".into()
+                } else {
+                    proxy_env.join(",")
+                }
+            ),
+        );
         if socket.exists() {
             self.login(&socket);
         }

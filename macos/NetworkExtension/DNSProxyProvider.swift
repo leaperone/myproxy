@@ -468,13 +468,19 @@ final class DNSProxyProvider: NEDNSProxyProvider, @unchecked Sendable {
             let stableFailure = self.consecutiveBackendProbeFailures
                 >= Self.backendProbeFailureThreshold
             let needsConfirmation = error != nil && !stableFailure
+            let failures = self.consecutiveBackendProbeFailures
             let currentReporter = self.reporter === reporter ? reporter : nil
             self.backendProbeLock.unlock()
 
             if error == nil {
                 try? currentReporter?.markRunning()
-            } else if stableFailure {
-                currentReporter?.markBackendUnavailable(.backendUnavailable)
+            } else {
+                dnsProxyProviderLogger.error(
+                    "SOCKS backend probe failed consecutive=\(failures, privacy: .public) unavailable=\(stableFailure, privacy: .public)"
+                )
+                if stableFailure {
+                    currentReporter?.markBackendUnavailable(.backendUnavailable)
+                }
             }
             if needsConfirmation {
                 self.scheduleBackendProbeConfirmation(generation: probeGeneration)
