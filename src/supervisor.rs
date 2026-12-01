@@ -1199,7 +1199,11 @@ impl Supervisor {
             }
             watch.last_resource_sample = Some(now);
         }
-        rotate_running_mihomo_log();
+        // A connect or apply opens the log itself; rotating under it would
+        // overwrite the backup it just made.
+        if !self.is_busy() {
+            rotate_running_mihomo_log();
+        }
         let connections = controller::fetch_totals(mixed_port)
             .map(|totals| totals.connection_count.to_string())
             .unwrap_or_else(|_| "unknown".into());

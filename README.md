@@ -98,7 +98,7 @@ Member changes of any group, automatic or manual, are recorded as
 `proxy-group` events in `myproxy.log`, and the outbound probe is logged when it
 changes between ok and failed. The application log rotates at 1.5 MB; the
 Mihomo log is appended across restarts and rotates at 10 MB, both when a core
-starts and once a minute while it runs. Use
+starts and once a minute while the app observes a running core. Use
 `myproxyctl log --source app|mihomo` to inspect either stream.
 
 Application log lines start with a UTC stamp such as `2026-12-01T02:24:00Z`.
@@ -108,8 +108,8 @@ System Extension. `tailscale` lines record why the node failed, each home relay
 move, health warnings, and which proxy variables tailscaled inherited at start.
 A panic is written as an `error panic` line. The System Extension reports
 start, stop, sleep, wake, SOCKS backend and Mihomo DNS health transitions, and
-failed relays (app label, protocol, port, and error, at most 20 a minute) to the
-unified log. `tailscale` lines also record when a peer that carried traffic
+failed relays other than idle timeouts, cancels, and app-side closes (app label,
+protocol, port, and error; at most 20 a minute, then a count) to the unified log. `tailscale` lines also record when a peer that carried traffic
 moves between a direct path, a relay, and offline.
 
 ```sh
@@ -119,9 +119,10 @@ log show --last 1h --predicate 'subsystem == "local.harry.myproxy.network-extens
 `myproxyctl diag [path]` collects status, resource use, the tail of the
 application, Mihomo, and Tailscale logs, and the last 30 minutes of the System
 Extension log into one file (default `~/Downloads/myproxy-diag-<UTC stamp>.txt`).
-The file lists connection destinations and process names. It leaves out
-`strategy.json` and `runtime.yaml`, which hold subscription URLs and node
-credentials.
+The file lists connection destinations, process names, and tailnet device names.
+It leaves out `strategy.json` and `runtime.yaml`, which hold subscription URLs
+and node credentials, and it redacts every URL with a path, because tailscaled
+logs its login link.
 
 `export` writes the current `strategy.json` (default `~/Downloads/myproxy-strategy-YYYY-MM-DD.json`). `import` replaces the live file after writing `strategy.json.bak-import-*` and does not apply; run `apply` if the core should pick it up. The **设置 → 高级设置 → 配置** panel uses file dialogs and also creates a backup. In the app, importing while a connection is requested applies the configuration immediately; otherwise it takes effect on the next connection or apply.
 

@@ -1064,7 +1064,12 @@ fn run(cli: Cli) -> Result<()> {
             let status = match host_control::request(Request::Status) {
                 Ok(snapshot) => {
                     let mut value = monitor_value(&snapshot);
-                    value["tailscale"] = serde_json::to_value(myproxy::tailscale::query())?;
+                    let mut node = serde_json::to_value(myproxy::tailscale::query())?;
+                    // The login link enrols this machine in whoever opens it.
+                    if node.get("url").is_some_and(|url| !url.is_null()) {
+                        node["url"] = "<redacted>".into();
+                    }
+                    value["tailscale"] = node;
                     value
                 }
                 Err(error) => serde_json::json!({"error": format!("{error:#}")}),

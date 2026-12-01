@@ -736,14 +736,42 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
         }
     }
 
+    /// Ends that every healthy session produces: an idle timeout, a cancel
+    /// on sleep or stop, and the app closing its side. They report `.failed`
+    /// too, and would use up the budget before a real backend failure.
+    private static let routineRelayEnds: (exact: Set<String>, prefixes: [String]) = {
+        let exact: [Error] = [
+            TCPFlowRelayError.cancelled, TCPFlowRelayError.idleTimedOut,
+            DirectTCPFlowRelayError.cancelled, DirectTCPFlowRelayError.idleTimedOut,
+            UDPFlowSessionError.cancelled, UDPFlowSessionError.idleTimedOut,
+        ]
+        let prefixes: [Error] = [
+            TCPFlowRelayError.flowReadFailed(""), TCPFlowRelayError.flowWriteFailed(""),
+            DirectTCPFlowRelayError.flowReadFailed(""), DirectTCPFlowRelayError.flowWriteFailed(""),
+            UDPFlowSessionError.flowReadFailed(""), UDPFlowSessionError.flowWriteFailed(""),
+        ]
+        return (
+            Set(exact.map(\.localizedDescription)),
+            prefixes.map(\.localizedDescription)
+        )
+    }()
+
+    private static func isRoutineRelayEnd(_ reason: String) -> Bool {
+        routineRelayEnds.exact.contains(reason)
+            || routineRelayEnds.prefixes.contains { reason.hasPrefix($0) }
+    }
+
     /// A failed relay is otherwise visible only in the in-memory activity
-    /// ring. The app label is the same one the relay metrics line uses; the
-    /// destination stays hashed like in `logDecision`.
+    /// ring. The app label is public on purpose: a failure that cannot be
+    /// tied to an app is of little use. The destination stays hashed like in
+    /// `logDecision`.
     private static func logRelayFailure(_ activity: AppRoutingActivity) {
+        let reason = activity.relayError ?? "unknown"
+        guard !isRoutineRelayEnd(reason) else { return }
         let budget = relayFailureLogBudget.take()
         if budget.droppedBefore > 0 {
             appRoutingFlowLogger.error(
-                "relay failures not logged in the last window count=\(budget.droppedBefore, privacy: .public)"
+                "relay failures over the limit were not logged count=\(budget.droppedBefore, privacy: .public)"
             )
         }
         guard budget.allowed else { return }
@@ -756,7 +784,6 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
             ?? "unknown"
         let disposition = diagnosticDisposition(activity.effectiveAction)
         let transport = activity.transportProtocol.rawValue
-        let reason = activity.relayError ?? "unknown"
         appRoutingFlowLogger.error(
             "relay failed protocol=\(transport, privacy: .public) app=\(app, privacy: .public) disposition=\(disposition, privacy: .public) destination=\(destination, privacy: .private(mask: .hash)) port=\(activity.destination.port, privacy: .public) error=\(reason, privacy: .public)"
         )

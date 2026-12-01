@@ -296,25 +296,39 @@ fn observe_network(json: &[u8]) {
     }
 }
 
-/// Last reported path of each peer that carried traffic.
+/// Last reported path of each peer that carried traffic, by node key. Two
+/// devices can share a host name, one of them a stale offline entry.
 static PEER_PATHS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 
 /// Logs when a peer moves between a direct path, a relay, and offline. An idle
-/// peer has no path, so it keeps its last one and idle spells stay quiet.
+/// peer has no path, so it keeps its last one and idle spells stay quiet. A
+/// peer that never carried traffic is not reported as offline.
 fn observe_peers(json: &[u8]) {
-    for (name, path) in peer_paths(json) {
-        let mut seen = PEER_PATHS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if seen.get(&name) != Some(&path) {
-            let from = seen.get(&name).map_or("-", String::as_str);
-            log::info("tailscale", format!("peer {name} path {from} -> {path}"));
-            seen.insert(name, path);
+    let mut seen = PEER_PATHS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for peer in peer_paths(json) {
+        let last = seen.get(&peer.key);
+        if last == Some(&peer.path) || (last.is_none() && peer.path == "offline") {
+            continue;
         }
+        let from = last.map_or("-", String::as_str);
+        log::info(
+            "tailscale",
+            format!("peer {} path {from} -> {}", peer.name, peer.path),
+        );
+        seen.insert(peer.key, peer.path);
     }
 }
 
-fn peer_paths(json: &[u8]) -> Vec<(String, String)> {
+#[derive(Debug, PartialEq)]
+struct PeerPath {
+    key: String,
+    name: String,
+    path: String,
+}
+
+fn peer_paths(json: &[u8]) -> Vec<PeerPath> {
     #[derive(Deserialize)]
     struct Status {
         #[serde(rename = "Peer", default)]
@@ -339,8 +353,8 @@ fn peer_paths(json: &[u8]) -> Vec<(String, String)> {
     status
         .peers
         .unwrap_or_default()
-        .into_values()
-        .filter_map(|peer| {
+        .into_iter()
+        .filter_map(|(key, peer)| {
             let path = if !peer.online {
                 "offline".to_string()
             } else if !peer.active {
@@ -350,7 +364,11 @@ fn peer_paths(json: &[u8]) -> Vec<(String, String)> {
             } else {
                 format!("relay:{}", peer.relay)
             };
-            Some((peer.host_name, path))
+            Some(PeerPath {
+                key,
+                name: peer.host_name,
+                path,
+            })
         })
         .collect()
 }
@@ -372,16 +390,21 @@ fn peers_json(socket: &Path) -> Result<Vec<u8>> {
         output
     });
     let deadline = Instant::now() + STATUS_TIMEOUT;
-    while child.try_wait()?.is_none() {
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = reader.join();
-            bail!("tailscaled 无响应");
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return Ok(reader.join().unwrap_or_default()),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            stuck => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                stuck.context("tailscale status")?;
+                bail!("tailscaled 无响应");
+            }
         }
-        std::thread::sleep(Duration::from_millis(20));
     }
-    Ok(reader.join().unwrap_or_default())
 }
 
 fn query_socket(socket: &Path) -> Result<TailscaleState> {
@@ -598,12 +621,16 @@ mod tests {
             "c":{"HostName":"idle","Online":true,"Active":false,"CurAddr":"","Relay":"hkg"},
             "d":{"HostName":"gone","Online":false,"Active":false,"CurAddr":"","Relay":"nue"}
         }}"#;
+        let paths: Vec<_> = peer_paths(json)
+            .into_iter()
+            .map(|peer| (peer.key, peer.name, peer.path))
+            .collect();
         assert_eq!(
-            peer_paths(json),
+            paths,
             [
-                ("mac".to_string(), "direct".to_string()),
-                ("win".to_string(), "relay:sea".to_string()),
-                ("gone".to_string(), "offline".to_string()),
+                ("a".to_string(), "mac".to_string(), "direct".to_string()),
+                ("b".to_string(), "win".to_string(), "relay:sea".to_string()),
+                ("d".to_string(), "gone".to_string(), "offline".to_string()),
             ]
         );
     }

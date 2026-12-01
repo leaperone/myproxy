@@ -286,7 +286,7 @@ fn tail_within(path: &Path, limit: usize, budget: u64) -> std::io::Result<Vec<St
     if take == 0 {
         return Ok(Vec::new());
     }
-    file.seek(SeekFrom::End(-(take as i64)))?;
+    file.seek(SeekFrom::Start(len - take))?;
     // The seek can land inside a character, and the core's log is not ours
     // to trust as UTF-8.
     let mut bytes = Vec::new();

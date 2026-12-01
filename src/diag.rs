@@ -1,6 +1,7 @@
 //! One text file with what a runtime report needs: status, resource use, and
 //! the tail of every log. It leaves out `strategy.json` and `runtime.yaml`,
-//! which hold subscription URLs and node credentials.
+//! which hold subscription URLs and node credentials, and it redacts URLs
+//! that carry a path, because tailscaled logs its login link.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -42,7 +43,7 @@ fn render(status: &serde_json::Value, extension: &str) -> Result<String> {
     let _ = writeln!(out, "myproxy diagnostics, version {}", crate::updates::VERSION);
     let _ = writeln!(
         out,
-        "This file lists connection destinations and process names. It holds no subscription URL or node credential."
+        "This file lists connection destinations, process names, and tailnet device names. The strategy and runtime config are left out, and URLs with a path are redacted."
     );
 
     section(&mut out, "status");
@@ -66,12 +67,35 @@ fn render(status: &serde_json::Value, extension: &str) -> Result<String> {
     let data = paths::data_dir()?;
     tail_section(&mut out, &data.join("myproxy.log.1"), APP_LINES);
     tail_section(&mut out, &paths::app_log_path()?, APP_LINES);
-    tail_section(&mut out, &paths::mihomo_log_path()?, CORE_LINES);
-    tail_section(&mut out, &data.join("tailscale").join("tailscaled.log"), NODE_LINES);
+    let core = paths::mihomo_log_path()?;
+    tail_section(&mut out, &core.with_extension("log.1"), CORE_LINES);
+    tail_section(&mut out, &core, CORE_LINES);
+    // The previous node log explains a restart: each start renames it aside.
+    let node = data.join("tailscale").join("tailscaled.log");
+    tail_section(&mut out, &node.with_extension("log.1"), NODE_LINES);
+    tail_section(&mut out, &node, NODE_LINES);
 
     section(&mut out, "system extension unified log, last 30 minutes");
     let _ = writeln!(out, "{extension}");
     Ok(out)
+}
+
+/// Replaces every URL that has a path. A bare host such as the control
+/// server or the loopback proxy stays, since it identifies no session.
+fn redact_urls(line: &str) -> String {
+    line.split(' ')
+        .map(|word| match word.split_once("://") {
+            Some((_, rest))
+                if rest
+                    .split_once('/')
+                    .is_some_and(|(_, path)| path.chars().any(char::is_alphanumeric)) =>
+            {
+                "<url redacted>"
+            }
+            _ => word,
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn section(out: &mut String, title: &str) {
@@ -83,7 +107,7 @@ fn tail_section(out: &mut String, path: &Path, limit: usize) {
     match log::tail_file(path, limit) {
         Ok(lines) => {
             for line in lines {
-                let _ = writeln!(out, "{line}");
+                let _ = writeln!(out, "{}", redact_urls(&line));
             }
         }
         Err(error) => {
@@ -106,6 +130,11 @@ fn extension_log() -> String {
         ])
         .output();
     match output {
+        Ok(output) if !output.status.success() => format!(
+            "unavailable: log show exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
         Ok(output) => {
             let text = String::from_utf8_lossy(&output.stdout);
             let lines: Vec<&str> = text.lines().collect();
@@ -124,6 +153,18 @@ fn extension_log() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn login_links_are_redacted_and_bare_hosts_kept() {
+        assert_eq!(
+            redact_urls("control: AuthURL is https://login.tailscale.com/a/1a2b3c4d"),
+            "control: AuthURL is <url redacted>"
+        );
+        assert_eq!(
+            redact_urls(r#"using proxy "http://127.0.0.1:7891" for URL: "https://controlplane.tailscale.com/""#),
+            r#"using proxy "http://127.0.0.1:7891" for URL: "https://controlplane.tailscale.com/""#
+        );
+    }
 
     #[test]
     fn report_has_every_section() {
