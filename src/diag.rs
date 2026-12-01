@@ -43,7 +43,7 @@ fn render(status: &serde_json::Value, extension: &str) -> Result<String> {
     let _ = writeln!(out, "myproxy diagnostics, version {}", crate::updates::VERSION);
     let _ = writeln!(
         out,
-        "This file lists connection destinations, process names, and tailnet device names. The strategy and runtime config are left out, and URLs with a path are redacted."
+        "This file lists connection destinations, process names, tailnet device names, the tailnet login name, and this machine's public address. The strategy and runtime config are left out, and URLs with a path or credentials are redacted from the log tails."
     );
 
     section(&mut out, "status");
@@ -80,15 +80,17 @@ fn render(status: &serde_json::Value, extension: &str) -> Result<String> {
     Ok(out)
 }
 
-/// Replaces every URL that has a path. A bare host such as the control
-/// server or the loopback proxy stays, since it identifies no session.
+/// Replaces every URL that has a path or credentials. A bare host such as
+/// the control server or the loopback proxy stays, since it identifies no
+/// session.
 fn redact_urls(line: &str) -> String {
     line.split(' ')
         .map(|word| match word.split_once("://") {
             Some((_, rest))
-                if rest
-                    .split_once('/')
-                    .is_some_and(|(_, path)| path.chars().any(char::is_alphanumeric)) =>
+                if rest.contains('@')
+                    || rest
+                        .split_once('/')
+                        .is_some_and(|(_, path)| path.chars().any(char::is_alphanumeric)) =>
             {
                 "<url redacted>"
             }
@@ -159,6 +161,14 @@ mod tests {
         assert_eq!(
             redact_urls("control: AuthURL is https://login.tailscale.com/a/1a2b3c4d"),
             "control: AuthURL is <url redacted>"
+        );
+        assert_eq!(
+            redact_urls(r#"using proxy "http://user:secret@proxy.example:8080""#),
+            "using proxy <url redacted>"
+        );
+        assert_eq!(
+            redact_urls("popBrowser url=https://login.tailscale.com/a/1a2b"),
+            "popBrowser <url redacted>"
         );
         assert_eq!(
             redact_urls(r#"using proxy "http://127.0.0.1:7891" for URL: "https://controlplane.tailscale.com/""#),

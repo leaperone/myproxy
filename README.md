@@ -119,10 +119,12 @@ log show --last 1h --predicate 'subsystem == "local.harry.myproxy.network-extens
 `myproxyctl diag [path]` collects status, resource use, the tail of the
 application, Mihomo, and Tailscale logs, and the last 30 minutes of the System
 Extension log into one file (default `~/Downloads/myproxy-diag-<UTC stamp>.txt`).
-The file lists connection destinations, process names, and tailnet device names.
+The file lists connection destinations, process names, tailnet device names, the
+tailnet login name, and this machine's public address, so read it before sharing.
 It leaves out `strategy.json` and `runtime.yaml`, which hold subscription URLs
-and node credentials, and it redacts every URL with a path, because tailscaled
-logs its login link.
+and node credentials. In the log tails it redacts every URL with a path or
+credentials, because tailscaled logs its login link, and the status section
+masks that link.
 
 `export` writes the current `strategy.json` (default `~/Downloads/myproxy-strategy-YYYY-MM-DD.json`). `import` replaces the live file after writing `strategy.json.bak-import-*` and does not apply; run `apply` if the core should pick it up. The **设置 → 高级设置 → 配置** panel uses file dialogs and also creates a backup. In the app, importing while a connection is requested applies the configuration immediately; otherwise it takes effect on the next connection or apply.
 
