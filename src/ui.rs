@@ -3620,6 +3620,7 @@ impl AppView {
         cx: &mut Context<Self>,
         theme: &Theme,
         title: &str,
+        help_title: &str,
         subtitle: &str,
     ) -> impl IntoElement {
         let page = self.page;
@@ -3637,7 +3638,7 @@ impl AppView {
                     .child(
                         explanation_button(
                             "toggle-page-help",
-                            if page == Page::Overview { "入门指南" } else { "功能说明" },
+                            help_title,
                             expanded,
                         )
                         .on_click(move |_, _, app| {
@@ -3888,7 +3889,8 @@ impl AppView {
                 cx,
                 theme,
                 "总览",
-                "连接代理、查看状态，并完成订阅和出口配置。",
+                "入门指南",
+                "第一次使用，从添加订阅开始。已有节点时，可在这里连接代理，再查看自动代理和 DNS 各自的状态。",
             ))
             .child(
                 h_flex()
@@ -4139,7 +4141,8 @@ impl AppView {
                 cx,
                 theme,
                 "连接",
-                "查看进入代理的流量；自动放行或拒绝的活动不会出现在这里。",
+                "连接列表说明",
+                "这里只显示进入代理的连接。右键点一条有进程名的连接，就能为这个应用建规则。自动放行或拒绝的活动不会出现在这里。",
             ))
             .child(
                 h_flex()
@@ -4484,7 +4487,8 @@ impl AppView {
                 cx,
                 theme,
                 "订阅",
-                "添加订阅并刷新节点，之后就能在节点组里选择出口。",
+                "节点刷新说明",
+                "添加订阅后，点「刷新订阅并应用」获取节点，再到「节点组」选择出口。",
             ))
             .child(h_flex().child(
                 Button::new("refresh-subscriptions")
@@ -4687,7 +4691,8 @@ impl AppView {
                 cx,
                 theme,
                 "节点组",
-                "管理出口，并选择当前使用的节点。",
+                "出口选择指南",
+                "想找某个节点？在「筛选各组成员」输入名称，就能看到哪些组包含它。",
             ))
             .child(h_flex().child({
                     let entity = entity.clone();
@@ -4811,7 +4816,8 @@ impl AppView {
                 cx,
                 theme,
                 "规则",
-                "按顺序匹配应用或网站，并设置它们的去向。",
+                "规则匹配顺序",
+                "规则从上往下匹配。右键点一条规则可上移或下移；未命中的流量按本页的分流预设处理。",
             ))
             .child(self.routing_panel(cx, theme, self.routing_expanded))
             .child(
@@ -4930,8 +4936,9 @@ impl AppView {
                 cx,
                 theme,
                 "设置",
+                "代理设置说明",
                 &format!(
-                    "管理自动代理、手动代理和外观。首次开启自动代理时，请到 {} 允许 myproxy。",
+                    "支持手动填写代理的应用，可以使用本页的手动代理地址。首次开启自动代理时，请到 {} 允许 myproxy。",
                     setup::login_items_path_label()
                 ),
             ))
