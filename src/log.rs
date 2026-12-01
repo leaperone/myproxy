@@ -77,6 +77,21 @@ fn lock() -> std::sync::MutexGuard<'static, State> {
 }
 
 impl State {
+    fn append(&mut self, line: &str) {
+        self.rotate_if_needed();
+        if let Some(file) = &mut self.file {
+            flock_exclusive(file);
+            let _ = writeln!(file, "{line}");
+            let _ = file.flush();
+            flock_unlock(file);
+        }
+        if self.lines.len() == RING {
+            self.lines.pop_front();
+        }
+        self.lines.push_back(line.to_string());
+        self.generation = self.generation.saturating_add(1);
+    }
+
     fn open() -> Self {
         let path = paths::app_log_path().ok();
         let file = path
@@ -119,6 +134,17 @@ impl State {
 
 pub fn init() {
     let _ = state();
+    // A GUI launch has no terminal, so a panic would otherwise leave no trace.
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        // The default hook prints to stderr. Write the file only, and never
+        // wait for the lock: the panicking thread may already hold it.
+        if let Some(Ok(mut st)) = LOG.get().map(Mutex::try_lock) {
+            let line = format_line(Level::Error, "panic", &info.to_string());
+            st.append(&line);
+        }
+        previous(info);
+    }));
 }
 
 pub fn env_forced() -> bool {
@@ -204,18 +230,42 @@ fn sanitize(msg: &str) -> String {
 }
 
 fn format_line(level: Level, target: &str, msg: &str) -> String {
-    let ts = SystemTime::now()
+    let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() % 86_400)
+        .map(|d| d.as_secs())
         .unwrap_or(0);
-    let h = ts / 3600;
-    let m = (ts % 3600) / 60;
-    let s = ts % 60;
     format!(
-        "{h:02}:{m:02}:{s:02}Z {} {target} {}",
+        "{} {} {target} {}",
+        utc_stamp(secs),
         level.as_str(),
         sanitize(msg)
     )
+}
+
+/// `YYYY-MM-DDTHH:MM:SSZ`. The date keeps lines from different days apart.
+fn utc_stamp(secs: u64) -> String {
+    let (year, month, day) = civil_from_days(secs / 86_400);
+    let ts = secs % 86_400;
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        ts / 3600,
+        (ts % 3600) / 60,
+        ts % 60
+    )
+}
+
+/// Days since 1970-01-01 to a proleptic Gregorian date.
+fn civil_from_days(days: u64) -> (u64, u64, u64) {
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z % 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    (year, month, day)
 }
 
 fn tail_lines(path: &Path, limit: usize) -> std::io::Result<Vec<String>> {
@@ -273,18 +323,7 @@ fn emit(level: Level, target: &str, msg: &str) {
     if !level.to_file(developer) {
         return;
     }
-    st.rotate_if_needed();
-    if let Some(file) = &mut st.file {
-        flock_exclusive(file);
-        let _ = writeln!(file, "{line}");
-        let _ = file.flush();
-        flock_unlock(file);
-    }
-    if st.lines.len() == RING {
-        st.lines.pop_front();
-    }
-    st.lines.push_back(line);
-    st.generation = st.generation.saturating_add(1);
+    st.append(&line);
 }
 
 #[cfg(test)]
@@ -296,6 +335,14 @@ mod tests {
         let line = format_line(Level::Warn, "ne-host", "waiting for approval");
         assert!(line.ends_with("Z warn ne-host waiting for approval"), "{line}");
         assert_eq!(Level::from_line(&line), Some(Level::Warn));
+    }
+
+    #[test]
+    fn stamps_carry_the_utc_date() {
+        assert_eq!(utc_stamp(0), "1970-01-01T00:00:00Z");
+        assert_eq!(utc_stamp(951_782_399), "2000-02-28T23:59:59Z");
+        assert_eq!(utc_stamp(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(utc_stamp(1_796_091_840), "2026-12-01T02:24:00Z");
     }
 
     #[test]

@@ -9,6 +9,11 @@ private let appRoutingFlowLogger = Logger(
     category: "AppRouting.Flow"
 )
 
+private let lifecycleLogger = Logger(
+    subsystem: "local.harry.myproxy.network-extension",
+    category: "Lifecycle"
+)
+
 /// Transparent application proxy entry point. The framework first sends all
 /// outbound TCP/UDP flows (except loopback) to this provider. Direct and true
 /// fail-open decisions are handed back to macOS immediately so they keep the
@@ -34,6 +39,7 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
         guard flowDecisionCoordinator.validates(configuration: configuration ?? [:]) else {
             runtime.start(configuration: nil)
             flowDecisionCoordinator.quiesce()
+            lifecycleLogger.error("transparent proxy start rejected: invalid bootstrap configuration")
             completionHandler(Self.invalidBootstrapConfigurationError())
             return
         }
@@ -45,9 +51,14 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
         let flowDecisionCoordinator = flowDecisionCoordinator
         let completion = ProxyStartCompletion(completionHandler)
         setTunnelNetworkSettings(Self.transparentProxyNetworkSettings()) { error in
-            if error != nil {
+            if let error {
                 flowDecisionCoordinator.quiesce()
                 runtime.stop()
+                lifecycleLogger.error(
+                    "transparent proxy start failed: \(error.localizedDescription, privacy: .public)"
+                )
+            } else {
+                lifecycleLogger.notice("transparent proxy started")
             }
             completion.call(error)
         }
@@ -57,6 +68,9 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
         with reason: NEProviderStopReason,
         completionHandler: @escaping () -> Void
     ) {
+        lifecycleLogger.notice(
+            "transparent proxy stopping reason=\(reason.rawValue, privacy: .public) active=\(self.activities.activeCount, privacy: .public)"
+        )
         tcpRelays.cancelAll()
         udpSessions.cancelAll()
         runtime.stop()
@@ -702,12 +716,16 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
     }
 
     override func sleep(completionHandler: @escaping () -> Void) {
+        lifecycleLogger.notice(
+            "transparent proxy sleep active=\(self.activities.activeCount, privacy: .public)"
+        )
         tcpRelays.cancelAll()
         udpSessions.cancelAll()
         completionHandler()
     }
 
     override func wake() {
+        lifecycleLogger.notice("transparent proxy wake")
         // Configuration remains revisioned and quiesced by the host when the
         // backend is unavailable. Nothing needs to be reasserted in the shell.
     }

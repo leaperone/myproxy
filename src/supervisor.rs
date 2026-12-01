@@ -26,6 +26,9 @@ const HEALTH_INTERVAL: Duration = Duration::from_secs(2);
 const FAIL_BEFORE_RETRY: u32 = 3;
 const RECOVER_INTERVAL: Duration = Duration::from_secs(8);
 const MAX_RECOVERIES: u32 = 5;
+const MIHOMO_LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
+const EGRESS_PROBE_INTERVAL: Duration = Duration::from_secs(30);
+const RESOURCE_SAMPLE_INTERVAL: Duration = Duration::from_secs(60);
 const EXTENSION_STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug)]
@@ -37,12 +40,36 @@ impl std::fmt::Display for CaptureStopUnconfirmed {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoreHealth {
     pub wanted: bool,
     pub ready: bool,
     pub note: Option<String>,
     pub proxy_now: String,
+    /// Unix milliseconds of the last health observation or state transition.
+    #[serde(default)]
+    pub last_checked_at: Option<u64>,
+    /// Number of consecutive failed probes since the last successful probe.
+    #[serde(default)]
+    pub consecutive_failures: u32,
+    /// Automatic recovery attempts of the current outage; cleared once the core is ready again.
+    #[serde(default)]
+    pub recoveries: u32,
+    /// Most recent probe or recovery error. It can predate the current ready state.
+    #[serde(default)]
+    pub last_failure: Option<String>,
+    /// Unix milliseconds when the most recent automatic recovery started.
+    #[serde(default)]
+    pub last_recovery_at: Option<u64>,
+    /// Result of the last real outbound delay probe through `proxy_now`.
+    #[serde(default)]
+    pub egress_ok: Option<bool>,
+    #[serde(default)]
+    pub egress_delay_ms: Option<u32>,
+    #[serde(default)]
+    pub egress_checked_at: Option<u64>,
+    #[serde(default)]
+    pub egress_error: Option<String>,
 }
 
 impl CoreHealth {
@@ -52,10 +79,19 @@ impl CoreHealth {
             ready: false,
             note: None,
             proxy_now: String::new(),
+            last_checked_at: None,
+            consecutive_failures: 0,
+            recoveries: 0,
+            last_failure: None,
+            last_recovery_at: None,
+            egress_ok: None,
+            egress_delay_ms: None,
+            egress_checked_at: None,
+            egress_error: None,
         }
     }
 
-    fn ready(proxy_now: impl Into<String>) -> Self {
+    pub(crate) fn ready(proxy_now: impl Into<String>) -> Self {
         let proxy_now = proxy_now.into();
         Self {
             wanted: true,
@@ -63,6 +99,15 @@ impl CoreHealth {
             note: (proxy_now == "REJECT")
                 .then(|| "核心已就绪；当前节点组为空，代理出口不可用".into()),
             proxy_now,
+            last_checked_at: Some(now_millis()),
+            consecutive_failures: 0,
+            recoveries: 0,
+            last_failure: None,
+            last_recovery_at: None,
+            egress_ok: None,
+            egress_delay_ms: None,
+            egress_checked_at: None,
+            egress_error: None,
         }
     }
 
@@ -72,7 +117,22 @@ impl CoreHealth {
             ready: false,
             note: Some(note.into()),
             proxy_now: String::new(),
+            last_checked_at: Some(now_millis()),
+            consecutive_failures: 0,
+            recoveries: 0,
+            last_failure: Some(note.into()),
+            last_recovery_at: None,
+            egress_ok: None,
+            egress_delay_ms: None,
+            egress_checked_at: None,
+            egress_error: None,
         }
+    }
+}
+
+impl Default for CoreHealth {
+    fn default() -> Self {
+        Self::idle()
     }
 }
 
@@ -86,6 +146,14 @@ struct HealthWatch {
     recovery_committed: bool,
     pending_since: Option<Instant>,
     released: Option<String>,
+    last_recovery_at: Option<u64>,
+    last_failure: Option<String>,
+    last_egress_check: Option<Instant>,
+    last_resource_sample: Option<Instant>,
+    egress_ok: Option<bool>,
+    egress_delay_ms: Option<u32>,
+    egress_checked_at: Option<u64>,
+    egress_error: Option<String>,
     system_proxy_error: Option<String>,
 }
 
@@ -101,6 +169,14 @@ impl Default for HealthWatch {
             recovery_committed: false,
             pending_since: None,
             released: None,
+            last_recovery_at: None,
+            last_failure: None,
+            last_egress_check: None,
+            last_resource_sample: None,
+            egress_ok: None,
+            egress_delay_ms: None,
+            egress_checked_at: None,
+            egress_error: None,
             system_proxy_error: None,
         }
     }
@@ -457,6 +533,16 @@ impl Supervisor {
         }
         let mut health = watch.last.clone();
         health.wanted = true;
+        health.consecutive_failures = watch.fails;
+        health.recoveries = watch.recoveries;
+        health.last_recovery_at = watch.last_recovery_at;
+        if health.last_failure.is_none() {
+            health.last_failure = watch.last_failure.clone();
+        }
+        health.egress_ok = watch.egress_ok;
+        health.egress_delay_ms = watch.egress_delay_ms;
+        health.egress_checked_at = watch.egress_checked_at;
+        health.egress_error = watch.egress_error.clone();
         if let Some(error) = &watch.system_proxy_error {
             health.note = Some(match health.note.take() {
                 Some(note) => format!("{note}；{error}"),
@@ -694,10 +780,13 @@ impl Supervisor {
         reclaim_owned_mihomo(Some(strategy.mixed_port), None)?;
         wait_for_owned_ports_free(strategy.mixed_port);
         let bin = paths::bundled_mihomo();
-        let log_path = paths::mihomo_log_path()?;
-        // Keep the previous core's output; it explains why a recovery restart happened.
-        let _ = fs::rename(&log_path, log_path.with_extension("log.1"));
-        let log_file = File::create(&log_path).context("mihomo.log")?;
+        let mut log_file = open_mihomo_log(runtime.generation)?;
+        writeln!(
+            log_file,
+            "\n===== myproxy runtime generation={} mixed_port={} =====",
+            runtime.generation, strategy.mixed_port
+        )?;
+        log_file.flush().context("flush mihomo.log")?;
         let mut child = mihomo_command(&bin)?
             .arg("-f")
             .arg(paths::runtime_yaml_path()?)
@@ -1010,6 +1099,33 @@ impl Supervisor {
     }
 
     pub fn observe(&self) -> CoreHealth {
+        self.observe_now();
+        self.last_health()
+    }
+
+    /// Health for a status reply. It never starts a recovery: a status
+    /// command must not restart the core as a child of the CLI.
+    pub fn inspect(&self) -> CoreHealth {
+        let health = self.last_health();
+        if health.last_checked_at.is_some() || !is_wanted() {
+            return health;
+        }
+        // No observer has run in this process, as in a local CLI.
+        let Ok(Some(runtime)) = RuntimeConfig::load() else {
+            return health;
+        };
+        // A ready core does not prove capture or DNS, so judge them the same
+        // way the observer does.
+        let extension = runtime
+            .strategy
+            .system_extension
+            .then(crate::network_extension::status);
+        self.probe_strategy(&runtime.strategy)
+            .and_then(|proxy_now| runtime_health(&runtime, proxy_now, extension.as_ref()))
+            .unwrap_or_else(|error| CoreHealth::failing(&format!("{error:#}")))
+    }
+
+    fn observe_now(&self) -> CoreHealth {
         if !is_wanted() {
             return self.last_health();
         }
@@ -1039,6 +1155,7 @@ impl Supervisor {
         if runtime.strategy.tailscale {
             crate::tailscale::poll();
         }
+        self.sample_resources(runtime.strategy.mixed_port, now);
         let extension = runtime
             .strategy
             .system_extension
@@ -1060,9 +1177,97 @@ impl Supervisor {
             watch.observe_runtime(&runtime, probe, extension.as_ref(), now)
         };
         match probe {
-            Ok(health) => health,
+            Ok(health) => {
+                if health.ready {
+                    self.observe_egress(runtime.strategy.mixed_port, &health.proxy_now);
+                }
+                self.last_health()
+            }
             Err(error) => self.note_failure(runtime, now, &format!("{error:#}")),
         }
+    }
+
+    /// One `metrics` line a minute keeps a history that outlives the UI.
+    fn sample_resources(&self, mixed_port: u16, now: Instant) {
+        {
+            let mut watch = self.health.lock().expect("supervisor health lock");
+            if watch
+                .last_resource_sample
+                .is_some_and(|last| now.duration_since(last) < RESOURCE_SAMPLE_INTERVAL)
+            {
+                return;
+            }
+            watch.last_resource_sample = Some(now);
+        }
+        let connections = controller::fetch_totals(mixed_port)
+            .map(|totals| totals.connection_count.to_string())
+            .unwrap_or_else(|_| "unknown".into());
+        let processes: Vec<String> = crate::process::resource_samples()
+            .iter()
+            .map(|sample| {
+                format!(
+                    "{}_rss_mb={} {}_cpu={}",
+                    sample.name,
+                    sample.rss_kb / 1024,
+                    sample.name,
+                    sample.cpu_percent
+                )
+            })
+            .collect();
+        log::info(
+            "metrics",
+            format!("connections={connections} {}", processes.join(" ")),
+        );
+    }
+
+    fn observe_egress(&self, mixed_port: u16, proxy_now: &str) {
+        let now = Instant::now();
+        {
+            let mut watch = self.health.lock().expect("supervisor health lock");
+            if watch
+                .last_egress_check
+                .is_some_and(|last| now.duration_since(last) < EGRESS_PROBE_INTERVAL)
+            {
+                return;
+            }
+            watch.last_egress_check = Some(now);
+        }
+        let result = controller::probe_proxy_delay(mixed_port, proxy_now);
+        let mut watch = self.health.lock().expect("supervisor health lock");
+        watch.egress_checked_at = Some(now_millis());
+        // Log transitions only: a line every probe would bury real events.
+        let was_ok = watch.egress_ok;
+        match result {
+            Ok(delay) => {
+                watch.egress_ok = Some(true);
+                watch.egress_delay_ms = Some(delay);
+                watch.egress_error = None;
+                if was_ok != Some(true) {
+                    log::info(
+                        "supervisor",
+                        format!("egress probe ok proxy={proxy_now} delay_ms={delay}"),
+                    );
+                }
+            }
+            Err(error) => {
+                let error = format!("{error:#}");
+                watch.egress_ok = Some(false);
+                watch.egress_delay_ms = None;
+                watch.egress_error = Some(error.clone());
+                if was_ok != Some(false) {
+                    log::warn(
+                        "supervisor",
+                        format!("egress probe failed proxy={proxy_now}: {error}"),
+                    );
+                }
+            }
+        }
+        let mut health = watch.last.clone();
+        health.egress_ok = watch.egress_ok;
+        health.egress_delay_ms = watch.egress_delay_ms;
+        health.egress_checked_at = watch.egress_checked_at;
+        health.egress_error = watch.egress_error.clone();
+        watch.last = health;
     }
 
     /// Keeps `system_proxy_error`: only the next sync may clear it, and it is
@@ -1081,6 +1286,7 @@ impl Supervisor {
             let mut watch = self.health.lock().expect("supervisor health lock");
             watch.last_check = Some(now);
             watch.fails = watch.fails.saturating_add(1);
+            watch.last_failure = Some(reason.to_string());
             (watch.fails, watch.recoveries, watch.last_recover)
         };
         let note = match recovery_step(fails, recoveries, last_recover, now) {
@@ -1090,7 +1296,24 @@ impl Supervisor {
             RecoveryStep::GiveUp => return self.give_up(runtime.generation, reason),
         };
         let health = CoreHealth::failing(&format!("{reason}；{note}"));
+        let mut health = health;
+        health.consecutive_failures = fails;
+        health.recoveries = recoveries;
+        health.last_recovery_at = self
+            .health
+            .lock()
+            .expect("supervisor health lock")
+            .last_recovery_at;
         self.store_health(health.clone());
+        if fails == 1 || fails == FAIL_BEFORE_RETRY {
+            log::warn(
+                "supervisor",
+                format!(
+                    "core probe failed generation={} consecutive_failures={fails} recoveries={recoveries}: {reason}",
+                    runtime.generation
+                ),
+            );
+        }
         health
     }
 
@@ -1143,6 +1366,7 @@ impl Supervisor {
                 ));
                 let mut watch = self.health.lock().expect("supervisor health lock");
                 watch.last_recover = Some(Instant::now());
+                watch.last_failure = health.last_failure.clone();
                 watch.last = health.clone();
                 health
             }
@@ -1176,7 +1400,19 @@ impl Supervisor {
             watch.recovery_committed = false;
             watch.pending_since = None;
             watch.fails = 0;
+            watch.last_recovery_at = Some(now_millis());
         }
+        log::warn(
+            "supervisor",
+            format!(
+                "core recovery attempt={} generation={}",
+                self.health
+                    .lock()
+                    .expect("supervisor health lock")
+                    .recoveries,
+                runtime.generation
+            ),
+        );
         let mut core_changed = false;
         let result = (|| -> Result<CoreHealth> {
             runtime.validate_extension_snapshot()?;
@@ -1223,7 +1459,13 @@ impl Supervisor {
             }
             Err(error) => {
                 OPERATION_STATE.store(OperationState::Error as u8, Ordering::Release);
-                CoreHealth::failing(&format!("运行恢复失败：{error:#}"))
+                let reason = format!("运行恢复失败：{error:#}");
+                log::warn("supervisor", &reason);
+                self.health
+                    .lock()
+                    .expect("supervisor health lock")
+                    .last_failure = Some(reason.clone());
+                CoreHealth::failing(&reason)
             }
         };
         self.store_health(health.clone());
@@ -1253,13 +1495,49 @@ impl Supervisor {
             OPERATION_STATE.store(OperationState::Error as u8, Ordering::Release);
             let mut health = self.last_health();
             health.note = Some(format!("{error:#}"));
+            health.last_failure = health.note.clone();
             self.store_health(health);
         }
     }
 
     fn store_health(&self, health: CoreHealth) {
-        self.health.lock().expect("supervisor health lock").last = health;
+        let mut watch = self.health.lock().expect("supervisor health lock");
+        let mut health = health;
+        health.consecutive_failures = watch.fails;
+        health.recoveries = watch.recoveries;
+        health.last_recovery_at = watch.last_recovery_at;
+        if health.last_failure.is_none() {
+            health.last_failure = watch.last_failure.clone();
+        }
+        health.egress_ok = watch.egress_ok;
+        health.egress_delay_ms = watch.egress_delay_ms;
+        health.egress_checked_at = watch.egress_checked_at;
+        health.egress_error = watch.egress_error.clone();
+        if health.last_checked_at.is_none() {
+            health.last_checked_at = Some(now_millis());
+        }
+        watch.last = health;
     }
+}
+
+fn open_mihomo_log(generation: u64) -> Result<File> {
+    let path = paths::mihomo_log_path()?;
+    if fs::metadata(&path)
+        .map(|meta| meta.len() >= MIHOMO_LOG_MAX_BYTES)
+        .unwrap_or(false)
+    {
+        let backup = path.with_extension("log.1");
+        let _ = fs::rename(&path, backup);
+        log::info(
+            "supervisor",
+            format!("rotated mihomo log before runtime generation={generation}"),
+        );
+    }
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .context("mihomo.log")
 }
 
 fn runtime_health(
@@ -1308,6 +1586,8 @@ fn runtime_health(
         ready: false,
         note: Some(format!("核心已就绪；{note}")),
         proxy_now,
+        last_checked_at: Some(now_millis()),
+        ..CoreHealth::idle()
     })
 }
 
@@ -1342,6 +1622,14 @@ fn next_generation(previous: u64) -> u64 {
         .unwrap_or_default()
         .as_nanos();
     (now.min(u64::MAX as u128) as u64).max(previous.saturating_add(1))
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u64::MAX as u128) as u64
 }
 
 fn saved_selection(group: &str) -> Result<String> {

@@ -460,6 +460,7 @@ final class DNSProxyProvider: NEDNSProxyProvider, @unchecked Sendable {
                 return
             }
             self.activeBackendProbe = nil
+            let previousFailures = self.consecutiveBackendProbeFailures
             if error == nil {
                 self.consecutiveBackendProbeFailures = 0
             } else {
@@ -468,13 +469,28 @@ final class DNSProxyProvider: NEDNSProxyProvider, @unchecked Sendable {
             let stableFailure = self.consecutiveBackendProbeFailures
                 >= Self.backendProbeFailureThreshold
             let needsConfirmation = error != nil && !stableFailure
+            let failures = self.consecutiveBackendProbeFailures
             let currentReporter = self.reporter === reporter ? reporter : nil
             self.backendProbeLock.unlock()
 
             if error == nil {
+                if previousFailures > 0 {
+                    dnsProxyProviderLogger.notice(
+                        "SOCKS backend probe recovered after \(previousFailures, privacy: .public) failures"
+                    )
+                }
                 try? currentReporter?.markRunning()
-            } else if stableFailure {
-                currentReporter?.markBackendUnavailable(.backendUnavailable)
+            } else {
+                // The first failure and the switch to unavailable are the
+                // transitions; a long outage must not log every probe.
+                if failures == 1 || failures == Self.backendProbeFailureThreshold {
+                    dnsProxyProviderLogger.error(
+                        "SOCKS backend probe failed consecutive=\(failures, privacy: .public) unavailable=\(stableFailure, privacy: .public)"
+                    )
+                }
+                if stableFailure {
+                    currentReporter?.markBackendUnavailable(.backendUnavailable)
+                }
             }
             if needsConfirmation {
                 self.scheduleBackendProbeConfirmation(generation: probeGeneration)

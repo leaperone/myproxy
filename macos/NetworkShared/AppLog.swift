@@ -47,20 +47,29 @@ public enum AppLog {
         case .debug, .trace:
             guard developerForced else { return }
         }
-        let ts = UInt64(Date().timeIntervalSince1970) % 86_400
+        let now = time_t(Date().timeIntervalSince1970)
         writer.enqueue {
             let sanitized = message
                 .replacingOccurrences(of: "\n", with: " ")
                 .replacingOccurrences(of: "\r", with: " ")
-            let h = ts / 3600
-            let m = (ts % 3600) / 60
-            let s = ts % 60
-            return "\(pad(h)):\(pad(m)):\(pad(s))Z \(level.rawValue) \(target) \(sanitized)\n"
+            return "\(utcStamp(now)) \(level.rawValue) \(target) \(sanitized)\n"
         }
     }
 
-    private static func pad(_ value: UInt64) -> String {
-        value < 10 ? "0\(value)" : "\(value)"
+    /// `YYYY-MM-DDTHH:MM:SSZ`, the same stamp the Rust side writes.
+    static func utcStamp(_ seconds: time_t) -> String {
+        var seconds = seconds
+        var parts = tm()
+        gmtime_r(&seconds, &parts)
+        return String(
+            format: "%04d-%02d-%02dT%02d:%02d:%02dZ",
+            parts.tm_year + 1900,
+            parts.tm_mon + 1,
+            parts.tm_mday,
+            parts.tm_hour,
+            parts.tm_min,
+            parts.tm_sec
+        )
     }
 }
 

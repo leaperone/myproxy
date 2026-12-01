@@ -78,6 +78,40 @@ myproxyctl --json status
 myproxyctl --json group list
 myproxyctl --json export
 myproxyctl --json import ~/Downloads/myproxy-strategy-2026-09-10.json
+myproxyctl --json monitor --once
+myproxyctl --json monitor --interval 10
+myproxyctl log --source mihomo --lines 200
+```
+
+`status --json` and `monitor --json` expose core readiness separately from the
+controller, System Extension, and DNS. `core_health` includes the active proxy
+member, the last probe time, consecutive probe failures, automatic recovery
+count, and the latest failure reason; the failure and recovery counters
+describe the current outage and clear once the core is ready again, so the
+log keeps the history. `extension_warnings` flags contradictory
+observations such as `captureEnabled=true` while the provider reports
+`disabled`. `egress_ok`, `egress_delay_ms`, `egress_checked_at`, and
+`egress_error` are a separate low-frequency real outbound probe through the
+currently selected member. `monitor` emits one JSON object per line
+and keeps polling until interrupted; `--once` is suitable for a health check.
+Member changes of any group, automatic or manual, are recorded as
+`proxy-group` events in `myproxy.log`, and the outbound probe is logged when it
+changes between ok and failed. The application log rotates at 1.5 MB; the
+Mihomo log is appended across restarts and rotates when a core starts with the
+file above 10 MB, so one long session can exceed that. Use
+`myproxyctl log --source app|mihomo` to inspect either stream.
+
+Application log lines start with a UTC stamp such as `2026-12-01T02:24:00Z`.
+While connected, the app writes one `metrics` line a minute with the connection
+count and the memory and CPU of the app, the core, the Tailscale node, and the
+System Extension. `tailscale` lines record why the node failed, each home relay
+move, health warnings, and which proxy variables tailscaled inherited at start.
+A panic is written as an `error panic` line. The System Extension reports
+start, stop, sleep, wake, and SOCKS backend and Mihomo DNS health transitions
+to the unified log:
+
+```sh
+log show --last 1h --predicate 'subsystem == "local.harry.myproxy.network-extension"'
 ```
 
 `export` writes the current `strategy.json` (default `~/Downloads/myproxy-strategy-YYYY-MM-DD.json`). `import` replaces the live file after writing `strategy.json.bak-import-*` and does not apply; run `apply` if the core should pick it up. The **设置 → 高级设置 → 配置** panel uses file dialogs and also creates a backup. In the app, importing while a connection is requested applies the configuration immediately; otherwise it takes effect on the next connection or apply.
