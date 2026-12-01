@@ -139,7 +139,7 @@ pub fn init() {
     std::panic::set_hook(Box::new(move |info| {
         // The default hook prints to stderr. Write the file only, and never
         // wait for the lock: the panicking thread may already hold it.
-        if let Ok(mut st) = state().try_lock() {
+        if let Some(Ok(mut st)) = LOG.get().map(Mutex::try_lock) {
             let line = format_line(Level::Error, "panic", &info.to_string());
             st.append(&line);
         }

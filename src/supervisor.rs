@@ -55,7 +55,7 @@ pub struct CoreHealth {
     /// Automatic recovery attempts of the current outage; cleared once the core is ready again.
     #[serde(default)]
     pub recoveries: u32,
-    /// Most recent probe or recovery error of the current outage.
+    /// Most recent probe or recovery error. It can predate the current ready state.
     #[serde(default)]
     pub last_failure: Option<String>,
     /// Unix milliseconds when the most recent automatic recovery started.
@@ -1111,13 +1111,18 @@ impl Supervisor {
             return health;
         }
         // No observer has run in this process, as in a local CLI.
-        match RuntimeConfig::load() {
-            Ok(Some(runtime)) => match self.probe_strategy(&runtime.strategy) {
-                Ok(proxy_now) => CoreHealth::ready(proxy_now),
-                Err(error) => CoreHealth::failing(&format!("{error:#}")),
-            },
-            _ => health,
-        }
+        let Ok(Some(runtime)) = RuntimeConfig::load() else {
+            return health;
+        };
+        // A ready core does not prove capture or DNS, so judge them the same
+        // way the observer does.
+        let extension = runtime
+            .strategy
+            .system_extension
+            .then(crate::network_extension::status);
+        self.probe_strategy(&runtime.strategy)
+            .and_then(|proxy_now| runtime_health(&runtime, proxy_now, extension.as_ref()))
+            .unwrap_or_else(|error| CoreHealth::failing(&format!("{error:#}")))
     }
 
     fn observe_now(&self) -> CoreHealth {
