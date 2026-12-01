@@ -13,6 +13,8 @@ use crate::supervisor::{OperationState, RuntimeIdentity, Supervisor};
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum Request {
     Status,
+    /// Status plus the System Extension's recent flows, for `diag`.
+    Diagnose,
     Apply { refresh: bool },
     Connect,
     Disconnect,
@@ -51,6 +53,14 @@ pub struct Snapshot {
     pub extension_warnings: Vec<String>,
     pub extension_required: bool,
     pub catalog: Option<AppliedCatalog>,
+    #[serde(default)]
+    pub recent_flows: Vec<String>,
+}
+
+impl Request {
+    fn reads_only(&self) -> bool {
+        matches!(self, Self::Status | Self::Diagnose)
+    }
 }
 
 /// Bundled macOS clients must never fall back to executing NE calls themselves.
@@ -67,7 +77,7 @@ pub fn request(request: Request) -> Result<Snapshot> {
                 .applied_strategy()
                 .is_some_and(|strategy| strategy.system_extension);
         if uses_extension {
-            if matches!(request, Request::Status) {
+            if request.reads_only() {
                 let supervisor = Supervisor::shared();
                 let health = supervisor.last_health();
                 return Ok(snapshot(&supervisor, health, host_unavailable()));
@@ -119,7 +129,7 @@ fn execute(request: Request) -> Result<Snapshot> {
     let supervisor = Supervisor::shared();
     supervisor.adopt_running(strategy.tun, strategy.system_extension, strategy.mixed_port);
     let catalog = match request {
-        Request::Status => None,
+        Request::Status | Request::Diagnose => None,
         Request::Apply { refresh } => Some(AppliedCatalog::from(&if refresh {
             supervisor.apply(&strategy)?
         } else {
@@ -134,7 +144,7 @@ fn execute(request: Request) -> Result<Snapshot> {
             None
         }
     };
-    let extension = if matches!(request, Request::Status) {
+    let extension = if request.reads_only() {
         network_extension::status()
     } else {
         // The app owns approval and activation after the client exits. Do not
@@ -152,14 +162,23 @@ fn execute(request: Request) -> Result<Snapshot> {
             std::thread::sleep(Duration::from_millis(100));
         }
     };
-    let core_health = if matches!(request, Request::Status) {
+    let core_health = if request.reads_only() {
         supervisor.inspect()
     } else {
         supervisor.last_health()
     };
     let mut snapshot = snapshot(&supervisor, core_health, extension);
     snapshot.catalog = catalog;
-    if !matches!(request, Request::Status)
+    // The applied strategy decides whether the extension runs; the saved one
+    // may not be applied yet.
+    let extension_in_use = strategy.system_extension
+        || supervisor
+            .applied_strategy()
+            .is_some_and(|applied| applied.system_extension);
+    if matches!(request, Request::Diagnose) && extension_in_use {
+        snapshot.recent_flows = network_extension::recent_flows();
+    }
+    if !request.reads_only()
         && (snapshot.operation.is_busy()
             || (matches!(request, Request::Connect) && snapshot.runtime.is_none())
             || (matches!(request, Request::Disconnect) && snapshot.runtime.is_some()))
@@ -189,6 +208,7 @@ fn snapshot(
         runtime,
         extension,
         catalog: None,
+        recent_flows: Vec::new(),
     }
 }
 
@@ -251,6 +271,7 @@ mod tests {
             extension_required: true,
             extension_warnings: vec![],
             catalog: None,
+            recent_flows: Vec::new(),
             extension: RuntimeStatus {
                 phase: Phase::Running,
                 dns_phase: DnsPhase::Running,
@@ -356,7 +377,7 @@ mod transport {
     pub(super) fn request(request: Request) -> Result<Snapshot> {
         let path = socket_path()?;
         let mut connection = UnixStream::connect(&path);
-        if connection.is_err() && matches!(request, Request::Status) {
+        if connection.is_err() && request.reads_only() {
             let supervisor = Supervisor::shared();
             let health = supervisor.last_health();
             return Ok(snapshot(&supervisor, health, host_unavailable()));

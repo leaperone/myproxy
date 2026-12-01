@@ -461,6 +461,28 @@ private actor HostController {
         return HostActivityProcessBatch(response.activityBatch)
     }
 
+    /// The most recently updated flows as formatted lines. The provider pages
+    /// by update order, oldest first, so this walks its bounded ring and keeps
+    /// the tail. A flow updated between two pages appears in both; its later
+    /// state wins.
+    func recentFlows(limit: Int) async throws -> [String] {
+        var cursor: UInt64 = 0
+        var latest: [UUID: AppRoutingActivity] = [:]
+        for _ in 0..<8 {
+            let response = try await transparentProxy.fetchActivity(cursor: cursor, limit: 500)
+            guard let batch = response.activityBatch else { break }
+            for activity in batch.activities {
+                latest[activity.flowIdentifier] = activity
+            }
+            cursor = batch.nextCursor
+            if !batch.hasMore { break }
+        }
+        return latest.values
+            .sorted { $0.sequence < $1.sequence }
+            .suffix(limit)
+            .map(HostActivityProcessBatch.flowLine)
+    }
+
     func refreshStatus(operation: UInt64, observation: UUID) async {
         do {
             let connected = try await transparentProxy.connectionStatus()
@@ -1021,6 +1043,28 @@ private struct HostActivityProcessBatch: Encodable, Sendable {
         self.hasMore = batch?.hasMore ?? false
     }
 
+    /// One flow for a diagnostics report.
+    static func flowLine(_ activity: AppRoutingActivity) -> String {
+        let action: String
+        switch activity.effectiveAction {
+        case .direct: action = "direct"
+        case .reject: action = "reject"
+        case .mihomo: action = "mihomo"
+        case .failOpen: action = "fail-open"
+        }
+        let host = activity.destination.hostname ?? activity.destination.ipAddress ?? "unknown"
+        var line = "\(AppLog.utcStamp(time_t(activity.startedAt.timeIntervalSince1970)))"
+            + " \(activity.transportProtocol.rawValue)"
+            + " process=\(processLabel(activity.source))"
+            + " destination=\(host):\(activity.destination.port)"
+            + " action=\(action) state=\(activity.relayState.rawValue)"
+            + " up=\(activity.uploadBytes) down=\(activity.downloadBytes)"
+        if let error = activity.relayError {
+            line += " error=\(error)"
+        }
+        return line
+    }
+
     private static func processLabel(_ source: AppRoutingActivitySource) -> String {
         if let path = source.executablePath {
             let name = URL(fileURLWithPath: path).lastPathComponent
@@ -1041,12 +1085,39 @@ private struct HostActivityProcessBatch: Encodable, Sendable {
     }
 }
 
+@_cdecl("myproxy_ne_recent_flows")
+public func myproxy_ne_recent_flows(_ limit: UInt32) -> UnsafeMutablePointer<CChar>? {
+    let boxed = ResultBox<[String]>()
+    let semaphore = DispatchSemaphore(value: 0)
+    Task {
+        if let lines = try? await HostController.shared.recentFlows(
+            limit: max(1, min(Int(limit), 2_000))
+        ) {
+            boxed.store(lines)
+        }
+        semaphore.signal()
+    }
+    // A report can wait longer than the connections page does.
+    let waited = semaphore.wait(timeout: .now() + 5)
+    // An empty list would read as "no connections", so say what happened.
+    let lines = boxed.close() ?? [
+        waited == .success
+            ? "unavailable: the system extension could not be asked"
+            : "unavailable: the system extension did not answer in time"
+    ]
+    guard let data = try? JSONEncoder().encode(lines),
+          let json = String(data: data, encoding: .utf8) else {
+        return duplicateString("[]")
+    }
+    return duplicateString(json)
+}
+
 @_cdecl("myproxy_ne_activity_batch")
 public func myproxy_ne_activity_batch(
     _ cursor: UInt64,
     _ limit: UInt32
 ) -> UnsafeMutablePointer<CChar>? {
-    let boxed = ActivityBatchBox()
+    let boxed = ResultBox<HostActivityProcessBatch>()
     let semaphore = DispatchSemaphore(value: 0)
     Task {
         do {
@@ -1072,18 +1143,18 @@ public func myproxy_ne_activity_batch(
     return duplicateString(json)
 }
 
-private final class ActivityBatchBox: @unchecked Sendable {
+private final class ResultBox<Value: Sendable>: @unchecked Sendable {
     private let lock = NSLock()
-    private var value: HostActivityProcessBatch?
+    private var value: Value?
     private var closed = false
 
-    func store(_ batch: HostActivityProcessBatch) {
+    func store(_ result: Value) {
         lock.lock()
         defer { lock.unlock() }
-        if !closed { value = batch }
+        if !closed { value = result }
     }
 
-    func close() -> HostActivityProcessBatch? {
+    func close() -> Value? {
         lock.lock()
         defer { lock.unlock() }
         closed = true

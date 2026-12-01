@@ -57,7 +57,7 @@ public enum AppLog {
     }
 
     /// `YYYY-MM-DDTHH:MM:SSZ`, the same stamp the Rust side writes.
-    static func utcStamp(_ seconds: time_t) -> String {
+    public static func utcStamp(_ seconds: time_t) -> String {
         var seconds = seconds
         var parts = tm()
         gmtime_r(&seconds, &parts)
