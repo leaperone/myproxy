@@ -109,7 +109,9 @@ move, health warnings, and which proxy variables tailscaled inherited at start.
 A panic is written as an `error panic` line. The System Extension reports
 start, stop, sleep, wake, SOCKS backend and Mihomo DNS health transitions, and
 failed relays other than idle timeouts, cancels, and app-side closes (app label,
-protocol, port, and error; at most 20 a minute, then a count) to the unified log. `tailscale` lines also record when a peer that carried traffic
+protocol, port, and error) to the unified log. A line is `kind=backend` when the
+local Mihomo listener failed and `kind=destination` otherwise; each kind logs at
+most 20 lines a minute, then a count. `tailscale` lines also record when a peer that carried traffic
 moves between a direct path, a relay, and offline.
 
 ```sh
@@ -117,10 +119,13 @@ log show --last 1h --predicate 'subsystem == "local.harry.myproxy.network-extens
 ```
 
 `myproxyctl diag [path]` collects status, resource use, the tail of the
-application, Mihomo, and Tailscale logs, and the last 30 minutes of the System
-Extension log into one file (default `~/Downloads/myproxy-diag-<UTC stamp>.txt`).
+application, Mihomo, and Tailscale logs, the System Extension's recent
+connections, and the last 30 minutes of its log into one file (default `~/Downloads/myproxy-diag-<UTC stamp>.txt`).
 The file lists connection destinations, process names, tailnet device names, the
 tailnet login name, and this machine's public address, so read it before sharing.
+Mihomo attributes every relayed connection to the extension, so the recent
+connections section is where the app behind a connection shows up; it needs the
+signed app with the System Extension on.
 It leaves out `strategy.json` and `runtime.yaml`, which hold subscription URLs
 and node credentials. In the log tails it redacts every URL with a path or
 credentials, because tailscaled logs its login link, and the status section

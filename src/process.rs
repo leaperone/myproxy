@@ -1,10 +1,45 @@
 //! Process lookup and shutdown shared by the bundled helpers' owners.
 
+use std::io::Read;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::log;
+
+/// Runs a command and returns its stdout. A reader thread drains the pipe,
+/// so large output cannot stall the child, and a child that outlives
+/// `timeout` is killed and reaped.
+pub fn output_within(command: &mut Command, timeout: Duration) -> std::io::Result<Vec<u8>> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut stdout = child.stdout.take().expect("stdout was piped");
+    let reader = std::thread::spawn(move || {
+        let mut output = Vec::new();
+        let _ = stdout.read_to_end(&mut output);
+        output
+    });
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return Ok(reader.join().unwrap_or_default()),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            stuck => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err(stuck.err().unwrap_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::TimedOut, "command timed out")
+                }));
+            }
+        }
+    }
+}
 
 /// Returns whether the process is gone.
 pub fn terminate_pid(pid: i32) -> bool {
@@ -131,6 +166,20 @@ fn pgrep_bin() -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn output_within_returns_stdout_and_kills_a_stuck_child() {
+        let mut echo = Command::new("/bin/echo");
+        echo.arg("ok");
+        assert_eq!(output_within(&mut echo, Duration::from_secs(5)).unwrap(), b"ok\n");
+
+        let mut sleep = Command::new("/bin/sleep");
+        sleep.arg("30");
+        let started = Instant::now();
+        let error = output_within(&mut sleep, Duration::from_millis(100)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
     #[test]
     fn resource_samples_keep_only_owned_processes() {
         let own = [("mihomo", std::path::PathBuf::from("/Apps/my proxy.app/mihomo"))];

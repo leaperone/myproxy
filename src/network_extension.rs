@@ -275,6 +275,22 @@ fn joinable_relay_state(state: &str) -> bool {
     )
 }
 
+/// The System Extension's most recent flows, one formatted line each, newest
+/// last. Empty outside the signed app, which alone may talk to the provider.
+pub fn recent_flows() -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    if login_item::is_bundled() {
+        let value = unsafe { ffi::myproxy_ne_recent_flows(RECENT_FLOWS) };
+        return take_error(value)
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default();
+    }
+    Vec::new()
+}
+
+#[cfg(target_os = "macos")]
+const RECENT_FLOWS: u32 = 300;
+
 /// Latest NE relay-port → process map. Empty when SE is off or the host cannot read activity.
 pub fn activity_process_by_port(
     system_extension: bool,
@@ -754,6 +770,7 @@ mod ffi {
         pub fn myproxy_ne_disable(operation_revision: u64, error_out: *mut *mut c_char) -> i32;
         pub fn myproxy_ne_status() -> *mut c_char;
         pub fn myproxy_ne_activity_batch(cursor: u64, limit: u32) -> *mut c_char;
+        pub fn myproxy_ne_recent_flows(limit: u32) -> *mut c_char;
         #[allow(dead_code)]
         pub fn myproxy_ne_wait(milliseconds: u32);
         pub fn myproxy_ne_free_string(value: *mut c_char);

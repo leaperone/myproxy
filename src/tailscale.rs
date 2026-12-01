@@ -5,7 +5,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
@@ -133,27 +132,36 @@ pub fn poll() -> TailscaleState {
             return state();
         }
     };
-    if node
+    let peers_due = node
         .peers_checked
-        .is_none_or(|at| at.elapsed() >= PEERS_INTERVAL)
-    {
+        .is_none_or(|at| at.elapsed() >= PEERS_INTERVAL);
+    if peers_due {
         node.peers_checked = Some(Instant::now());
-        if let Ok(json) = peers_json(&socket) {
+    }
+    let in_grace = node.started.is_some_and(|at| at.elapsed() < STARTUP_GRACE);
+    // The CLI calls can take seconds. A connect or disconnect must not wait
+    // for the node lock behind them.
+    drop(node);
+    if peers_due {
+        if let Ok(json) = status_json(&socket, true) {
             observe_peers(&json);
         }
     }
-    let next = match status_json(&socket).and_then(|json| {
+    let next = match status_json(&socket, false).and_then(|json| {
         observe_network(&json);
         parse_status(&json)
     }) {
         Ok(next) => next,
-        Err(_) if node.started.is_some_and(|at| at.elapsed() < STARTUP_GRACE) => {
-            TailscaleState::Starting
-        }
+        Err(_) if in_grace => TailscaleState::Starting,
         Err(error) => TailscaleState::Failed {
             reason: format!("{error:#}"),
         },
     };
+    let mut node = self::node();
+    if node.port != Some(port) {
+        // Stopped or moved while unlocked; that caller already set the state.
+        return state();
+    }
     if next == (TailscaleState::NeedsLogin { url: None })
         && node
             .login_started
@@ -373,70 +381,23 @@ fn peer_paths(json: &[u8]) -> Vec<PeerPath> {
         .collect()
 }
 
-/// `status --json` with peers. A reader thread drains the pipe, so a large
-/// tailnet cannot fill it and stall the CLI.
-fn peers_json(socket: &Path) -> Result<Vec<u8>> {
-    let mut child = cli(socket)
-        .args(["status", "--json"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("无法运行 tailscale status")?;
-    let mut stdout = child.stdout.take().context("tailscale status output")?;
-    let reader = std::thread::spawn(move || {
-        let mut output = Vec::new();
-        let _ = stdout.read_to_end(&mut output);
-        output
-    });
-    let deadline = Instant::now() + STATUS_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return Ok(reader.join().unwrap_or_default()),
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            stuck => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
-                stuck.context("tailscale status")?;
-                bail!("tailscaled 无响应");
-            }
-        }
-    }
-}
-
 fn query_socket(socket: &Path) -> Result<TailscaleState> {
-    parse_status(&status_json(socket)?)
+    parse_status(&status_json(socket, false)?)
 }
 
-fn status_json(socket: &Path) -> Result<Vec<u8>> {
-    // Without peers the reply stays far below the pipe buffer, so waiting
-    // before reading cannot block the CLI.
-    let mut child = cli(socket)
-        .args(["status", "--json", "--peers=false"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("无法运行 tailscale status")?;
-    let deadline = Instant::now() + STATUS_TIMEOUT;
-    while child.try_wait()?.is_none() {
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("tailscaled 无响应");
-        }
-        std::thread::sleep(Duration::from_millis(20));
+fn status_json(socket: &Path, peers: bool) -> Result<Vec<u8>> {
+    let mut command = cli(socket);
+    command.args(["status", "--json"]);
+    if !peers {
+        command.arg("--peers=false");
     }
-    let mut output = Vec::new();
-    child
-        .stdout
-        .take()
-        .context("tailscale status output")?
-        .read_to_end(&mut output)?;
-    Ok(output)
+    process::output_within(&mut command, STATUS_TIMEOUT).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::TimedOut {
+            anyhow::anyhow!("tailscaled 无响应")
+        } else {
+            anyhow::Error::new(error).context("无法运行 tailscale status")
+        }
+    })
 }
 
 impl Node {

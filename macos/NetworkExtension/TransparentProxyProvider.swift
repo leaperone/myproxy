@@ -45,6 +45,9 @@ private final class RelayFailureLogBudget: @unchecked Sendable {
     }
 }
 
+/// The local Mihomo backend failing is myproxy's own fault line. It gets its
+/// own budget, so unreachable destinations on a bad network cannot crowd it out.
+private let backendFailureLogBudget = RelayFailureLogBudget()
 private let relayFailureLogBudget = RelayFailureLogBudget()
 
 /// Transparent application proxy entry point. The framework first sends all
@@ -756,6 +759,19 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
         )
     }()
 
+    /// Failures of the local Mihomo SOCKS backend, as opposed to a
+    /// destination that cannot be reached.
+    private static let backendFailurePrefixes: [String] = {
+        let errors: [Error] = [
+            TCPFlowRelayError.handshakeTimedOut,
+            TCPFlowRelayError.upstreamClosedDuringHandshake,
+            TCPFlowRelayError.upstreamFailed(""),
+            UDPFlowSessionError.mihomoSetupFailed(""),
+            UDPFlowSessionError.mihomoRelayFailed(""),
+        ]
+        return errors.map(\.localizedDescription)
+    }()
+
     private static func isRoutineRelayEnd(_ reason: String) -> Bool {
         routineRelayEnds.exact.contains(reason)
             || routineRelayEnds.prefixes.contains { reason.hasPrefix($0) }
@@ -768,10 +784,12 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
     private static func logRelayFailure(_ activity: AppRoutingActivity) {
         let reason = activity.relayError ?? "unknown"
         guard !isRoutineRelayEnd(reason) else { return }
-        let budget = relayFailureLogBudget.take()
+        let backend = backendFailurePrefixes.contains { reason.hasPrefix($0) }
+        let kind = backend ? "backend" : "destination"
+        let budget = (backend ? backendFailureLogBudget : relayFailureLogBudget).take()
         if budget.droppedBefore > 0 {
             appRoutingFlowLogger.error(
-                "relay failures over the limit were not logged count=\(budget.droppedBefore, privacy: .public)"
+                "relay failures over the limit were not logged kind=\(kind, privacy: .public) count=\(budget.droppedBefore, privacy: .public)"
             )
         }
         guard budget.allowed else { return }
@@ -785,7 +803,7 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
         let disposition = diagnosticDisposition(activity.effectiveAction)
         let transport = activity.transportProtocol.rawValue
         appRoutingFlowLogger.error(
-            "relay failed protocol=\(transport, privacy: .public) app=\(app, privacy: .public) disposition=\(disposition, privacy: .public) destination=\(destination, privacy: .private(mask: .hash)) port=\(activity.destination.port, privacy: .public) error=\(reason, privacy: .public)"
+            "relay failed kind=\(kind, privacy: .public) protocol=\(transport, privacy: .public) app=\(app, privacy: .public) disposition=\(disposition, privacy: .public) destination=\(destination, privacy: .private(mask: .hash)) port=\(activity.destination.port, privacy: .public) error=\(reason, privacy: .public)"
         )
     }
 

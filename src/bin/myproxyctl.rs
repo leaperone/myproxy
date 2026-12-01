@@ -1061,8 +1061,10 @@ fn run(cli: Cli) -> Result<()> {
                 None => myproxy::diag::default_path()?,
             };
             // A report is most useful when status itself fails, so keep going.
-            let status = match host_control::request(Request::Status) {
-                Ok(snapshot) => {
+            let mut flows = Vec::new();
+            let status = match host_control::request(Request::Diagnose) {
+                Ok(mut snapshot) => {
+                    flows = std::mem::take(&mut snapshot.recent_flows);
                     let mut value = monitor_value(&snapshot);
                     let mut node = serde_json::to_value(myproxy::tailscale::query())?;
                     // The login link enrols this machine in whoever opens it.
@@ -1070,11 +1072,16 @@ fn run(cli: Cli) -> Result<()> {
                         node["url"] = "<redacted>".into();
                     }
                     value["tailscale"] = node;
+                    // Log paths would put the user name in the report.
+                    if let Some(fields) = value.as_object_mut() {
+                        fields.remove("app_log");
+                        fields.remove("mihomo_log");
+                    }
                     value
                 }
                 Err(error) => serde_json::json!({"error": format!("{error:#}")}),
             };
-            myproxy::diag::write(&path, &status)?;
+            myproxy::diag::write(&path, &status, &flows)?;
             emit(
                 json,
                 serde_json::json!({"path": path.display().to_string()}),
