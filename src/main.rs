@@ -154,6 +154,12 @@ pub(crate) fn show_about() {
 }
 
 pub(crate) fn quit_app(cx: &mut App) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // A repeated cmd-q would time out behind the first shutdown and report a false failure.
+    static QUITTING: AtomicBool = AtomicBool::new(false);
+    if QUITTING.swap(true, Ordering::SeqCst) {
+        return;
+    }
     cx.spawn(async move |cx| {
         let result = cx
             .background_executor()
@@ -162,6 +168,7 @@ pub(crate) fn quit_app(cx: &mut App) {
         cx.update(|cx| match result {
             Ok(()) => cx.quit(),
             Err(err) => {
+                QUITTING.store(false, Ordering::SeqCst);
                 myproxy::log::error("main", format!("shutdown failed: {err:#}"));
                 show_main_window(cx);
                 if let Some(handle) = cx.windows().first() {
