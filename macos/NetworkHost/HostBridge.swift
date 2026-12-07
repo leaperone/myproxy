@@ -701,6 +701,10 @@ private func captureSnapshot(
     if request.tailnet == true {
         rules.append(contentsOf: try BuiltInTailnetCaptureRule.rules(priority: rules.count))
     }
+    // Keep standard port 53 flows out of the transparent proxy so macOS
+    // delivers them to NEDNSProxyProvider (while tailnet MagicDNS above and
+    // fake-IP destinations still reach Mihomo).
+    rules.append(try BuiltInDirectCaptureRules.dnsPort(priority: rules.count))
     // Bilibili live CDN traffic must remain direct even when the browser has
     // an application-level proxy rule; this is a built-in destination policy.
     rules.append(try BuiltInDirectCaptureRules.bilibiliLiveCDN(priority: rules.count))

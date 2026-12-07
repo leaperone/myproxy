@@ -123,6 +123,7 @@ final class UDPFlowSession: @unchecked Sendable {
 
     private let flow: NEAppProxyUDPFlow
     private let initialPlan: UDPFlowInterceptionPlan
+    private let propagateSourceMetadata: Bool
     private let queue: DispatchQueue
     private let queryScope: @Sendable (Data) -> DNSQueryScope?
     private let planner: @Sendable (SOCKS5Endpoint, DNSQueryScope?) -> UDPFlowInterceptionPlan
@@ -160,6 +161,7 @@ final class UDPFlowSession: @unchecked Sendable {
         id: UUID,
         flow: NEAppProxyUDPFlow,
         initialPlan: UDPFlowInterceptionPlan,
+        propagateSourceMetadata: Bool = true,
         queryScope: @escaping @Sendable (Data) -> DNSQueryScope?,
         planner: @escaping @Sendable (SOCKS5Endpoint, DNSQueryScope?) -> UDPFlowInterceptionPlan,
         revisionProvider: @escaping @Sendable () -> UInt64,
@@ -173,6 +175,7 @@ final class UDPFlowSession: @unchecked Sendable {
         self.id = id
         self.flow = flow
         self.initialPlan = initialPlan
+        self.propagateSourceMetadata = propagateSourceMetadata
         self.queryScope = queryScope
         self.planner = planner
         self.revisionProvider = revisionProvider
@@ -469,6 +472,7 @@ final class UDPFlowSession: @unchecked Sendable {
             activityIdentifier: record.plan.activity.flowIdentifier,
             endpoint: record.plan.directDestination ?? record.key.destination,
             note: note,
+            propagateSourceMetadata: propagateSourceMetadata,
             observer: observerFactory(record.plan.activity.flowIdentifier),
             ready: conversationReady,
             response: conversationResponse,
@@ -812,6 +816,7 @@ private final class DirectUDPConversation: UDPConversation, @unchecked Sendable 
     private let queue: DispatchQueue
     private let flow: NEAppProxyUDPFlow
     private let note: String?
+    private let propagateSourceMetadata: Bool
     private let reporter: AppRoutingRelayActivityReporter
     private let readyCallback: @Sendable (UUID) -> Void
     private let responseCallback: @Sendable (UUID, UDPFlowDatagram) -> Void
@@ -834,6 +839,7 @@ private final class DirectUDPConversation: UDPConversation, @unchecked Sendable 
         activityIdentifier: UUID,
         endpoint: SOCKS5Endpoint,
         note: String?,
+        propagateSourceMetadata: Bool = true,
         observer: @escaping @Sendable (AppRoutingRelaySnapshot) -> Void,
         ready: @escaping @Sendable (UUID) -> Void,
         response: @escaping @Sendable (UUID, UDPFlowDatagram) -> Void,
@@ -844,6 +850,7 @@ private final class DirectUDPConversation: UDPConversation, @unchecked Sendable 
         self.activityIdentifier = activityIdentifier
         self.endpoint = endpoint
         self.note = note
+        self.propagateSourceMetadata = propagateSourceMetadata
         readyCallback = ready
         responseCallback = response
         failureCallback = failure
@@ -861,7 +868,7 @@ private final class DirectUDPConversation: UDPConversation, @unchecked Sendable 
             report(.connecting)
             let parameters = NWParameters.udp
             parameters.preferNoProxies = true
-            if #available(macOS 15.0, *) {
+            if propagateSourceMetadata, #available(macOS 15.0, *) {
                 flow.setMetadata(on: parameters)
             }
             let connection = NWConnection(
@@ -1514,6 +1521,7 @@ final class UDPFlowSessionRegistry: @unchecked Sendable {
         id: UUID,
         flow: NEAppProxyUDPFlow,
         initialPlan: UDPFlowInterceptionPlan,
+        propagateSourceMetadata: Bool = true,
         queryScope: @escaping @Sendable (Data) -> DNSQueryScope? = { _ in nil },
         planner: @escaping @Sendable (SOCKS5Endpoint, DNSQueryScope?) -> UDPFlowInterceptionPlan,
         revisionProvider: @escaping @Sendable () -> UInt64,
@@ -1538,6 +1546,7 @@ final class UDPFlowSessionRegistry: @unchecked Sendable {
             id: id,
             flow: flow,
             initialPlan: initialPlan,
+            propagateSourceMetadata: propagateSourceMetadata,
             queryScope: queryScope,
             planner: planner,
             revisionProvider: revisionProvider,

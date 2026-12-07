@@ -627,12 +627,18 @@ final class TCPFlowRelayRegistry: @unchecked Sendable {
         flow: NEAppProxyTCPFlow,
         destination: SOCKS5Endpoint,
         relayNote: String? = nil,
+        propagateSourceMetadata: Bool = true,
+        connectTimeoutSeconds: Int = 30,
+        idleTimeoutSeconds: Int = NetworkRelayLimits.tcpIdleTimeoutSeconds,
         activityObserver: @escaping @Sendable (AppRoutingRelaySnapshot) -> Void
     ) {
         startDirect(
             flow: flow,
             destination: destination,
             relayNote: relayNote,
+            propagateSourceMetadata: propagateSourceMetadata,
+            connectTimeoutSeconds: connectTimeoutSeconds,
+            idleTimeoutSeconds: idleTimeoutSeconds,
             activityObserver: activityObserver,
             expectedGeneration: currentGeneration()
         )
@@ -679,6 +685,9 @@ final class TCPFlowRelayRegistry: @unchecked Sendable {
         flow: NEAppProxyTCPFlow,
         destination: SOCKS5Endpoint,
         relayNote: String? = nil,
+        propagateSourceMetadata: Bool = true,
+        connectTimeoutSeconds: Int = 30,
+        idleTimeoutSeconds: Int = NetworkRelayLimits.tcpIdleTimeoutSeconds,
         activityObserver: @escaping @Sendable (AppRoutingRelaySnapshot) -> Void,
         expectedGeneration: UUID,
         replacingMihomo identifier: UUID? = nil
@@ -725,6 +734,9 @@ final class TCPFlowRelayRegistry: @unchecked Sendable {
             flow: flow,
             destination: destination,
             relayNote: relayNote,
+            propagateSourceMetadata: propagateSourceMetadata,
+            connectTimeoutSeconds: connectTimeoutSeconds,
+            idleTimeoutSeconds: idleTimeoutSeconds,
             activityObserver: activityObserver
         ) { [weak self] identifier in
             self?.removeDirect(identifier)

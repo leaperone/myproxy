@@ -46,6 +46,9 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
     private let flow: NEAppProxyTCPFlow
     private let destination: SOCKS5Endpoint
     private let relayNote: String?
+    private let propagateSourceMetadata: Bool
+    private let connectTimeoutSeconds: Int
+    private let idleTimeoutSeconds: Int
     private let queue: DispatchQueue
     private let completion: @Sendable (UUID) -> Void
     private let activityReporter: AppRoutingRelayActivityReporter
@@ -54,7 +57,7 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
     private var connectionTimeout: DispatchWorkItem?
     private lazy var idleTimer = RelayIdleTimer(
         queue: queue,
-        timeoutSeconds: NetworkRelayLimits.tcpIdleTimeoutSeconds
+        timeoutSeconds: idleTimeoutSeconds
     ) { [weak self] in
         self?.finish(error: DirectTCPFlowRelayError.idleTimedOut)
     }
@@ -70,12 +73,18 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
         flow: NEAppProxyTCPFlow,
         destination: SOCKS5Endpoint,
         relayNote: String? = nil,
+        propagateSourceMetadata: Bool = true,
+        connectTimeoutSeconds: Int = 30,
+        idleTimeoutSeconds: Int = NetworkRelayLimits.tcpIdleTimeoutSeconds,
         activityObserver: @escaping @Sendable (AppRoutingRelaySnapshot) -> Void,
         completion: @escaping @Sendable (UUID) -> Void
     ) {
         self.flow = flow
         self.destination = destination
         self.relayNote = relayNote
+        self.propagateSourceMetadata = propagateSourceMetadata
+        self.connectTimeoutSeconds = connectTimeoutSeconds
+        self.idleTimeoutSeconds = idleTimeoutSeconds
         self.completion = completion
         let queue = DispatchQueue(label: "local.harry.myproxy.direct-tcp-relay.\(id.uuidString)")
         self.queue = queue
@@ -99,10 +108,13 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
             // Direct means the original network path, not the process-wide
             // HTTP/SOCKS proxy. This also prevents a System Proxy feedback loop.
             parameters.preferNoProxies = true
-            if #available(macOS 15.0, *) {
+            if propagateSourceMetadata, #available(macOS 15.0, *) {
                 // This official API carries the source application's metadata
                 // to any subsequent transparent providers. The Swift overlay
                 // exposes it on macOS 15 while the target remains macOS 14.
+                // DNSProxyProvider opts out so its own upstream DNS sockets
+                // keep the trusted extension identity and are not re-captured
+                // by TransparentProxyProvider.
                 flow.setMetadata(on: parameters)
             }
 
@@ -148,7 +160,7 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
             self?.finish(error: DirectTCPFlowRelayError.connectionTimedOut)
         }
         connectionTimeout = work
-        queue.asyncAfter(deadline: .now() + .seconds(30), execute: work)
+        queue.asyncAfter(deadline: .now() + .seconds(connectTimeoutSeconds), execute: work)
     }
 
     private func openFlow() {

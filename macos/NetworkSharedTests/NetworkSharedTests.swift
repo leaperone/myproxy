@@ -981,6 +981,95 @@ struct NetworkSharedTests {
                 NetworkRelayLimits.tcpIdleTimeoutSeconds > NetworkRelayLimits.udpIdleTimeoutSeconds,
                 "TCP idle timeout keeps normal long-lived streams usable"
             )
+            try expect(
+                NetworkRelayLimits.dnsTCPIdleTimeoutSeconds > 0
+                    && NetworkRelayLimits.dnsTCPIdleTimeoutSeconds < NetworkRelayLimits.udpIdleTimeoutSeconds,
+                "DNS TCP idle timeout bounds unresponsive port 53 relays"
+            )
+            try expect(
+                NetworkRelayLimits.dnsTCPConnectTimeoutSeconds > 0
+                    && NetworkRelayLimits.dnsTCPConnectTimeoutSeconds <= NetworkRelayLimits.dnsTCPIdleTimeoutSeconds,
+                "DNS TCP connect timeout is bounded"
+            )
+        }
+
+        run.test("builtin_dns_port_direct_keeps_port53_for_dns_provider_without_breaking_tailnet_or_fakeip") {
+            let tailnetRules = try BuiltInTailnetCaptureRule.rules(priority: 0)
+            let dnsPort = try BuiltInDirectCaptureRules.dnsPort(priority: tailnetRules.count)
+            let appProxy = try CaptureRule(
+                id: "app-ai-proxy",
+                priority: tailnetRules.count + 1,
+                sources: [
+                    .applicationIdentifierPattern(
+                        try ApplicationIdentifierPatternMatcher(pattern: "com.example.editor")
+                    )
+                ],
+                action: .mihomo(.group("AI Proxy")),
+                unavailableFallback: .profileRules
+            )
+            let domainProxy = try CaptureRule(
+                id: "domain-google",
+                priority: tailnetRules.count + 2,
+                destinations: [.host(try HostMatcher(kind: .suffix, value: "google.com"))],
+                action: .mihomo(.group("Default")),
+                unavailableFallback: .profileRules
+            )
+            let catchAll = try CaptureRule(
+                id: "default-profile-rules",
+                priority: tailnetRules.count + 3,
+                action: .mihomo(.profileRules),
+                unavailableFallback: .direct
+            )
+            let rules = try engine(
+                rules: tailnetRules + [dnsPort, appProxy, domainProxy, catchAll],
+                tailnet: true
+            )
+
+            for transportProtocol in [TransportProtocol.udp, .tcp] {
+                let publicResolver = rules.evaluate(context(
+                    source: flowSource(bundleIdentifier: "com.example.editor"),
+                    destination: try FlowDestination(ipAddress: try IPAddress("223.5.5.5"), port: 53),
+                    transportProtocol: transportProtocol
+                ))
+                try expectEqual(publicResolver.action, .direct, "public DNS resolver stays direct")
+                try expectEqual(publicResolver.cause, .matchedRule("builtin-dns-port-direct"), "public DNS cause")
+
+                let hostnameLookup = rules.evaluate(context(
+                    source: flowSource(bundleIdentifier: "com.example.editor"),
+                    destination: try FlowDestination(hostname: "www.google.com", port: 53),
+                    transportProtocol: transportProtocol
+                ))
+                try expectEqual(hostnameLookup.action, .direct, "hostname port 53 lookup stays direct")
+                try expectEqual(hostnameLookup.cause, .matchedRule("builtin-dns-port-direct"), "hostname DNS cause")
+            }
+
+            // Tailnet MagicDNS IP still reaches Mihomo via BuiltInTailnetCaptureRule.
+            let magicDNS = rules.evaluate(context(
+                source: flowSource(),
+                destination: try FlowDestination(ipAddress: try IPAddress("100.100.100.100"), port: 53),
+                transportProtocol: .udp
+            ))
+            try expectEqual(magicDNS.action, .mihomo(.profileRules), "tailnet MagicDNS stays on Mihomo")
+
+            // Port 53 aimed at a Mihomo fake-IP still reaches Mihomo.
+            let fakeIP = rules.evaluate(context(
+                source: flowSource(),
+                destination: try FlowDestination(
+                    hostname: "dns.example.com",
+                    ipAddress: try IPAddress("198.18.0.17"),
+                    port: 53
+                ),
+                transportProtocol: .udp
+            ))
+            try expectEqual(fakeIP.action, .mihomo(.profileRules), "fake-IP port 53 stays on Mihomo")
+
+            // Non-53 ports continue to match their app/domain proxy rules.
+            let https = rules.evaluate(context(
+                source: flowSource(bundleIdentifier: "com.example.editor"),
+                destination: try FlowDestination(hostname: "www.google.com", port: 443),
+                transportProtocol: .tcp
+            ))
+            try expectEqual(https.action, .mihomo(.group("AI Proxy")), "HTTPS still hits proxy rule")
         }
 
         let total = run.passed + run.failed

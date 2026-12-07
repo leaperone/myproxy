@@ -337,6 +337,9 @@ final class DNSProxyProvider: NEDNSProxyProvider, @unchecked Sendable {
             flow: tcpFlow,
             destination: route.target(for: destination, resolvers: runtimeState.upstreamResolvers),
             relayNote: directRelayNote(for: route),
+            propagateSourceMetadata: false,
+            connectTimeoutSeconds: NetworkRelayLimits.dnsTCPConnectTimeoutSeconds,
+            idleTimeoutSeconds: NetworkRelayLimits.dnsTCPIdleTimeoutSeconds,
             activityObserver: observer
         )
         return true
@@ -581,6 +584,7 @@ final class DNSProxyProvider: NEDNSProxyProvider, @unchecked Sendable {
             id: parentIdentifier,
             flow: flow,
             initialPlan: initialPlan,
+            propagateSourceMetadata: false,
             queryScope: { [weak self] message in
                 guard let name = DNSQueryScope.questionName(in: message) else { return nil }
                 let scope = DNSQueryScope(name: name)
