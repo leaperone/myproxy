@@ -26,8 +26,37 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  check:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      should_run: ${{ steps.diff.outputs.should_run }}
+    steps:
+      - name: Check for new commits since last nightly
+        id: diff
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          main_sha=$(gh api "repos/${GITHUB_REPOSITORY}/commits/main" --jq '.sha')
+          nightly_sha=$(gh api "repos/${GITHUB_REPOSITORY}/commits/nightly" --jq '.sha' 2>/dev/null || true)
+          echo "main=${main_sha}"
+          echo "nightly=${nightly_sha:-<none>}"
+          if [[ -n "$nightly_sha" && "$main_sha" == "$nightly_sha" ]]; then
+            echo "No new commits on main since last nightly release; skipping macOS build."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          fi
+
   macos:
+    needs: [check]
+    if: ${{ !cancelled() && (github.event_name != 'schedule' || (needs.check.result == 'success' && needs.check.outputs.should_run == 'true')) }}
     runs-on: macos-15
+    timeout-minutes: 45
     env:
       SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
       APPLE_ID: ${{ secrets.APPLE_ID }}
@@ -43,6 +72,8 @@ jobs:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.channel == 'prod' && inputs.tag || github.event_name == 'push' && github.ref || 'main' }}
       - name: Select repository Rust toolchain
         run: rustup show active-toolchain
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # tailscale.com@TAILSCALE_VERSION in scripts/fetch-tailscale.sh requires this Go.
       - name: Set up Go for the bundled Tailscale node
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
