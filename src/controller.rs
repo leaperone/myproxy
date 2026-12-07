@@ -139,8 +139,11 @@ fn domestic_evidence(connection: &LiveConnection) -> Option<(String, String)> {
         "aliyun.com", "tencent.com", "douyin.com", "douban.com", "weibo.com",
         "zhihu.com", "xiaohongshu.com", "163.com", "126.com", "mi.com",
     ];
-    if DOMAINS.iter().any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}"))) {
-        return Some((host.clone(), "已知中国大陆服务域名".into()));
+    if DOMAINS.iter().any(|suffix| {
+        host.strip_suffix(suffix)
+            .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
+    }) {
+        return Some((host, "已知中国大陆服务域名".into()));
     }
     None
 }
@@ -402,33 +405,59 @@ struct RawHistory {
     delay: u32,
 }
 
+fn controller_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_millis(500))
+            .max_idle_connections_per_host(4)
+            .build()
+    })
+}
+
+fn auth_header() -> &'static str {
+    static HEADER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HEADER.get_or_init(|| format!("Bearer {CONTROLLER_SECRET}"))
+}
+
 pub fn fetch(mixed_port: u16, system_extension: bool) -> Result<TrafficSnapshot> {
     let url = format!(
         "http://127.0.0.1:{}/connections",
         controller_port(mixed_port)
     );
-    let body = ureq::get(&url)
+    let resp = controller_agent()
+        .get(&url)
         .timeout(FETCH_TIMEOUT)
-        .set("Authorization", &format!("Bearer {CONTROLLER_SECRET}"))
+        .set("Authorization", auth_header())
         .call()
-        .with_context(|| format!("GET connections :{}", controller_port(mixed_port)))?
-        .into_string()
-        .context("read connections body")?;
-    let parsed: ConnectionsResponse =
-        serde_json::from_str(&body).context("parse connections json")?;
+        .with_context(|| format!("GET connections :{}", controller_port(mixed_port)))?;
+    let mut parsed: ConnectionsResponse =
+        serde_json::from_reader(std::io::BufReader::new(resp.into_reader()))
+            .context("parse connections json")?;
+    let connection_count = parsed.connections.len();
+    if connection_count > UI_CONNECTION_CAP {
+        parsed.connections.select_nth_unstable_by(UI_CONNECTION_CAP, |a, b| {
+            b.upload
+                .saturating_add(b.download)
+                .cmp(&a.upload.saturating_add(a.download))
+        });
+        parsed.connections.truncate(UI_CONNECTION_CAP);
+    }
+    parsed.connections.sort_unstable_by(|a, b| {
+        b.upload
+            .saturating_add(b.download)
+            .cmp(&a.upload.saturating_add(a.download))
+    });
     let by_port = crate::network_extension::activity_process_by_port(system_extension);
-    let mut connections: Vec<LiveConnection> = parsed
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs() as i64);
+    let connections: Vec<LiveConnection> = parsed
         .connections
         .into_iter()
-        .map(|raw| LiveConnection::from_raw(raw, &by_port))
+        .map(|raw| LiveConnection::from_raw_at(raw, &by_port, now_unix))
         .collect();
-    connections.sort_by(|a, b| {
-        (b.upload.saturating_add(b.download)).cmp(&(a.upload.saturating_add(a.download)))
-    });
-    let connection_count = connections.len();
-    if connections.len() > UI_CONNECTION_CAP {
-        connections.truncate(UI_CONNECTION_CAP);
-    }
     Ok(TrafficSnapshot {
         connections,
         connection_count,
@@ -442,10 +471,15 @@ pub fn fetch_totals(mixed_port: u16) -> Result<TrafficTotals> {
         "http://127.0.0.1:{}/connections",
         controller_port(mixed_port)
     );
-    let body = authorized_get(&url, FETCH_TIMEOUT)
+    let resp = controller_agent()
+        .get(&url)
+        .timeout(FETCH_TIMEOUT)
+        .set("Authorization", auth_header())
+        .call()
         .with_context(|| format!("GET connections totals :{}", controller_port(mixed_port)))?;
     let parsed: TotalsResponse =
-        serde_json::from_str(&body).context("parse connections totals json")?;
+        serde_json::from_reader(std::io::BufReader::new(resp.into_reader()))
+            .context("parse connections totals json")?;
     Ok(TrafficTotals {
         upload_total: parsed.upload_total,
         download_total: parsed.download_total,
@@ -462,9 +496,10 @@ pub fn close_one(mixed_port: u16, id: &str) -> Result<()> {
         controller_port(mixed_port),
         encode_path_segment(id)
     );
-    ureq::delete(&url)
+    controller_agent()
+        .delete(&url)
         .timeout(FETCH_TIMEOUT)
-        .set("Authorization", &format!("Bearer {CONTROLLER_SECRET}"))
+        .set("Authorization", auth_header())
         .call()
         .with_context(|| format!("DELETE connection :{}", controller_port(mixed_port)))?;
     Ok(())
@@ -475,12 +510,33 @@ pub fn close_all(mixed_port: u16) -> Result<()> {
         "http://127.0.0.1:{}/connections",
         controller_port(mixed_port)
     );
-    ureq::delete(&url)
+    controller_agent()
+        .delete(&url)
         .timeout(FETCH_TIMEOUT)
-        .set("Authorization", &format!("Bearer {CONTROLLER_SECRET}"))
+        .set("Authorization", auth_header())
         .call()
         .with_context(|| format!("DELETE connections :{}", controller_port(mixed_port)))?;
     Ok(())
+}
+
+fn fetch_single_proxy(mixed_port: u16, group_name: &str) -> Result<RawProxy> {
+    let url = format!(
+        "http://127.0.0.1:{}/proxies/{}",
+        controller_port(mixed_port),
+        encode_path_segment(group_name)
+    );
+    let resp = match controller_agent()
+        .get(&url)
+        .timeout(FETCH_TIMEOUT)
+        .set("Authorization", auth_header())
+        .call()
+    {
+        Ok(resp) => resp,
+        Err(ureq::Error::Status(404, _)) => bail!("proxy group missing: {group_name}"),
+        Err(err) => return Err(err).with_context(|| format!("GET {url}")),
+    };
+    let body = resp.into_string().context("read controller body")?;
+    serde_json::from_str(&body).context("parse single proxy json")
 }
 
 pub fn probe(mixed_port: u16, group_name: &str) -> Result<String> {
@@ -488,12 +544,14 @@ pub fn probe(mixed_port: u16, group_name: &str) -> Result<String> {
         ready(mixed_port)?;
         return Ok(group_name.into());
     }
-    let groups = fetch_proxies(mixed_port)?;
-    let group = groups.iter().find(|group| group.name == group_name);
-    match group {
-        Some(group) if !group.now.trim().is_empty() => Ok(group.now.clone()),
-        Some(group) => bail!("group {} has no now", group.name),
-        None => bail!("proxy group missing: {group_name}"),
+    let raw = fetch_single_proxy(mixed_port, group_name)?;
+    if !is_group_kind(&raw.kind) {
+        bail!("proxy group missing: {group_name}");
+    }
+    if !raw.now.trim().is_empty() {
+        Ok(raw.now)
+    } else {
+        bail!("group {group_name} has no now")
     }
 }
 
@@ -604,18 +662,17 @@ pub fn select_proxy(mixed_port: u16, group: &str, name: &str) -> Result<()> {
     if group.is_empty() || name.is_empty() {
         bail!("proxy group and member are required");
     }
-    let groups = fetch_proxies(mixed_port)?;
-    let live = groups
-        .iter()
-        .find(|candidate| candidate.name == group)
-        .with_context(|| format!("proxy group missing: {group}"))?;
-    if live.kind != "selector" {
+    let live = fetch_single_proxy(mixed_port, group)?;
+    if !is_group_kind(&live.kind) {
+        bail!("proxy group missing: {group}");
+    }
+    if !live.kind.eq_ignore_ascii_case("selector") {
         bail!("proxy group {group} is automatic and cannot be selected manually");
     }
     if group != GLOBAL_GROUP && name == "REJECT" {
         bail!("proxy group {group} has no usable nodes");
     }
-    if !live.members.iter().any(|member| member.name == name) {
+    if !live.all.iter().any(|member| member == name) {
         bail!("proxy member {name} is not in group {group}");
     }
     let url = format!(
@@ -624,15 +681,14 @@ pub fn select_proxy(mixed_port: u16, group: &str, name: &str) -> Result<()> {
         encode_path_segment(group)
     );
     let body = serde_json::json!({ "name": name }).to_string();
-    ureq::put(&url)
+    controller_agent()
+        .put(&url)
         .timeout(FETCH_TIMEOUT)
-        .set("Authorization", &format!("Bearer {CONTROLLER_SECRET}"))
+        .set("Authorization", auth_header())
         .set("Content-Type", "application/json")
         .send_string(&body)
         .with_context(|| format!("PUT proxy {group} :{}", controller_port(mixed_port)))?;
-    let updated = fetch_proxies(mixed_port)?
-        .into_iter()
-        .find(|candidate| candidate.name == group)
+    let updated = fetch_single_proxy(mixed_port, group)
         .with_context(|| format!("proxy group disappeared after selecting: {group}"))?;
     if updated.now != name {
         bail!(
@@ -656,9 +712,10 @@ pub fn clear_auto_selection(mixed_port: u16, group: &str) -> Result<()> {
         controller_port(mixed_port),
         encode_path_segment(group)
     );
-    ureq::delete(&url)
+    controller_agent()
+        .delete(&url)
         .timeout(FETCH_TIMEOUT)
-        .set("Authorization", &format!("Bearer {CONTROLLER_SECRET}"))
+        .set("Authorization", auth_header())
         .call()
         .with_context(|| format!("clear automatic proxy selection {group}"))?;
     Ok(())
@@ -754,9 +811,10 @@ pub fn reload(mixed_port: u16) -> Result<()> {
         controller_port(mixed_port)
     );
     let body = serde_json::json!({ "path": path.to_string_lossy() }).to_string();
-    ureq::put(&url)
+    controller_agent()
+        .put(&url)
         .timeout(Duration::from_secs(5))
-        .set("Authorization", &format!("Bearer {CONTROLLER_SECRET}"))
+        .set("Authorization", auth_header())
         .set("Content-Type", "application/json")
         .send_string(&body)
         .with_context(|| format!("PUT configs :{}", controller_port(mixed_port)))?;
@@ -788,17 +846,22 @@ impl LiveGroup {
 }
 
 fn is_group_kind(kind: &str) -> bool {
-    matches!(
-        kind.to_ascii_lowercase().as_str(),
-        "selector" | "urltest" | "fallback" | "loadbalance" | "relay"
-    )
+    kind.eq_ignore_ascii_case("selector")
+        || kind.eq_ignore_ascii_case("urltest")
+        || kind.eq_ignore_ascii_case("fallback")
+        || kind.eq_ignore_ascii_case("loadbalance")
+        || kind.eq_ignore_ascii_case("relay")
 }
 
 fn normalize_group_kind(kind: &str) -> String {
-    match kind.to_ascii_lowercase().as_str() {
-        "urltest" => "url-test".into(),
-        "fallback" => "fallback".into(),
-        other => other.to_string(),
+    if kind.eq_ignore_ascii_case("urltest") {
+        "url-test".into()
+    } else if kind.eq_ignore_ascii_case("fallback") {
+        "fallback".into()
+    } else if kind.eq_ignore_ascii_case("selector") {
+        "selector".into()
+    } else {
+        kind.to_ascii_lowercase()
     }
 }
 
@@ -825,9 +888,10 @@ fn count_seq<'de, D: Deserializer<'de>>(deserializer: D) -> Result<usize, D::Err
 }
 
 fn authorized_get(url: &str, timeout: Duration) -> Result<String> {
-    ureq::get(url)
+    controller_agent()
+        .get(url)
         .timeout(timeout)
-        .set("Authorization", &format!("Bearer {CONTROLLER_SECRET}"))
+        .set("Authorization", auth_header())
         .call()
         .with_context(|| format!("GET {url}"))?
         .into_string()
@@ -866,9 +930,18 @@ fn encode_path_segment(value: &str) -> String {
 }
 
 impl LiveConnection {
+    #[cfg(test)]
     fn from_raw(
         raw: RawConnection,
         by_port: &HashMap<u16, crate::network_extension::ActivityProcess>,
+    ) -> Self {
+        Self::from_raw_at(raw, by_port, None)
+    }
+
+    fn from_raw_at(
+        raw: RawConnection,
+        by_port: &HashMap<u16, crate::network_extension::ActivityProcess>,
+        now_unix: Option<i64>,
     ) -> Self {
         let mut process = process_label(&raw.metadata.process, &raw.metadata.process_path);
         let mut app_matcher = process.clone();
@@ -895,7 +968,7 @@ impl LiveConnection {
             raw.chains
                 .iter()
                 .rev()
-                .cloned()
+                .map(String::as_str)
                 .collect::<Vec<_>>()
                 .join(" → ")
         };
@@ -914,7 +987,7 @@ impl LiveConnection {
             chain,
             upload: raw.upload,
             download: raw.download,
-            duration: format_age(secs_since_start(&raw.start)),
+            duration: format_age(secs_since_start_at(&raw.start, now_unix)),
         }
     }
 }
@@ -999,7 +1072,7 @@ fn format_age(secs: Option<u64>) -> String {
     }
 }
 
-fn secs_since_start(start: &str) -> Option<u64> {
+fn secs_since_start_at(start: &str, now_unix: Option<i64>) -> Option<u64> {
     let s = start.trim();
     if s.len() < 19 {
         return None;
@@ -1012,7 +1085,10 @@ fn secs_since_start(start: &str) -> Option<u64> {
     let sec: u32 = s.get(17..19)?.parse().ok()?;
     let unix = unix_from_civil(year, month, day, hour, min, sec)?;
     let offset = timezone_offset(s.get(19..).unwrap_or(""));
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
+    let now = match now_unix {
+        Some(n) => n,
+        None => SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64,
+    };
     Some(now.saturating_sub(unix - offset).max(0) as u64)
 }
 

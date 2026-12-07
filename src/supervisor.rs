@@ -279,16 +279,82 @@ struct RuntimeConfig {
     activation_generation: u64,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct RuntimeFileStamp {
+    path: PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl RuntimeFileStamp {
+    fn of(path: &Path) -> std::io::Result<Option<Self>> {
+        let meta = match fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        #[cfg(unix)]
+        let ino = {
+            use std::os::unix::fs::MetadataExt;
+            meta.ino()
+        };
+        Ok(Some(Self {
+            path: path.to_path_buf(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            ino,
+        }))
+    }
+}
+
+struct CachedRuntimeConfig {
+    stamp: RuntimeFileStamp,
+    config: Arc<RuntimeConfig>,
+}
+
+static RUNTIME_CONFIG_CACHE: OnceLock<Mutex<Option<CachedRuntimeConfig>>> = OnceLock::new();
+
 impl RuntimeConfig {
-    fn load() -> Result<Option<Self>> {
+    fn load_shared() -> Result<Option<Arc<Self>>> {
         let path = paths::runtime_state_path()?;
-        match fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .context("read last applied runtime")
-                .map(Some),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(err).context("read last applied runtime"),
+        let Some(stamp) = RuntimeFileStamp::of(&path).context("read last applied runtime")? else {
+            if let Ok(mut guard) = RUNTIME_CONFIG_CACHE
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+            {
+                *guard = None;
+            }
+            return Ok(None);
+        };
+        let cache = RUNTIME_CONFIG_CACHE.get_or_init(|| Mutex::new(None));
+        if let Ok(guard) = cache.lock() {
+            if let Some(cached) = guard.as_ref() {
+                if cached.stamp == stamp {
+                    return Ok(Some(Arc::clone(&cached.config)));
+                }
+            }
         }
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err).context("read last applied runtime"),
+        };
+        let parsed: Self = serde_json::from_slice(&bytes).context("read last applied runtime")?;
+        let arc = Arc::new(parsed);
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some(CachedRuntimeConfig {
+                stamp,
+                config: Arc::clone(&arc),
+            });
+        }
+        Ok(Some(arc))
+    }
+
+    fn load() -> Result<Option<Self>> {
+        Ok(Self::load_shared()?.map(|arc| (*arc).clone()))
     }
 
     fn validate_extension_snapshot(&self) -> Result<()> {
@@ -299,7 +365,21 @@ impl RuntimeConfig {
     }
 
     fn save(&self) -> Result<()> {
-        paths::atomic_write(&paths::runtime_state_path()?, &serde_json::to_vec(self)?)
+        let path = paths::runtime_state_path()?;
+        paths::atomic_write(&path, &serde_json::to_vec(self)?)?;
+        if let Ok(mut guard) = RUNTIME_CONFIG_CACHE
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+        {
+            *guard = RuntimeFileStamp::of(&path)
+                .ok()
+                .flatten()
+                .map(|stamp| CachedRuntimeConfig {
+                    stamp,
+                    config: Arc::new(self.clone()),
+                });
+        }
+        Ok(())
     }
 
     fn identity(&self) -> RuntimeIdentity {
@@ -445,7 +525,7 @@ impl Supervisor {
         if !self.is_running() {
             return None;
         }
-        RuntimeConfig::load()
+        RuntimeConfig::load_shared()
             .ok()
             .flatten()
             .map(|runtime| runtime.strategy.mixed_port)
@@ -459,22 +539,72 @@ impl Supervisor {
         }
     }
 
+    fn owned_child_alive(&self) -> bool {
+        let mut slot = self.child.lock().expect("supervisor lock");
+        if let Some(child) = slot.as_mut() {
+            if matches!(child.try_wait(), Ok(None)) {
+                return true;
+            }
+            let pid = child.id();
+            *slot = None;
+            if let Ok(path) = paths::pid_path() {
+                if fs::read_to_string(&path)
+                    .map(|value| value.trim() == pid.to_string())
+                    .unwrap_or(false)
+                {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+        false
+    }
+
     pub fn runtime_identity(&self) -> Option<RuntimeIdentity> {
-        if self.is_busy() || !self.is_running() {
+        if self.is_busy() {
             return None;
         }
-        let runtime = RuntimeConfig::load().ok().flatten()?;
-        if !pid_file_alive(Some(runtime.strategy.mixed_port)) {
+        let owned = self.owned_child_alive();
+        if !owned && !pid_file_alive(None) {
+            return None;
+        }
+        let runtime = RuntimeConfig::load_shared().ok().flatten()?;
+        if owned {
+            let expected_port = *self.running_mixed_port.lock().expect("supervisor lock");
+            if expected_port != Some(runtime.strategy.mixed_port) {
+                return None;
+            }
+        } else if !pid_file_alive(Some(runtime.strategy.mixed_port)) {
             return None;
         }
         Some(runtime.identity())
     }
 
     pub fn applied_strategy(&self) -> Option<Strategy> {
-        RuntimeConfig::load()
+        RuntimeConfig::load_shared()
             .ok()
             .flatten()
-            .map(|runtime| runtime.strategy)
+            .map(|runtime| runtime.strategy.clone())
+    }
+
+    /// Lock-free check of *this* process's active operation state, if any.
+    /// Does not touch `operation.lock` on disk.
+    pub fn local_operation_state() -> Option<OperationState> {
+        let local = OPERATION_STATE.load(Ordering::Acquire);
+        if local == OperationState::Connecting as u8 {
+            Some(OperationState::Connecting)
+        } else if local == OperationState::Applying as u8 {
+            Some(OperationState::Applying)
+        } else if local == OperationState::Disconnecting as u8 {
+            Some(OperationState::Disconnecting)
+        } else {
+            None
+        }
+    }
+
+    /// Lock-free check of whether *this* process is executing a core operation.
+    /// Does not touch `operation.lock` on disk.
+    pub fn local_operation_in_progress() -> bool {
+        Self::local_operation_state().is_some()
     }
 
     pub fn operation_state(&self) -> OperationState {
@@ -989,23 +1119,8 @@ impl Supervisor {
     }
 
     pub fn is_running(&self) -> bool {
-        {
-            let mut slot = self.child.lock().expect("supervisor lock");
-            if let Some(child) = slot.as_mut() {
-                if matches!(child.try_wait(), Ok(None)) {
-                    return true;
-                }
-                let pid = child.id();
-                *slot = None;
-                if let Ok(path) = paths::pid_path() {
-                    if fs::read_to_string(&path)
-                        .map(|value| value.trim() == pid.to_string())
-                        .unwrap_or(false)
-                    {
-                        let _ = fs::remove_file(path);
-                    }
-                }
-            }
+        if self.owned_child_alive() {
+            return true;
         }
         // A CLI reload/restart can change the real port while this object lives.
         pid_file_alive(None)
@@ -1132,14 +1247,6 @@ impl Supervisor {
         if self.is_busy() {
             return self.last_health();
         }
-        let runtime = match RuntimeConfig::load() {
-            Ok(Some(runtime)) => runtime,
-            _ => {
-                let health = CoreHealth::failing("没有已应用的运行快照，请断开后重新连接");
-                self.store_health(health.clone());
-                return health;
-            }
-        };
         let now = Instant::now();
         {
             let mut watch = self.health.lock().expect("supervisor health lock");
@@ -1152,6 +1259,14 @@ impl Supervisor {
             }
             watch.last_check = Some(now);
         }
+        let runtime = match RuntimeConfig::load_shared() {
+            Ok(Some(runtime)) => runtime,
+            _ => {
+                let health = CoreHealth::failing("没有已应用的运行快照，请断开后重新连接");
+                self.store_health(health.clone());
+                return health;
+            }
+        };
         if runtime.strategy.tailscale {
             crate::tailscale::poll();
         }
@@ -1164,7 +1279,7 @@ impl Supervisor {
             .probe_strategy(&runtime.strategy)
             .and_then(|proxy_now| runtime_health(&runtime, proxy_now, extension.as_ref()));
         if self.is_busy()
-            || RuntimeConfig::load()
+            || RuntimeConfig::load_shared()
                 .ok()
                 .flatten()
                 .map(|current| current.generation)
@@ -1183,7 +1298,7 @@ impl Supervisor {
                 }
                 self.last_health()
             }
-            Err(error) => self.note_failure(runtime, now, &format!("{error:#}")),
+            Err(error) => self.note_failure((*runtime).clone(), now, &format!("{error:#}")),
         }
     }
 
@@ -1717,23 +1832,27 @@ fn mihomo_validation_detail(output: &std::process::Output) -> String {
         .unwrap_or(line)
         .replace("\\\"", "\"")
         .to_ascii_lowercase();
-    let location = if let Some(caps) = regex::Regex::new(r"proxy group\[(\d+)\]")
-        .expect("static mihomo location pattern")
+    static GROUP_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static PROXY_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static RULE_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static YAML_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let location = if let Some(caps) = GROUP_RE
+        .get_or_init(|| regex::Regex::new(r"proxy group\[(\d+)\]").expect("static pattern"))
         .captures(&message)
     {
         format!("代理组 #{}", &caps[1])
-    } else if let Some(caps) = regex::Regex::new(r"proxy (\d+):")
-        .expect("static mihomo location pattern")
+    } else if let Some(caps) = PROXY_RE
+        .get_or_init(|| regex::Regex::new(r"proxy (\d+):").expect("static pattern"))
         .captures(&message)
     {
         format!("节点 #{}", &caps[1])
-    } else if let Some(caps) = regex::Regex::new(r"rules\[(\d+)\]")
-        .expect("static mihomo location pattern")
+    } else if let Some(caps) = RULE_RE
+        .get_or_init(|| regex::Regex::new(r"rules\[(\d+)\]").expect("static pattern"))
         .captures(&message)
     {
         format!("规则 #{}", &caps[1])
-    } else if let Some(caps) = regex::Regex::new(r"yaml: line (\d+)")
-        .expect("static mihomo location pattern")
+    } else if let Some(caps) = YAML_RE
+        .get_or_init(|| regex::Regex::new(r"yaml: line (\d+)").expect("static pattern"))
         .captures(&message)
     {
         format!("YAML 第 {} 行", &caps[1])

@@ -356,15 +356,79 @@ public struct BuiltInBypassPolicy: Sendable {
         return nil
     }
 
+    static func isLocalNormalizedHostname(_ normalizedUTF8: [UInt8]) -> Bool {
+        guard !normalizedUTF8.isEmpty else { return false }
+        return equalsLiteral(normalizedUTF8, "localhost")
+            || hasLiteralSuffix(normalizedUTF8, ".local")
+            || hasLiteralSuffix(normalizedUTF8, ".lan")
+            || hasLiteralSuffix(normalizedUTF8, ".localdomain")
+            || hasLiteralSuffix(normalizedUTF8, ".home.arpa")
+    }
+
     private static func isLocalHostname(_ hostname: String) -> Bool {
-        var normalized = hostname.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        while normalized.last == "." { normalized.removeLast() }
-        guard !normalized.isEmpty else { return false }
-        return normalized == "localhost"
-            || normalized.hasSuffix(".local")
-            || normalized.hasSuffix(".lan")
-            || normalized.hasSuffix(".localdomain")
-            || normalized.hasSuffix(".home.arpa")
+        let normalized = normalizeHostnameBytes(hostname)
+        return isLocalNormalizedHostname(normalized.utf8)
+    }
+
+    @inline(__always)
+    private static func equalsLiteral(_ bytes: [UInt8], _ literal: StaticString) -> Bool {
+        let count = literal.utf8CodeUnitCount
+        guard bytes.count == count else { return false }
+        return literal.withUTF8Buffer { lit in
+            for i in 0 ..< count {
+                if bytes[i] != lit[i] { return false }
+            }
+            return true
+        }
+    }
+
+    @inline(__always)
+    private static func hasLiteralSuffix(_ bytes: [UInt8], _ suffix: StaticString) -> Bool {
+        let sc = suffix.utf8CodeUnitCount
+        guard bytes.count >= sc else { return false }
+        let offset = bytes.count - sc
+        return suffix.withUTF8Buffer { suf in
+            for i in 0 ..< sc {
+                if bytes[offset + i] != suf[i] { return false }
+            }
+            return true
+        }
+    }
+
+    static func normalizeHostnameBytes(_ hostname: String) -> (utf8: [UInt8], string: String?) {
+        let utf8 = hostname.utf8
+        var isASCII = true
+        for b in utf8 where b >= 0x80 {
+            isASCII = false
+            break
+        }
+        if isASCII {
+            var start = utf8.startIndex
+            var end = utf8.endIndex
+            while start < end {
+                let b = utf8[start]
+                if b == 0x20 || (b >= 0x09 && b <= 0x0D) { utf8.formIndex(after: &start) } else { break }
+            }
+            while end > start {
+                let prev = utf8.index(before: end)
+                let b = utf8[prev]
+                if b == 0x20 || (b >= 0x09 && b <= 0x0D) { end = prev } else { break }
+            }
+            while end > start {
+                let prev = utf8.index(before: end)
+                if utf8[prev] == 0x2E { end = prev } else { break }
+            }
+            let slice = utf8[start ..< end]
+            var bytes: [UInt8] = []
+            bytes.reserveCapacity(slice.count)
+            for b in slice {
+                bytes.append((b >= 0x41 && b <= 0x5A) ? (b &+ 32) : b)
+            }
+            return (bytes, nil)
+        }
+        var result = hostname.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        while result.last == "." { result.removeLast() }
+        return (Array(result.utf8), result)
     }
 }
 
@@ -380,6 +444,103 @@ public struct CaptureRuleEngine: Sendable {
         let matcher: DestinationMatcher
     }
 
+    /// Reversed UTF-8 suffix trie for O(L) zero-allocation exact, label-suffix,
+    /// and loose-suffix hostname lookups.
+    private struct ReversedHostTrie: Sendable {
+        struct Edge: Sendable {
+            let byte: UInt8
+            let child: Int
+        }
+
+        struct Node: Sendable {
+            var edges: [Edge] = []
+            var exactMatch: IndexedDestination?
+            var domainSuffixMatch: IndexedDestination?
+            var looseSuffixMatch: IndexedDestination?
+        }
+
+        private var nodes: [Node] = [Node()]
+        var isEmpty: Bool { nodes.count == 1 && nodes[0].exactMatch == nil && nodes[0].domainSuffixMatch == nil && nodes[0].looseSuffixMatch == nil }
+
+        mutating func insertExact(_ host: String, indexed: IndexedDestination) {
+            let idx = walkOrInsertReversed(host)
+            if nodes[idx].exactMatch == nil {
+                nodes[idx].exactMatch = indexed
+            }
+        }
+
+        mutating func insertDomainSuffix(_ suffix: String, indexed: IndexedDestination) {
+            let idx = walkOrInsertReversed(suffix)
+            if nodes[idx].domainSuffixMatch == nil {
+                nodes[idx].domainSuffixMatch = indexed
+            }
+        }
+
+        mutating func insertLooseSuffix(_ suffix: String, indexed: IndexedDestination) {
+            let idx = walkOrInsertReversed(suffix)
+            if nodes[idx].looseSuffixMatch == nil {
+                nodes[idx].looseSuffixMatch = indexed
+            }
+        }
+
+        private mutating func walkOrInsertReversed(_ key: String) -> Int {
+            var nodeIndex = 0
+            for byte in key.utf8.reversed() {
+                if let edge = nodes[nodeIndex].edges.first(where: { $0.byte == byte }) {
+                    nodeIndex = edge.child
+                } else {
+                    let nextIndex = nodes.count
+                    nodes.append(Node())
+                    nodes[nodeIndex].edges.append(Edge(byte: byte, child: nextIndex))
+                    nodeIndex = nextIndex
+                }
+            }
+            return nodeIndex
+        }
+
+        @inline(__always)
+        private func child(of nodeIndex: Int, byte: UInt8) -> Int? {
+            let edges = nodes[nodeIndex].edges
+            for i in 0 ..< edges.count {
+                if edges[i].byte == byte {
+                    return edges[i].child
+                }
+            }
+            return nil
+        }
+
+        func match(_ normalizedUTF8: [UInt8], best: inout IndexedDestination?) {
+            guard !isEmpty else { return }
+            let count = normalizedUTF8.count
+            var nodeIndex = 0
+            var pos = count
+            while pos > 0 {
+                pos &-= 1
+                guard let next = child(of: nodeIndex, byte: normalizedUTF8[pos]) else {
+                    return
+                }
+                nodeIndex = next
+                if let loose = nodes[nodeIndex].looseSuffixMatch {
+                    if best == nil || loose.insertionIndex < best!.insertionIndex {
+                        best = loose
+                    }
+                }
+                if pos == 0 || normalizedUTF8[pos - 1] == 0x2E {
+                    if let dom = nodes[nodeIndex].domainSuffixMatch {
+                        if best == nil || dom.insertionIndex < best!.insertionIndex {
+                            best = dom
+                        }
+                    }
+                }
+            }
+            if let exact = nodes[nodeIndex].exactMatch {
+                if best == nil || exact.insertionIndex < best!.insertionIndex {
+                    best = exact
+                }
+            }
+        }
+    }
+
     /// Compiles the common exact/suffix forms into lookup tables. Proxifier
     /// profiles commonly contain thousands of hostname masks in one rule;
     /// evaluating those as a linear wildcard list for every flow causes an
@@ -387,17 +548,13 @@ public struct CaptureRuleEngine: Sendable {
     private struct CompiledDestinations: Sendable {
         let exactIPs: [IPAddress: IndexedDestination]
         let networks: [IndexedDestination]
-        let exactHosts: [String: IndexedDestination]
-        let domainSuffixes: [String: IndexedDestination]
-        let looseSuffixes: [String: IndexedDestination]
+        let hostTrie: ReversedHostTrie
         let generalHostPatterns: [IndexedDestination]
 
         init(_ matchers: [DestinationMatcher]) {
             var exactIPs: [IPAddress: IndexedDestination] = [:]
             var networks: [IndexedDestination] = []
-            var exactHosts: [String: IndexedDestination] = [:]
-            var domainSuffixes: [String: IndexedDestination] = [:]
-            var looseSuffixes: [String: IndexedDestination] = [:]
+            var hostTrie = ReversedHostTrie()
             var generalHostPatterns: [IndexedDestination] = []
 
             for (index, matcher) in matchers.enumerated() {
@@ -410,15 +567,13 @@ public struct CaptureRuleEngine: Sendable {
                 case let .host(host):
                     switch host.kind {
                     case .exact:
-                        if exactHosts[host.value] == nil { exactHosts[host.value] = indexed }
+                        hostTrie.insertExact(host.value, indexed: indexed)
                     case .suffix:
-                        if domainSuffixes[host.value] == nil {
-                            domainSuffixes[host.value] = indexed
-                        }
+                        hostTrie.insertDomainSuffix(host.value, indexed: indexed)
                     }
                 case let .hostPattern(pattern):
                     if let suffix = pattern.indexedLooseSuffix {
-                        if looseSuffixes[suffix] == nil { looseSuffixes[suffix] = indexed }
+                        hostTrie.insertLooseSuffix(suffix, indexed: indexed)
                     } else {
                         generalHostPatterns.append(indexed)
                     }
@@ -427,51 +582,51 @@ public struct CaptureRuleEngine: Sendable {
 
             self.exactIPs = exactIPs
             self.networks = networks
-            self.exactHosts = exactHosts
-            self.domainSuffixes = domainSuffixes
-            self.looseSuffixes = looseSuffixes
+            self.hostTrie = hostTrie
             self.generalHostPatterns = generalHostPatterns
         }
 
-        func match(_ flow: PreparedFlow) -> RuleDestinationMatchEvidence? {
+        func match(_ flow: inout PreparedFlow) -> RuleDestinationMatchEvidence? {
             let destination = flow.context.destination
             var best: IndexedDestination?
 
-            func consider(_ candidate: IndexedDestination?) {
-                guard let candidate else { return }
-                if best == nil || candidate.insertionIndex < best!.insertionIndex {
-                    best = candidate
-                }
-            }
-
             if let address = destination.ipAddress {
-                consider(exactIPs[address])
+                if let exact = exactIPs[address] {
+                    best = exact
+                }
                 for indexed in networks {
+                    if let currentBest = best, indexed.insertionIndex >= currentBest.insertionIndex {
+                        break
+                    }
                     guard case let .network(network) = indexed.matcher,
                           network.contains(address) else { continue }
-                    consider(indexed)
+                    best = indexed
+                    break
                 }
             }
 
-            if let normalized = flow.normalizedHostname {
-                consider(exactHosts[normalized])
-
-                if !domainSuffixes.isEmpty {
-                    for suffix in flow.labelSuffixes {
-                        consider(domainSuffixes[suffix])
-                    }
+            if let normalizedUTF8 = flow.normalizedHostnameUTF8 {
+                if !hostTrie.isEmpty {
+                    hostTrie.match(normalizedUTF8, best: &best)
                 }
 
-                if !looseSuffixes.isEmpty {
-                    for suffix in flow.characterSuffixes {
-                        consider(looseSuffixes[suffix])
+                if !generalHostPatterns.isEmpty {
+                    for indexed in generalHostPatterns {
+                        if let currentBest = best, indexed.insertionIndex >= currentBest.insertionIndex {
+                            break
+                        }
+                        guard case let .hostPattern(pattern) = indexed.matcher else { continue }
+                        let matched: Bool
+                        if flow.hostnameIsASCII, let fast = pattern.matchesNormalizedASCII(normalizedUTF8) {
+                            matched = fast
+                        } else {
+                            matched = pattern.matches(flow.normalizedHostnameString())
+                        }
+                        if matched {
+                            best = indexed
+                            break
+                        }
                     }
-                }
-
-                for indexed in generalHostPatterns {
-                    guard case let .hostPattern(pattern) = indexed.matcher,
-                          pattern.matches(normalized) else { continue }
-                    consider(indexed)
                 }
             }
 
@@ -480,57 +635,165 @@ public struct CaptureRuleEngine: Sendable {
         }
     }
 
-    /// Values derived from one flow that every rule would otherwise recompute.
-    /// Lazy members are only built when some rule needs them.
-    private final class PreparedFlow {
-        let context: FlowContext
-        let normalizedHostname: String?
+    private struct LowercasedASCIIBuffer {
+        var computed = false
+        var ascii: [UInt8]?
 
-        init(_ context: FlowContext) {
+        mutating func bytes(for source: String?) -> [UInt8]? {
+            if computed { return ascii }
+            computed = true
+            guard let source else {
+                ascii = nil
+                return nil
+            }
+            let utf8 = source.utf8
+            for b in utf8 where b >= 0x80 {
+                ascii = nil
+                return nil
+            }
+            var out: [UInt8] = []
+            out.reserveCapacity(utf8.count)
+            for b in utf8 {
+                out.append((b >= 0x41 && b <= 0x5A) ? (b &+ 32) : b)
+            }
+            ascii = out
+            return out
+        }
+    }
+
+    /// Values derived from one flow that every rule would otherwise recompute.
+    /// Stack-allocated struct; lazy fields are populated on first access.
+    private struct PreparedFlow {
+        let context: FlowContext
+        let normalizedHostnameUTF8: [UInt8]?
+        let hostnameIsASCII: Bool
+        private var cachedNormalizedHostnameString: String?
+
+        private var executableNameComputed = false
+        private var cachedExecutableName: String?
+        private var bundleASCII = LowercasedASCIIBuffer()
+        private var signingASCII = LowercasedASCIIBuffer()
+        private var executableASCII = LowercasedASCIIBuffer()
+
+        init(_ context: FlowContext, preNormalizedHostname: (utf8: [UInt8], string: String?)?) {
             self.context = context
-            normalizedHostname = context.destination.hostname.map { hostname in
-                var result = hostname.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                while result.last == "." { result.removeLast() }
-                return result
+            if let pre = preNormalizedHostname {
+                normalizedHostnameUTF8 = pre.utf8
+                hostnameIsASCII = pre.string == nil
+                cachedNormalizedHostnameString = pre.string
+            } else {
+                normalizedHostnameUTF8 = nil
+                hostnameIsASCII = true
+                cachedNormalizedHostnameString = nil
             }
         }
 
-        lazy var executableName: String? = context.source.executablePath.map {
-            URL(fileURLWithPath: $0).lastPathComponent
+        mutating func normalizedHostnameString() -> String {
+            if let existing = cachedNormalizedHostnameString { return existing }
+            guard let bytes = normalizedHostnameUTF8 else { return "" }
+            let str = String(decoding: bytes, as: UTF8.self)
+            cachedNormalizedHostnameString = str
+            return str
         }
 
-        lazy var labelSuffixes: [String] = {
-            guard let normalizedHostname else { return [] }
-            let labels = normalizedHostname.split(separator: ".", omittingEmptySubsequences: true)
-            return labels.indices.map { labels[$0...].joined(separator: ".") }
-        }()
+        mutating func executableName() -> String? {
+            if executableNameComputed { return cachedExecutableName }
+            executableNameComputed = true
+            guard let path = context.source.executablePath, !path.isEmpty else {
+                cachedExecutableName = nil
+                return nil
+            }
+            cachedExecutableName = Self.lastPathComponent(path)
+            return cachedExecutableName
+        }
 
-        lazy var characterSuffixes: [String] = {
-            guard let normalizedHostname else { return [] }
-            return normalizedHostname.indices.map { String(normalizedHostname[$0...]) }
-        }()
+        mutating func bundleLowerASCII() -> [UInt8]? {
+            bundleASCII.bytes(for: context.source.bundleIdentifier)
+        }
+
+        mutating func signingLowerASCII() -> [UInt8]? {
+            signingASCII.bytes(for: context.source.signingIdentifier)
+        }
+
+        mutating func executableLowerASCII() -> [UInt8]? {
+            let name = executableName()
+            return executableASCII.bytes(for: name)
+        }
+
+        static func lastPathComponent(_ path: String) -> String {
+            let utf8 = path.utf8
+            var end = utf8.endIndex
+            // Strip trailing slashes (matching URL(fileURLWithPath:).lastPathComponent)
+            while end > utf8.startIndex {
+                let prev = utf8.index(before: end)
+                if utf8[prev] == 0x2F { // '/'
+                    end = prev
+                } else {
+                    break
+                }
+            }
+            if end == utf8.startIndex {
+                return "/"
+            }
+            var start = end
+            while start > utf8.startIndex {
+                let prev = utf8.index(before: start)
+                if utf8[prev] == 0x2F {
+                    break
+                }
+                start = prev
+            }
+            return String(path[start ..< end])
+        }
     }
 
-    private struct OrderedRule: Sendable {
+    private final class OrderedRule: @unchecked Sendable {
         let rule: CaptureRule
         let insertionIndex: Int
         let destinations: CompiledDestinations
+        /// Bitmask: 0 = unconstrained, bit 0 = tcp, bit 1 = udp.
+        let protocolMask: UInt8
+        let hasSources: Bool
+        let hasDestinations: Bool
+        let hasPortRanges: Bool
+
+        init(rule: CaptureRule, insertionIndex: Int, destinations: CompiledDestinations, protocolMask: UInt8) {
+            self.rule = rule
+            self.insertionIndex = insertionIndex
+            self.destinations = destinations
+            self.protocolMask = protocolMask
+            hasSources = !rule.sources.isEmpty
+            hasDestinations = !rule.destinations.isEmpty
+            hasPortRanges = !rule.portRanges.isEmpty
+        }
     }
 
     private let orderedRules: [OrderedRule]
     private let builtInBypass: BuiltInBypassPolicy
+    /// True when at least one enabled rule can send a flow `.direct` without
+    /// any destination constraint (i.e. an app-only or unconstrained DIRECT rule).
+    public let hasEnabledUnconstrainedDirectRule: Bool
 
     public init(snapshot: CaptureConfigurationSnapshot) {
         builtInBypass = BuiltInBypassPolicy(
             capturePrivateNetworks: snapshot.capturePrivateNetworks,
             tailnet: snapshot.tailnet
         )
+        var anyUnconstrainedDirect = false
         orderedRules = snapshot.rules.enumerated()
-            .map {
-                OrderedRule(
-                    rule: $0.element,
-                    insertionIndex: $0.offset,
-                    destinations: CompiledDestinations($0.element.destinations)
+            .compactMap { offset, rule -> OrderedRule? in
+                guard rule.enabled else { return nil }
+                if rule.action == .direct && rule.destinations.isEmpty {
+                    anyUnconstrainedDirect = true
+                }
+                var mask: UInt8 = 0
+                if rule.protocols.contains(.tcp) { mask |= 1 }
+                if rule.protocols.contains(.udp) { mask |= 2 }
+                return OrderedRule(
+                    rule: rule,
+                    insertionIndex: offset,
+                    destinations: CompiledDestinations(rule.destinations),
+                    protocolMask: mask
                 )
             }
             .sorted { lhs, rhs in
@@ -539,6 +802,7 @@ public struct CaptureRuleEngine: Sendable {
                 }
                 return lhs.insertionIndex < rhs.insertionIndex
             }
+        hasEnabledUnconstrainedDirectRule = anyUnconstrainedDirect
     }
 
     public func evaluate(_ context: FlowContext) -> RuleDecision {
@@ -570,16 +834,25 @@ public struct CaptureRuleEngine: Sendable {
         _ context: FlowContext,
         sourceEvaluationMode: SourceEvaluationMode
     ) -> RuleDecision {
-        if let reason = builtInBypass.reason(for: context) {
-            return RuleDecision(
-                action: .direct,
-                unavailableFallback: .direct,
-                cause: .builtInBypass(reason),
-                evidence: CaptureRuleDecisionEvidence(
-                    outcome: .builtInBypass,
-                    builtInBypassReason: reason
-                )
-            )
+        if context.source.isTrustedMyproxyComponent {
+            return Self.bypassDecision(.trustedmyproxyComponent)
+        }
+        if let address = context.destination.ipAddress {
+            if address.isPrivate && !builtInBypass.capturePrivateNetworks && !(builtInBypass.tailnet && address.isTailnetULA) {
+                return Self.bypassDecision(.privateNetwork)
+            }
+            if address.isLoopback { return Self.bypassDecision(.loopback) }
+            if address.isLinkLocal { return Self.bypassDecision(.linkLocal) }
+            if address.isMulticast { return Self.bypassDecision(.multicast) }
+            if address.isUnspecified { return Self.bypassDecision(.unspecifiedAddress) }
+        }
+
+        let preNormalizedHostname = context.destination.hostname.map {
+            BuiltInBypassPolicy.normalizeHostnameBytes($0)
+        }
+        if let pre = preNormalizedHostname,
+           BuiltInBypassPolicy.isLocalNormalizedHostname(pre.utf8) {
+            return Self.bypassDecision(.localHostname)
         }
 
         // A bare Mihomo fake-IP has no usable hostname at the NE boundary.
@@ -596,15 +869,21 @@ public struct CaptureRuleEngine: Sendable {
             )
         }
 
-        let flow = PreparedFlow(context)
-        for orderedRule in orderedRules where orderedRule.rule.enabled {
-            let rule = orderedRule.rule
+        var flow = PreparedFlow(context, preNormalizedHostname: preNormalizedHostname)
+        let protoBit: UInt8 = context.transportProtocol == .tcp ? 1 : 2
+        let ruleCount = orderedRules.count
+        for i in 0 ..< ruleCount {
+            let orderedRule = orderedRules[i]
+            let mask = orderedRule.protocolMask
+            if mask != 0 && (mask & protoBit) == 0 {
+                continue
+            }
             if let evidence = Self.matchEvidence(
-                for: rule,
-                compiledDestinations: orderedRule.destinations,
-                flow: flow,
+                for: orderedRule,
+                flow: &flow,
                 sourceEvaluationMode: sourceEvaluationMode
             ) {
+                let rule = orderedRule.rule
                 return RuleDecision(
                     action: rule.action,
                     unavailableFallback: rule.unavailableFallback,
@@ -621,57 +900,72 @@ public struct CaptureRuleEngine: Sendable {
         )
     }
 
+    @inline(__always)
+    private static func bypassDecision(_ reason: BuiltInBypassReason) -> RuleDecision {
+        RuleDecision(
+            action: .direct,
+            unavailableFallback: .direct,
+            cause: .builtInBypass(reason),
+            evidence: CaptureRuleDecisionEvidence(
+                outcome: .builtInBypass,
+                builtInBypassReason: reason
+            )
+        )
+    }
+
     private static func matchEvidence(
-        for rule: CaptureRule,
-        compiledDestinations: CompiledDestinations,
-        flow: PreparedFlow,
+        for orderedRule: OrderedRule,
+        flow: inout PreparedFlow,
         sourceEvaluationMode: SourceEvaluationMode
     ) -> CaptureRuleDecisionEvidence? {
+        let rule = orderedRule.rule
         let context = flow.context
-        // Protocol matching is bounded and rejects many rules. Run it before
-        // source identity, wildcard, network, and hostname matching so every
-        // new flow pays the expensive work only for viable candidates.
-        // Port ranges stay below those checks because an individual rule may
-        // contain many ranges; moving that unbounded scan forward could regress
-        // source-mismatch-heavy configurations.
-        guard rule.protocols.isEmpty || rule.protocols.contains(context.transportProtocol) else {
-            return nil
-        }
-        let protocolEvidence: RuleProtocolMatchEvidence = rule.protocols.isEmpty
+        let protocolEvidence: RuleProtocolMatchEvidence = orderedRule.protocolMask == 0
             ? .unconstrained
             : .exact(context.transportProtocol)
 
         let sourceEvidence: RuleSourceMatchEvidence
-        if rule.sources.isEmpty {
+        if !orderedRule.hasSources {
             sourceEvidence = .unconstrained
-        } else if let evidence = rule.sources.lazy.compactMap({ matcher in
-            matchEvidence(
-                for: matcher,
-                flow: flow,
-                sourceEvaluationMode: sourceEvaluationMode
-            )
-        }).first {
-            sourceEvidence = evidence
         } else {
-            return nil
+            var matchedSource: RuleSourceMatchEvidence?
+            for matcher in rule.sources {
+                if let evidence = matchEvidence(
+                    for: matcher,
+                    flow: &flow,
+                    sourceEvaluationMode: sourceEvaluationMode
+                ) {
+                    matchedSource = evidence
+                    break
+                }
+            }
+            guard let matchedSource else { return nil }
+            sourceEvidence = matchedSource
         }
 
         let destinationEvidence: RuleDestinationMatchEvidence
-        if rule.destinations.isEmpty {
+        if !orderedRule.hasDestinations {
             destinationEvidence = .unconstrained
-        } else if let evidence = compiledDestinations.match(flow) {
+        } else if let evidence = orderedRule.destinations.match(&flow) {
             destinationEvidence = evidence
         } else {
             return nil
         }
 
         let portEvidence: RulePortMatchEvidence
-        if rule.portRanges.isEmpty {
+        if !orderedRule.hasPortRanges {
             portEvidence = .unconstrained
-        } else if let range = rule.portRanges.first(where: { $0.contains(context.destination.port) }) {
-            portEvidence = .range(range)
         } else {
-            return nil
+            var matchedRange: PortRange?
+            let port = context.destination.port
+            for range in rule.portRanges {
+                if range.contains(port) {
+                    matchedRange = range
+                    break
+                }
+            }
+            guard let matchedRange else { return nil }
+            portEvidence = .range(matchedRange)
         }
 
         return CaptureRuleDecisionEvidence(
@@ -685,7 +979,7 @@ public struct CaptureRuleEngine: Sendable {
 
     private static func matchEvidence(
         for matcher: SourceMatcher,
-        flow: PreparedFlow,
+        flow: inout PreparedFlow,
         sourceEvaluationMode: SourceEvaluationMode
     ) -> RuleSourceMatchEvidence? {
         let source = flow.context.source
@@ -715,23 +1009,25 @@ public struct CaptureRuleEngine: Sendable {
                     .lowercased(),
                     !publishedIdentifier.isEmpty
                 else { return nil }
-                let configuredIdentifiers = [
-                    application.signingIdentifier,
-                    application.bundleIdentifier,
-                ].compactMap { value -> String? in
-                    guard let value else { return nil }
-                    let normalized = value
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                        .lowercased()
-                    return normalized.isEmpty ? nil : normalized
+                if let s = application.signingIdentifier {
+                    let normalized = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if !normalized.isEmpty && normalized == publishedIdentifier {
+                        return .applicationIdentifierPattern(RuleApplicationPatternEvidence(
+                            pattern: normalized,
+                            matchedField: .signingIdentifier
+                        ))
+                    }
                 }
-                guard let matchedIdentifier = configuredIdentifiers.first(where: {
-                    $0 == publishedIdentifier
-                }) else { return nil }
-                return .applicationIdentifierPattern(RuleApplicationPatternEvidence(
-                    pattern: matchedIdentifier,
-                    matchedField: .signingIdentifier
-                ))
+                if let b = application.bundleIdentifier {
+                    let normalized = b.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if !normalized.isEmpty && normalized == publishedIdentifier {
+                        return .applicationIdentifierPattern(RuleApplicationPatternEvidence(
+                            pattern: normalized,
+                            matchedField: .signingIdentifier
+                        ))
+                    }
+                }
+                return nil
             }
             guard source.designatedRequirement == application.designatedRequirement else { return nil }
             if let expected = application.signingIdentifier, source.signingIdentifier != expected { return nil }
@@ -743,20 +1039,50 @@ public struct CaptureRuleEngine: Sendable {
                 bundleIdentifier: application.bundleIdentifier
             ))
         case let .applicationIdentifierPattern(application):
-            let candidates: [(String?, RuleApplicationIdentifierField)] = [
-                (source.bundleIdentifier, .bundleIdentifier),
-                (source.signingIdentifier, .signingIdentifier),
-                (flow.executableName, .executableName),
-            ]
-            guard let matchedField = candidates.first(where: { candidate, _ in
-                candidate.map(application.matches) == true
-            })?.1 else {
-                return nil
+            let bundle = source.bundleIdentifier
+            if let bundle {
+                let matched: Bool
+                if let ascii = flow.bundleLowerASCII(), let fast = application.matchesPreLowercasedASCII(ascii) {
+                    matched = fast
+                } else {
+                    matched = application.matches(bundle)
+                }
+                if matched {
+                    return .applicationIdentifierPattern(RuleApplicationPatternEvidence(
+                        pattern: application.pattern,
+                        matchedField: .bundleIdentifier
+                    ))
+                }
             }
-            return .applicationIdentifierPattern(RuleApplicationPatternEvidence(
-                pattern: application.pattern,
-                matchedField: matchedField
-            ))
+            if let signing = source.signingIdentifier, signing != bundle {
+                let matched: Bool
+                if let ascii = flow.signingLowerASCII(), let fast = application.matchesPreLowercasedASCII(ascii) {
+                    matched = fast
+                } else {
+                    matched = application.matches(signing)
+                }
+                if matched {
+                    return .applicationIdentifierPattern(RuleApplicationPatternEvidence(
+                        pattern: application.pattern,
+                        matchedField: .signingIdentifier
+                    ))
+                }
+            }
+            if let execName = flow.executableName() {
+                let matched: Bool
+                if let ascii = flow.executableLowerASCII(), let fast = application.matchesPreLowercasedASCII(ascii) {
+                    matched = fast
+                } else {
+                    matched = application.matches(execName)
+                }
+                if matched {
+                    return .applicationIdentifierPattern(RuleApplicationPatternEvidence(
+                        pattern: application.pattern,
+                        matchedField: .executableName
+                    ))
+                }
+            }
+            return nil
         case let .executable(executable):
             guard source.executablePath == executable.canonicalPath else { return nil }
             if let expected = executable.designatedRequirement, source.designatedRequirement != expected { return nil }

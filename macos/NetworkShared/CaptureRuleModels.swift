@@ -25,9 +25,17 @@ public struct ApplicationSourceMatcher: Codable, Hashable, Sendable {
 }
 
 public struct ApplicationIdentifierPatternMatcher: Codable, Hashable, Sendable {
+    private enum CompiledPattern: Sendable {
+        case exactASCII([UInt8])
+        case prefixASCII([UInt8])
+        case suffixASCII([UInt8])
+        case containsASCII([UInt8])
+        case wildcardASCII([UInt8])
+        case unicode([Character], hasWildcard: Bool)
+    }
+
     public let pattern: String
-    private let patternCharacters: [Character]
-    private let hasWildcard: Bool
+    private let compiled: CompiledPattern
 
     public init(pattern: String) throws {
         let normalized = pattern.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -42,8 +50,28 @@ public struct ApplicationIdentifierPatternMatcher: Codable, Hashable, Sendable {
             )
         }
         self.pattern = normalized
-        patternCharacters = Array(normalized)
-        hasWildcard = normalized.contains("*") || normalized.contains("?")
+        let utf8 = Array(normalized.utf8)
+        let isASCII = utf8.allSatisfy { $0 < 0x80 }
+        let hasWildcard = utf8.contains(0x2A) || utf8.contains(0x3F) // '*' or '?'
+        if isASCII {
+            if !hasWildcard {
+                compiled = .exactASCII(utf8)
+            } else if !utf8.contains(0x3F) { // only '*'
+                if utf8.last == 0x2A && !utf8.dropLast().contains(0x2A) {
+                    compiled = .prefixASCII(Array(utf8.dropLast()))
+                } else if utf8.first == 0x2A && !utf8.dropFirst().contains(0x2A) {
+                    compiled = .suffixASCII(Array(utf8.dropFirst()))
+                } else if utf8.count >= 2 && utf8.first == 0x2A && utf8.last == 0x2A && !utf8[1 ..< (utf8.count - 1)].contains(0x2A) {
+                    compiled = .containsASCII(Array(utf8[1 ..< (utf8.count - 1)]))
+                } else {
+                    compiled = .wildcardASCII(utf8)
+                }
+            } else {
+                compiled = .wildcardASCII(utf8)
+            }
+        } else {
+            compiled = .unicode(Array(normalized), hasWildcard: hasWildcard)
+        }
     }
 
     public static func == (lhs: Self, rhs: Self) -> Bool {
@@ -55,11 +83,179 @@ public struct ApplicationIdentifierPatternMatcher: Codable, Hashable, Sendable {
     }
 
     public func matches(_ candidate: String) -> Bool {
-        let candidate = candidate.lowercased()
-        guard hasWildcard else {
-            return pattern.elementsEqual(candidate)
+        switch compiled {
+        case .exactASCII, .prefixASCII, .suffixASCII, .containsASCII, .wildcardASCII:
+            let utf8 = candidate.utf8
+            var isASCII = true
+            for b in utf8 where b >= 0x80 {
+                isASCII = false
+                break
+            }
+            if isASCII {
+                return matchesASCIIView(utf8)
+            }
+            let lower = candidate.lowercased()
+            return Self.wildcardMatch(pattern: Array(pattern), candidate: Array(lower))
+        case let .unicode(chars, hasWildcard):
+            let lower = candidate.lowercased()
+            guard hasWildcard else {
+                return pattern.elementsEqual(lower)
+            }
+            return Self.wildcardMatch(pattern: chars, candidate: Array(lower))
         }
-        return Self.wildcardMatch(pattern: patternCharacters, candidate: Array(candidate))
+    }
+
+    /// Fast-path for callers that already hold a lowercased ASCII UTF-8 buffer.
+    @inline(__always)
+    func matchesPreLowercasedASCII(_ candidate: [UInt8]) -> Bool? {
+        switch compiled {
+        case let .exactASCII(lit):
+            return candidate == lit
+        case let .prefixASCII(lit):
+            guard candidate.count >= lit.count else { return false }
+            for i in 0 ..< lit.count {
+                if candidate[i] != lit[i] { return false }
+            }
+            return true
+        case let .suffixASCII(lit):
+            guard candidate.count >= lit.count else { return false }
+            let offset = candidate.count - lit.count
+            for i in 0 ..< lit.count {
+                if candidate[offset + i] != lit[i] { return false }
+            }
+            return true
+        case let .containsASCII(lit):
+            guard candidate.count >= lit.count else { return false }
+            if lit.isEmpty { return true }
+            let first = lit[0]
+            let limit = candidate.count - lit.count
+            var i = 0
+            while i <= limit {
+                if candidate[i] == first {
+                    var matched = true
+                    var j = 1
+                    while j < lit.count {
+                        if candidate[i + j] != lit[j] {
+                            matched = false
+                            break
+                        }
+                        j += 1
+                    }
+                    if matched { return true }
+                }
+                i += 1
+            }
+            return false
+        case let .wildcardASCII(pat):
+            return Self.wildcardMatchBytes(pattern: pat, candidate: candidate)
+        case .unicode:
+            return nil
+        }
+    }
+
+    private func matchesASCIIView(_ candidate: String.UTF8View) -> Bool {
+        let n = candidate.count
+        switch compiled {
+        case let .exactASCII(lit):
+            guard n == lit.count else { return false }
+            var idx = candidate.startIndex
+            for i in 0 ..< lit.count {
+                let b = candidate[idx]
+                let lb = (b >= 0x41 && b <= 0x5A) ? (b &+ 32) : b
+                if lb != lit[i] { return false }
+                candidate.formIndex(after: &idx)
+            }
+            return true
+        case let .prefixASCII(lit):
+            guard n >= lit.count else { return false }
+            var idx = candidate.startIndex
+            for i in 0 ..< lit.count {
+                let b = candidate[idx]
+                let lb = (b >= 0x41 && b <= 0x5A) ? (b &+ 32) : b
+                if lb != lit[i] { return false }
+                candidate.formIndex(after: &idx)
+            }
+            return true
+        case let .suffixASCII(lit):
+            guard n >= lit.count else { return false }
+            var idx = candidate.endIndex
+            for i in stride(from: lit.count - 1, through: 0, by: -1) {
+                candidate.formIndex(before: &idx)
+                let b = candidate[idx]
+                let lb = (b >= 0x41 && b <= 0x5A) ? (b &+ 32) : b
+                if lb != lit[i] { return false }
+            }
+            return true
+        case .containsASCII, .wildcardASCII:
+            return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: n) { buf in
+                var i = 0
+                for b in candidate {
+                    buf[i] = (b >= 0x41 && b <= 0x5A) ? (b &+ 32) : b
+                    i += 1
+                }
+                switch compiled {
+                case let .containsASCII(lit):
+                    guard n >= lit.count else { return false }
+                    if lit.isEmpty { return true }
+                    let first = lit[0]
+                    let limit = n - lit.count
+                    var p = 0
+                    while p <= limit {
+                        if buf[p] == first {
+                            var matched = true
+                            var j = 1
+                            while j < lit.count {
+                                if buf[p + j] != lit[j] { matched = false; break }
+                                j += 1
+                            }
+                            if matched { return true }
+                        }
+                        p += 1
+                    }
+                    return false
+                case let .wildcardASCII(pat):
+                    return Self.wildcardMatchBuffer(pattern: pat, candidate: UnsafeBufferPointer(buf))
+                default:
+                    return false
+                }
+            }
+        case .unicode:
+            return false
+        }
+    }
+
+    private static func wildcardMatchBytes(pattern: [UInt8], candidate: [UInt8]) -> Bool {
+        candidate.withUnsafeBufferPointer { wildcardMatchBuffer(pattern: pattern, candidate: $0) }
+    }
+
+    private static func wildcardMatchBuffer(pattern: [UInt8], candidate: UnsafeBufferPointer<UInt8>) -> Bool {
+        var patternIndex = 0
+        var candidateIndex = 0
+        var starIndex: Int?
+        var starCandidateIndex = 0
+
+        while candidateIndex < candidate.count {
+            if patternIndex < pattern.count,
+               pattern[patternIndex] == 0x3F || pattern[patternIndex] == candidate[candidateIndex] {
+                patternIndex += 1
+                candidateIndex += 1
+            } else if patternIndex < pattern.count, pattern[patternIndex] == 0x2A {
+                starIndex = patternIndex
+                patternIndex += 1
+                starCandidateIndex = candidateIndex
+            } else if let starIndex {
+                patternIndex = starIndex + 1
+                starCandidateIndex += 1
+                candidateIndex = starCandidateIndex
+            } else {
+                return false
+            }
+        }
+
+        while patternIndex < pattern.count, pattern[patternIndex] == 0x2A {
+            patternIndex += 1
+        }
+        return patternIndex == pattern.count
     }
 
     private static func wildcardMatch(pattern: [Character], candidate: [Character]) -> Bool {
@@ -250,6 +446,7 @@ public struct HostMatcher: Codable, Hashable, Sendable {
 public struct HostPatternMatcher: Codable, Hashable, Sendable {
     public let pattern: String
     private let patternCharacters: [Character]
+    private let patternASCII: [UInt8]?
 
     public init(pattern: String) throws {
         let normalized = pattern.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -265,6 +462,8 @@ public struct HostPatternMatcher: Codable, Hashable, Sendable {
         }
         self.pattern = normalized
         patternCharacters = Array(normalized)
+        let utf8 = Array(normalized.utf8)
+        patternASCII = utf8.allSatisfy({ $0 < 0x80 }) ? utf8 : nil
     }
 
     public static func == (lhs: Self, rhs: Self) -> Bool {
@@ -276,11 +475,101 @@ public struct HostPatternMatcher: Codable, Hashable, Sendable {
     }
 
     public func matches(_ hostname: String) -> Bool {
+        if let pat = patternASCII {
+            let utf8 = hostname.utf8
+            var isASCII = true
+            for b in utf8 where b >= 0x80 {
+                isASCII = false
+                break
+            }
+            if isASCII {
+                return Self.matchesASCII(pattern: pat, hostname: utf8)
+            }
+        }
         let candidate = hostname
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
             .trimmingCharacters(in: CharacterSet(charactersIn: "."))
         return Self.wildcardMatch(pattern: patternCharacters, candidate: Array(candidate))
+    }
+
+    func matchesNormalizedASCII(_ normalizedUTF8: [UInt8]) -> Bool? {
+        guard let pat = patternASCII else { return nil }
+        var start = 0
+        var end = normalizedUTF8.count
+        while start < end {
+            let b = normalizedUTF8[start]
+            if b == 0x20 || (b >= 0x09 && b <= 0x0D) { start += 1 } else { break }
+        }
+        while end > start {
+            let b = normalizedUTF8[end - 1]
+            if b == 0x20 || (b >= 0x09 && b <= 0x0D) { end -= 1 } else { break }
+        }
+        while start < end && normalizedUTF8[start] == 0x2E { start += 1 }
+        while end > start && normalizedUTF8[end - 1] == 0x2E { end -= 1 }
+        return normalizedUTF8.withUnsafeBufferPointer { buf in
+            let slice = UnsafeBufferPointer(start: buf.baseAddress?.advanced(by: start), count: end - start)
+            return Self.wildcardMatchBytes(pattern: pat, candidate: slice)
+        }
+    }
+
+    private static func matchesASCII(pattern: [UInt8], hostname: String.UTF8View) -> Bool {
+        var start = hostname.startIndex
+        var end = hostname.endIndex
+        while start < end {
+            let b = hostname[start]
+            if b == 0x20 || (b >= 0x09 && b <= 0x0D) { hostname.formIndex(after: &start) } else { break }
+        }
+        while end > start {
+            let prev = hostname.index(before: end)
+            let b = hostname[prev]
+            if b == 0x20 || (b >= 0x09 && b <= 0x0D) { end = prev } else { break }
+        }
+        while start < end && hostname[start] == 0x2E { hostname.formIndex(after: &start) }
+        while end > start {
+            let prev = hostname.index(before: end)
+            if hostname[prev] == 0x2E { end = prev } else { break }
+        }
+        let slice = hostname[start ..< end]
+        let n = slice.count
+        return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: n) { buf in
+            var i = 0
+            for b in slice {
+                buf[i] = (b >= 0x41 && b <= 0x5A) ? (b &+ 32) : b
+                i += 1
+            }
+            return Self.wildcardMatchBytes(pattern: pattern, candidate: UnsafeBufferPointer(buf))
+        }
+    }
+
+    private static func wildcardMatchBytes(pattern: [UInt8], candidate: UnsafeBufferPointer<UInt8>) -> Bool {
+        var patternIndex = 0
+        var candidateIndex = 0
+        var starIndex: Int?
+        var starCandidateIndex = 0
+
+        while candidateIndex < candidate.count {
+            if patternIndex < pattern.count,
+               pattern[patternIndex] == 0x3F || pattern[patternIndex] == candidate[candidateIndex] {
+                patternIndex += 1
+                candidateIndex += 1
+            } else if patternIndex < pattern.count, pattern[patternIndex] == 0x2A {
+                starIndex = patternIndex
+                patternIndex += 1
+                starCandidateIndex = candidateIndex
+            } else if let starIndex {
+                patternIndex = starIndex + 1
+                starCandidateIndex += 1
+                candidateIndex = starCandidateIndex
+            } else {
+                return false
+            }
+        }
+
+        while patternIndex < pattern.count, pattern[patternIndex] == 0x2A {
+            patternIndex += 1
+        }
+        return patternIndex == pattern.count
     }
 
     /// Returns the literal suffix for the common `*example.com` form. The
@@ -473,8 +762,9 @@ public struct CaptureRule: Codable, Hashable, Identifiable, Sendable {
                         "Application matcher requires a designated requirement"
                     )
                 }
-            case let .applicationIdentifierPattern(application):
-                _ = try ApplicationIdentifierPatternMatcher(pattern: application.pattern)
+            case .applicationIdentifierPattern:
+                // Already validated at ApplicationIdentifierPatternMatcher.init / Decodable.init.
+                break
             case let .executable(executable):
                 guard executable.canonicalPath.hasPrefix("/"), executable.canonicalPath.count > 1 else {
                     throw NetworkRuleValidationError.invalidSourceMatcher(

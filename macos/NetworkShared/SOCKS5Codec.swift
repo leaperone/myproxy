@@ -185,18 +185,25 @@ public struct SOCKS5Address: Hashable, Sendable {
     }
 
     public init(domain: String) throws {
-        let bytes = Array(domain.utf8)
-        guard (1 ... SOCKS5Limits.maximumDomainBytes).contains(bytes.count),
-              !bytes.contains(where: { $0 == 0 || $0 < 0x20 || $0 == 0x7F })
-        else {
-            if bytes.isEmpty || bytes.count > SOCKS5Limits.maximumDomainBytes {
-                throw SOCKS5CodecError.invalidDomainLength(bytes.count)
+        let utf8 = domain.utf8
+        let count = utf8.count
+        guard count >= 1, count <= SOCKS5Limits.maximumDomainBytes else {
+            throw SOCKS5CodecError.invalidDomainLength(count)
+        }
+        for b in utf8 {
+            if b == 0 || b < 0x20 || b == 0x7F {
+                throw SOCKS5CodecError.invalidDomain(domain)
             }
-            throw SOCKS5CodecError.invalidDomain(domain)
         }
         kind = .domain
         ipAddress = nil
         self.domain = domain
+    }
+
+    init(validatedDomain: String) {
+        kind = .domain
+        ipAddress = nil
+        domain = validatedDomain
     }
 }
 
@@ -329,50 +336,226 @@ public enum SOCKS5Codec: Sendable {
         return try parseCommandReply(Array(bytes.prefix(frameLength)))
     }
 
+    @inline(__always)
+    private static func writeEndpoint(_ endpoint: SOCKS5Endpoint, into ptr: UnsafeMutablePointer<UInt8>) throws -> Int {
+        switch endpoint.address.kind {
+        case .ipv4:
+            guard let ipAddress = endpoint.address.ipAddress, case let .ipv4(v) = ipAddress.storage else {
+                throw SOCKS5CodecError.invalidAddressType(endpoint.address.kind.rawValue)
+            }
+            ptr[0] = SOCKS5Address.Kind.ipv4.rawValue
+            ptr[1] = UInt8((v >> 24) & 0xFF)
+            ptr[2] = UInt8((v >> 16) & 0xFF)
+            ptr[3] = UInt8((v >> 8) & 0xFF)
+            ptr[4] = UInt8(v & 0xFF)
+            ptr[5] = UInt8(endpoint.port >> 8)
+            ptr[6] = UInt8(endpoint.port & 0xFF)
+            return 7
+        case .ipv6:
+            guard let ipAddress = endpoint.address.ipAddress, case let .ipv6(hi, lo) = ipAddress.storage else {
+                throw SOCKS5CodecError.invalidAddressType(endpoint.address.kind.rawValue)
+            }
+            ptr[0] = SOCKS5Address.Kind.ipv6.rawValue
+            var hiBE = hi.bigEndian
+            var loBE = lo.bigEndian
+            withUnsafeBytes(of: &hiBE) { src in
+                UnsafeMutableRawPointer(ptr.advanced(by: 1)).copyMemory(from: src.baseAddress!, byteCount: 8)
+            }
+            withUnsafeBytes(of: &loBE) { src in
+                UnsafeMutableRawPointer(ptr.advanced(by: 9)).copyMemory(from: src.baseAddress!, byteCount: 8)
+            }
+            ptr[17] = UInt8(endpoint.port >> 8)
+            ptr[18] = UInt8(endpoint.port & 0xFF)
+            return 19
+        case .domain:
+            guard let domain = endpoint.address.domain else {
+                throw SOCKS5CodecError.invalidAddressType(endpoint.address.kind.rawValue)
+            }
+            let utf8 = domain.utf8
+            let count = utf8.count
+            guard count >= 1, count <= SOCKS5Limits.maximumDomainBytes else {
+                throw SOCKS5CodecError.invalidDomainLength(count)
+            }
+            ptr[0] = SOCKS5Address.Kind.domain.rawValue
+            ptr[1] = UInt8(count)
+            var idx = 2
+            for b in utf8 {
+                ptr[idx] = b
+                idx += 1
+            }
+            ptr[idx] = UInt8(endpoint.port >> 8)
+            ptr[idx + 1] = UInt8(endpoint.port & 0xFF)
+            return idx + 2
+        }
+    }
+
+    public static func encodeUDPHeader(destination: SOCKS5Endpoint) throws -> Data {
+        guard destination.port > 0 else {
+            throw SOCKS5CodecError.invalidPort(destination.port)
+        }
+        let endpointLen: Int
+        switch destination.address.kind {
+        case .ipv4:
+            endpointLen = 7
+        case .ipv6:
+            endpointLen = 19
+        case .domain:
+            let count = destination.address.domain?.utf8.count ?? 0
+            guard count >= 1, count <= SOCKS5Limits.maximumDomainBytes else {
+                throw SOCKS5CodecError.invalidDomainLength(count)
+            }
+            endpointLen = 4 + count
+        }
+        let headerLen = 3 + endpointLen
+        var result = Data(count: headerLen)
+        try result.withUnsafeMutableBytes { raw in
+            let ptr = raw.baseAddress!.assumingMemoryBound(to: UInt8.self)
+            ptr[0] = 0
+            ptr[1] = 0
+            ptr[2] = 0
+            _ = try writeEndpoint(destination, into: ptr.advanced(by: 3))
+        }
+        return result
+    }
+
     public static func encodeUDPDatagram(_ datagram: SOCKS5UDPDatagram) throws -> Data {
-        var result = Data([0x00, 0x00, 0x00])
-        try append(datagram.destination, to: &result)
-        result.append(datagram.payload)
-        guard result.count <= SOCKS5Limits.maximumUDPDatagramBytes else {
+        let endpointLen: Int
+        switch datagram.destination.address.kind {
+        case .ipv4:
+            endpointLen = 7
+        case .ipv6:
+            endpointLen = 19
+        case .domain:
+            let count = datagram.destination.address.domain?.utf8.count ?? 0
+            guard count >= 1, count <= SOCKS5Limits.maximumDomainBytes else {
+                throw SOCKS5CodecError.invalidDomainLength(count)
+            }
+            endpointLen = 4 + count
+        }
+        let headerLen = 3 + endpointLen
+        let payloadCount = datagram.payload.count
+        let totalLen = headerLen + payloadCount
+        guard totalLen <= SOCKS5Limits.maximumUDPDatagramBytes else {
             throw SOCKS5CodecError.inputTooLarge(
                 limit: SOCKS5Limits.maximumUDPDatagramBytes,
-                actual: result.count
+                actual: totalLen
             )
+        }
+        var result = Data(count: totalLen)
+        try result.withUnsafeMutableBytes { raw in
+            let ptr = raw.baseAddress!.assumingMemoryBound(to: UInt8.self)
+            ptr[0] = 0
+            ptr[1] = 0
+            ptr[2] = 0
+            _ = try writeEndpoint(datagram.destination, into: ptr.advanced(by: 3))
+            if payloadCount > 0 {
+                datagram.payload.withUnsafeBytes { pRaw in
+                    UnsafeMutableRawPointer(ptr.advanced(by: headerLen))
+                        .copyMemory(from: pRaw.baseAddress!, byteCount: payloadCount)
+                }
+            }
         }
         return result
     }
 
     public static func decodeUDPDatagram(_ data: Data) throws -> SOCKS5UDPDatagram {
-        guard data.count <= SOCKS5Limits.maximumUDPDatagramBytes else {
+        let count = data.count
+        guard count <= SOCKS5Limits.maximumUDPDatagramBytes else {
             throw SOCKS5CodecError.inputTooLarge(
                 limit: SOCKS5Limits.maximumUDPDatagramBytes,
-                actual: data.count
+                actual: count
             )
         }
-        let bytes = Array(data)
-        guard bytes.count >= 4 else {
-            throw SOCKS5CodecError.truncatedFrame(minimumExpected: 4, actual: bytes.count)
+        let parsed: (endpoint: SOCKS5Endpoint, headerLength: Int) = try data.withUnsafeBytes { raw in
+            guard raw.count >= 4 else {
+                throw SOCKS5CodecError.truncatedFrame(minimumExpected: 4, actual: raw.count)
+            }
+            guard raw[0] == 0, raw[1] == 0 else {
+                throw SOCKS5CodecError.invalidReservedByte(raw[0] != 0 ? raw[0] : raw[1])
+            }
+            guard raw[2] == 0 else {
+                throw SOCKS5CodecError.fragmentedUDPDatagram(raw[2])
+            }
+            let kind = raw[3]
+            let address: SOCKS5Address
+            let portOffset: Int
+            switch kind {
+            case SOCKS5Address.Kind.ipv4.rawValue:
+                let needed = 10
+                guard raw.count >= needed else {
+                    throw SOCKS5CodecError.truncatedFrame(minimumExpected: needed, actual: raw.count)
+                }
+                address = SOCKS5Address(ipAddress: IPAddress(ipv4Octets: raw[4], raw[5], raw[6], raw[7]))
+                portOffset = 8
+            case SOCKS5Address.Kind.ipv6.rawValue:
+                let needed = 22
+                guard raw.count >= needed else {
+                    throw SOCKS5CodecError.truncatedFrame(minimumExpected: needed, actual: raw.count)
+                }
+                address = SOCKS5Address(ipAddress: IPAddress(ipv6RawBytes: raw, offset: 4))
+                portOffset = 20
+            case SOCKS5Address.Kind.domain.rawValue:
+                guard raw.count > 4 else {
+                    throw SOCKS5CodecError.truncatedFrame(minimumExpected: 5, actual: raw.count)
+                }
+                let domainLen = Int(raw[4])
+                guard domainLen > 0 else {
+                    throw SOCKS5CodecError.invalidDomainLength(0)
+                }
+                let needed = 7 + domainLen
+                guard raw.count >= needed else {
+                    throw SOCKS5CodecError.truncatedFrame(minimumExpected: needed, actual: raw.count)
+                }
+                let startPtr = raw.baseAddress!.assumingMemoryBound(to: UInt8.self).advanced(by: 5)
+                var isASCII = true
+                var hasControlByte = false
+                for i in 0 ..< domainLen {
+                    let b = startPtr[i]
+                    if b < 0x20 || b == 0x7F {
+                        hasControlByte = true
+                    } else if b >= 0x80 {
+                        isASCII = false
+                    }
+                }
+                if isASCII {
+                    let domain = String(unsafeUninitializedCapacity: domainLen) { dest in
+                        for i in 0 ..< domainLen {
+                            dest[i] = startPtr[i]
+                        }
+                        return domainLen
+                    }
+                    if hasControlByte {
+                        throw SOCKS5CodecError.invalidDomain(domain)
+                    }
+                    address = SOCKS5Address(validatedDomain: domain)
+                } else {
+                    let slice = UnsafeBufferPointer(start: startPtr, count: domainLen)
+                    guard let decoded = String(bytes: slice, encoding: .utf8) else {
+                        throw SOCKS5CodecError.invalidDomainEncoding
+                    }
+                    address = try SOCKS5Address(domain: decoded)
+                }
+                portOffset = 5 + domainLen
+            default:
+                throw SOCKS5CodecError.invalidAddressType(kind)
+            }
+            let port = (UInt16(raw[portOffset]) << 8) | UInt16(raw[portOffset + 1])
+            guard port > 0 else {
+                throw SOCKS5CodecError.invalidPort(port)
+            }
+            return (SOCKS5Endpoint(address: address, port: port), portOffset + 2)
         }
-        guard bytes[0] == 0, bytes[1] == 0 else {
-            throw SOCKS5CodecError.invalidReservedByte(bytes[0] != 0 ? bytes[0] : bytes[1])
-        }
-        guard bytes[2] == 0 else {
-            throw SOCKS5CodecError.fragmentedUDPDatagram(bytes[2])
-        }
-        guard let endpointLength = try endpointWireLength(bytes, addressTypeOffset: 3) else {
-            throw SOCKS5CodecError.truncatedFrame(
-                minimumExpected: endpointMinimumExpected(bytes, addressTypeOffset: 3),
-                actual: bytes.count
-            )
-        }
-        let frameHeaderLength = 3 + endpointLength
-        let endpoint = try parseEndpoint(bytes, addressTypeOffset: 3).endpoint
-        guard endpoint.port > 0 else {
-            throw SOCKS5CodecError.invalidPort(endpoint.port)
+        let payload: Data
+        if parsed.headerLength < count {
+            payload = data.withUnsafeBytes { raw in
+                Data(bytes: raw.baseAddress!.advanced(by: parsed.headerLength), count: count - parsed.headerLength)
+            }
+        } else {
+            payload = Data()
         }
         return try SOCKS5UDPDatagram(
-            destination: endpoint,
-            payload: Data(bytes[frameHeaderLength...])
+            destination: parsed.endpoint,
+            payload: payload
         )
     }
 
@@ -432,18 +615,19 @@ public enum SOCKS5Codec: Sendable {
                 throw SOCKS5CodecError.invalidAddressType(endpoint.address.kind.rawValue)
             }
             data.append(endpoint.address.kind.rawValue)
-            data.append(contentsOf: ipAddress.bytes)
+            ipAddress.appendNetworkBytes(to: &data)
         case .domain:
             guard let domain = endpoint.address.domain else {
                 throw SOCKS5CodecError.invalidAddressType(endpoint.address.kind.rawValue)
             }
-            let bytes = Array(domain.utf8)
-            guard (1 ... SOCKS5Limits.maximumDomainBytes).contains(bytes.count) else {
-                throw SOCKS5CodecError.invalidDomainLength(bytes.count)
+            let utf8 = domain.utf8
+            let count = utf8.count
+            guard (1 ... SOCKS5Limits.maximumDomainBytes).contains(count) else {
+                throw SOCKS5CodecError.invalidDomainLength(count)
             }
             data.append(SOCKS5Address.Kind.domain.rawValue)
-            data.append(UInt8(bytes.count))
-            data.append(contentsOf: bytes)
+            data.append(UInt8(count))
+            data.append(contentsOf: utf8)
         }
         data.append(UInt8(endpoint.port >> 8))
         data.append(UInt8(endpoint.port & 0xFF))
@@ -501,12 +685,19 @@ public enum SOCKS5Codec: Sendable {
 
         switch kind {
         case SOCKS5Address.Kind.ipv4.rawValue:
-            let raw = Array(bytes[(addressTypeOffset + 1) ..< (addressTypeOffset + 5)])
-            address = SOCKS5Address(ipAddress: try ipAddress(family: .ipv4, bytes: raw))
+            let base = addressTypeOffset + 1
+            address = SOCKS5Address(
+                ipAddress: IPAddress(
+                    ipv4Octets: bytes[base], bytes[base + 1], bytes[base + 2], bytes[base + 3]
+                )
+            )
             portOffset = addressTypeOffset + 5
         case SOCKS5Address.Kind.ipv6.rawValue:
-            let raw = Array(bytes[(addressTypeOffset + 1) ..< (addressTypeOffset + 17)])
-            address = SOCKS5Address(ipAddress: try ipAddress(family: .ipv6, bytes: raw))
+            let base = addressTypeOffset + 1
+            let ip = bytes.withUnsafeBytes { raw in
+                IPAddress(ipv6RawBytes: raw, offset: base)
+            }
+            address = SOCKS5Address(ipAddress: ip)
             portOffset = addressTypeOffset + 17
         case SOCKS5Address.Kind.domain.rawValue:
             let count = Int(bytes[addressTypeOffset + 1])
@@ -523,22 +714,6 @@ public enum SOCKS5Codec: Sendable {
 
         let port = UInt16(bytes[portOffset]) << 8 | UInt16(bytes[portOffset + 1])
         return (SOCKS5Endpoint(address: address, port: port), addressTypeOffset + wireLength)
-    }
-
-    private static func ipAddress(family: IPAddress.Family, bytes: [UInt8]) throws -> IPAddress {
-        var buffer = [CChar](repeating: 0, count: family == .ipv4 ? Int(INET_ADDRSTRLEN) : Int(INET6_ADDRSTRLEN))
-        let addressFamily = family == .ipv4 ? AF_INET : AF_INET6
-        let converted = bytes.withUnsafeBytes { rawBuffer in
-            inet_ntop(addressFamily, rawBuffer.baseAddress, &buffer, socklen_t(buffer.count))
-        }
-        guard converted != nil else {
-            throw SOCKS5CodecError.invalidAddressType(family == .ipv4 ? 0x01 : 0x04)
-        }
-        let presentation = String(
-            decoding: buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) },
-            as: UTF8.self
-        )
-        return try IPAddress(presentation)
     }
 
     private static func enforceStreamLimit(_ count: Int) throws {

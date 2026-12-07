@@ -154,12 +154,15 @@ pub fn poll() -> TailscaleState {
     // The CLI calls can take seconds. A connect or disconnect must not wait
     // for the node lock behind them.
     drop(node);
-    if peers_due {
-        if let Ok(json) = status_json(&socket, true) {
+    let status_result = if peers_due {
+        status_json(&socket, true).map(|json| {
             observe_peers(&json);
-        }
-    }
-    let next = match status_json(&socket, false).and_then(|json| {
+            json
+        })
+    } else {
+        status_json(&socket, false)
+    };
+    let next = match status_result.and_then(|json| {
         observe_network(&json);
         parse_status(&json)
     }) {

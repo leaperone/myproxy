@@ -1,28 +1,35 @@
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use anyhow::{bail, Result};
 
 /// `Some` when this process is `*.app/Contents/MacOS/<bin>`.
 pub fn app_bundle_path() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let exe = exe.canonicalize().unwrap_or(exe);
-    let macos = exe.parent()?;
-    if macos.file_name()?.to_str()? != "MacOS" {
-        return None;
-    }
-    let contents = macos.parent()?;
-    if contents.file_name()?.to_str()? != "Contents" {
-        return None;
-    }
-    let app = contents.parent()?;
-    if app.extension().and_then(|e| e.to_str()) != Some("app") {
-        return None;
-    }
-    Some(app.to_path_buf())
+    static CACHED: OnceLock<Option<PathBuf>> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let exe = std::env::current_exe().ok()?;
+            let exe = exe.canonicalize().unwrap_or(exe);
+            let macos = exe.parent()?;
+            if macos.file_name()?.to_str()? != "MacOS" {
+                return None;
+            }
+            let contents = macos.parent()?;
+            if contents.file_name()?.to_str()? != "Contents" {
+                return None;
+            }
+            let app = contents.parent()?;
+            if app.extension().and_then(|e| e.to_str()) != Some("app") {
+                return None;
+            }
+            Some(app.to_path_buf())
+        })
+        .clone()
 }
 
 pub fn is_bundled() -> bool {
-    app_bundle_path().is_some()
+    static BUNDLED: OnceLock<bool> = OnceLock::new();
+    *BUNDLED.get_or_init(|| app_bundle_path().is_some())
 }
 
 /// Apply `launch_at_login` via `SMAppService`. No-op when turning off outside a bundle.

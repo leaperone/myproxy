@@ -1421,6 +1421,157 @@ struct NetworkSharedTests {
             queue.sync {}
         }
 
+        run.test("ip_address_parse_and_network_bitmask_edges") {
+            try expect(IPAddress.parse("01.2.3.4") == nil, "leading zero octet rejected")
+            try expect(IPAddress.parse("256.0.0.1") == nil, "overflow octet rejected")
+            try expect(IPAddress.parse("stun.chat.bilibili.com") == nil, "hostname rejected")
+            guard let v4 = IPAddress.parse("192.168.1.42") else {
+                throw ExpectationFailure.message("valid v4")
+            }
+            try expect(v4.isPrivate, "v4 private")
+            try expectEqual(v4.presentation, "192.168.1.42", "v4 presentation")
+            guard let mapped = IPAddress.parse("::ffff:192.168.1.42") else {
+                throw ExpectationFailure.message("v4-mapped v6")
+            }
+            try expect(mapped.isPrivate, "v4-mapped v6 private")
+            guard let ula = IPAddress.parse("fd7a:115c:a1e0::1") else {
+                throw ExpectationFailure.message("tailscale ULA")
+            }
+            try expect(ula.isTailnetULA, "tailscale ULA detected")
+            let allV4 = try IPNetwork("0.0.0.0/0")
+            try expect(allV4.contains(v4), "/0 matches v4")
+            try expect(!allV4.contains(ula), "/0 v4 rejects v6")
+            let exactV4 = try IPNetwork("192.168.1.42/32")
+            try expect(exactV4.contains(v4), "/32 exact match")
+            let v6_64 = try IPNetwork("2001:db8:1:2::/64")
+            let v6_65 = try IPNetwork("2001:db8:1:2:8000::/65")
+            let v6Hit = try IPAddress("2001:db8:1:2:8000::1")
+            let v6Miss = try IPAddress("2001:db8:1:2:7fff::1")
+            try expect(v6_64.contains(v6Hit) && v6_64.contains(v6Miss), "/64 covers both halves")
+            try expect(v6_65.contains(v6Hit) && !v6_65.contains(v6Miss), "/65 splits boundary")
+        }
+
+        run.test("activity_ring_in_place_update_and_cursor_batch_ordering") {
+            let ring = BoundedAppRoutingActivityRing(capacity: 64)
+            let now = Date()
+            let src = AppRoutingActivitySource(processIdentifier: 42, userIdentifier: 501, signingIdentifier: "com.example.app")
+            let dst = AppRoutingActivityDestination(hostname: "example.com", ipAddress: "93.184.216.34", port: 443)
+            let dec = FlowTrafficDecision(disposition: .mihomo(.profileRules), reason: .rule(.matchedRule("r1")))
+            let id1 = UUID()
+            let id2 = UUID()
+            let id3 = UUID()
+            for (idx, id) in [id1, id2, id3].enumerated() {
+                ring.upsert(AppRoutingActivity(
+                    flowIdentifier: id,
+                    configurationRevision: 1,
+                    startedAt: now,
+                    source: src,
+                    destination: dst,
+                    transportProtocol: .tcp,
+                    decision: dec,
+                    configuredAction: .mihomo(.profileRules),
+                    effectiveAction: .mihomo(.profileRules),
+                    relayState: idx == 0 ? .completed : .relaying,
+                    uploadBytes: UInt64(idx * 10)
+                ))
+            }
+            let beforeUpdateCursor = ring.latestSequence
+            let updated = ring.update(flowIdentifier: id2) { act in
+                act.uploadBytes = 999
+            }
+            try expectEqual(updated?.uploadBytes, 999, "live in-place update applied")
+            try expectEqual(ring.activeCount, 2, "live flow stays active")
+            let batch1 = ring.batch(after: beforeUpdateCursor, limit: 10)
+            try expectEqual(batch1.activities.map(\.flowIdentifier), [id2], "cursor returns only updated active")
+            let finished = ring.update(flowIdentifier: id2) { act in
+                act.relayState = .completed
+                act.endedAt = now
+            }
+            try expectEqual(finished?.relayState, .completed, "transition to history")
+            try expectEqual(ring.activeCount, 1, "active count decremented")
+            try expectEqual(ring.historyCount, 2, "history count incremented")
+            let batch2 = ring.batch(after: batch1.nextCursor, limit: 10)
+            try expectEqual(batch2.activities.map(\.flowIdentifier), [id2], "cursor sees history transition")
+        }
+
+        run.test("loopback_udp_scatter_gather_header_payload_and_burst") {
+            let server = try bindLoopbackListener(family: AF_INET, type: SOCK_DGRAM)
+            defer { Darwin.close(server.fd) }
+            let serverQueue = DispatchQueue(label: "test.loopback.udp.sg.server")
+            serverQueue.async {
+                var buf = [UInt8](repeating: 0, count: 2_048)
+                var peer = sockaddr_storage()
+                for _ in 0 ..< 8 {
+                    var peerLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
+                    let n = withUnsafeMutablePointer(to: &peer) { ptr in
+                        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                            Darwin.recvfrom(server.fd, &buf, buf.count, 0, sa, &peerLen)
+                        }
+                    }
+                    if n <= 0 { break }
+                    _ = withUnsafePointer(to: &peer) { ptr in
+                        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                            Darwin.sendto(server.fd, &buf, n, 0, sa, peerLen)
+                        }
+                    }
+                }
+            }
+
+            let queue = LoopbackRelayQueuePool.shared.nextQueue()
+            let socket = LoopbackUDPSocket(address: try IPAddress("127.0.0.1"), port: server.port, queue: queue)
+            let header = try SOCKS5Codec.encodeUDPHeader(
+                destination: SOCKS5Endpoint(address: SOCKS5Address(ipAddress: try IPAddress("198.18.0.5")), port: 3478)
+            )
+            let payload = Data("scatter-gather-payload".utf8)
+            let expected = header + payload
+
+            final class BurstBox: @unchecked Sendable {
+                var received = 0
+                var error: Error?
+            }
+            let box = BurstBox()
+            let done = DispatchSemaphore(value: 0)
+            @Sendable func sendNext(_ remaining: Int) {
+                if remaining == 0 {
+                    socket.cancel()
+                    done.signal()
+                    return
+                }
+                socket.send(header: header, payload: payload) { err in
+                    if let err {
+                        box.error = err
+                        socket.cancel()
+                        done.signal()
+                        return
+                    }
+                    socket.receiveMessage(maximumLength: 2_048) { data, err in
+                        if let err {
+                            box.error = err
+                            socket.cancel()
+                            done.signal()
+                            return
+                        }
+                        if data == expected {
+                            box.received += 1
+                        }
+                        sendNext(remaining - 1)
+                    }
+                }
+            }
+            queue.async {
+                do {
+                    _ = try socket.start()
+                    sendNext(8)
+                } catch {
+                    box.error = error
+                    done.signal()
+                }
+            }
+            try expect(done.wait(timeout: .now() + 2) == .success, "scatter-gather burst finished")
+            try expect(box.error == nil, "no scatter-gather error: \(String(describing: box.error))")
+            try expectEqual(box.received, 8, "all 8 scatter-gather datagrams echoed intact")
+        }
+
         let total = run.passed + run.failed
         print("\(run.passed) passed, \(run.failed) failed, \(total) total")
         if run.failed > 0 {

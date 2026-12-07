@@ -693,40 +693,40 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
         flowIdentifier: UUID
     ) -> @Sendable (AppRoutingRelaySnapshot) -> Void {
         return { snapshot in
-            guard var activity = activities.activity(for: flowIdentifier) else { return }
-            activity.relayState = snapshot.state
-            activity.relayError = snapshot.error
-            if let note = snapshot.note {
-                activity.relayNote = note
-            }
-            activity.uploadBytes = snapshot.uploadBytes
-            activity.downloadBytes = snapshot.downloadBytes
-            activity.relayLocalPort = snapshot.localPort
-            if let value = snapshot.uploadDatagrams {
-                activity.uploadDatagrams = value
-            }
-            if let value = snapshot.downloadDatagrams {
-                activity.downloadDatagrams = value
-            }
-            if let value = snapshot.droppedDatagrams {
-                activity.droppedDatagrams = value
-            }
-            if let value = snapshot.lastPayloadAt {
-                activity.lastPayloadAt = value
-            }
-            if let effectiveAction = snapshot.effectiveAction {
-                activity.effectiveAction = effectiveAction
-                if effectiveAction == .direct {
-                    activity.payloadBytesAreMeasured = true
+            guard let activity = activities.update(flowIdentifier: flowIdentifier, { activity in
+                activity.relayState = snapshot.state
+                activity.relayError = snapshot.error
+                if let note = snapshot.note {
+                    activity.relayNote = note
                 }
-            }
-            switch snapshot.state {
-            case .completed, .failed:
-                activity.endedAt = Date()
-            case .notApplicable, .pending, .connecting, .ready, .relaying:
-                activity.endedAt = nil
-            }
-            activities.upsert(activity)
+                activity.uploadBytes = snapshot.uploadBytes
+                activity.downloadBytes = snapshot.downloadBytes
+                activity.relayLocalPort = snapshot.localPort
+                if let value = snapshot.uploadDatagrams {
+                    activity.uploadDatagrams = value
+                }
+                if let value = snapshot.downloadDatagrams {
+                    activity.downloadDatagrams = value
+                }
+                if let value = snapshot.droppedDatagrams {
+                    activity.droppedDatagrams = value
+                }
+                if let value = snapshot.lastPayloadAt {
+                    activity.lastPayloadAt = value
+                }
+                if let effectiveAction = snapshot.effectiveAction {
+                    activity.effectiveAction = effectiveAction
+                    if effectiveAction == .direct {
+                        activity.payloadBytesAreMeasured = true
+                    }
+                }
+                switch snapshot.state {
+                case .completed, .failed:
+                    activity.endedAt = Date()
+                case .notApplicable, .pending, .connecting, .ready, .relaying:
+                    activity.endedAt = nil
+                }
+            }) else { return }
             if snapshot.state == .failed {
                 Self.logRelayFailure(activity)
             }

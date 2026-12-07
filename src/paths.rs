@@ -1,10 +1,35 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result};
 
+fn ensure_dir_cached(cache: &OnceLock<Mutex<Option<PathBuf>>>, dir: &Path) -> Result<()> {
+    #[cfg(not(test))]
+    {
+        let cell = cache.get_or_init(|| Mutex::new(None));
+        if let Ok(guard) = cell.lock() {
+            if guard.as_deref() == Some(dir) {
+                return Ok(());
+            }
+        }
+        fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        if let Ok(mut guard) = cell.lock() {
+            *guard = Some(dir.to_path_buf());
+        }
+        Ok(())
+    }
+    #[cfg(test)]
+    {
+        let _ = cache;
+        fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        Ok(())
+    }
+}
+
 pub fn data_dir() -> Result<PathBuf> {
+    static CREATED: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
     let dir = match std::env::var_os("MYPROXY_DATA_DIR") {
         Some(path) if !path.is_empty() => PathBuf::from(path),
         // Unit tests take real operation locks and write intent files; they must
@@ -12,11 +37,15 @@ pub fn data_dir() -> Result<PathBuf> {
         _ if cfg!(test) => {
             std::env::temp_dir().join(format!("myproxy-test-{}", std::process::id()))
         }
-        _ => dirs::data_dir()
-            .context("no application support directory")?
-            .join("myproxy"),
+        _ => {
+            static DEFAULT_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+            DEFAULT_DIR
+                .get_or_init(|| dirs::data_dir().map(|d| d.join("myproxy")))
+                .clone()
+                .context("no application support directory")?
+        }
     };
-    fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    ensure_dir_cached(&CREATED, &dir)?;
     Ok(dir)
 }
 
@@ -67,8 +96,9 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 pub fn ruleset_dir() -> Result<PathBuf> {
+    static CREATED: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
     let dir = data_dir()?.join("ruleset");
-    fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    ensure_dir_cached(&CREATED, &dir)?;
     Ok(dir)
 }
 
@@ -98,21 +128,28 @@ pub fn onboard_path() -> Result<PathBuf> {
 
 /// State directory, LocalAPI socket, pid file, and log of the embedded tailscaled.
 pub fn tailscale_dir() -> Result<PathBuf> {
+    static CREATED: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
     let dir = data_dir()?.join("tailscale");
-    fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    ensure_dir_cached(&CREATED, &dir)?;
     Ok(dir)
 }
 
 pub fn bundled_mihomo() -> PathBuf {
-    bundled_binary("mihomo", "resources/mihomo/mihomo")
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| bundled_binary("mihomo", "resources/mihomo/mihomo"))
+        .clone()
 }
 
 pub fn bundled_tailscaled() -> PathBuf {
-    bundled_binary("tailscaled", "resources/tailscale/tailscaled")
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| bundled_binary("tailscaled", "resources/tailscale/tailscaled"))
+        .clone()
 }
 
 pub fn bundled_tailscale() -> PathBuf {
-    bundled_binary("tailscale", "resources/tailscale/tailscale")
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| bundled_binary("tailscale", "resources/tailscale/tailscale"))
+        .clone()
 }
 
 fn bundled_binary(name: &str, checkout_path: &str) -> PathBuf {

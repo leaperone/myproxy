@@ -651,7 +651,7 @@ final class DNSProxyProvider: NEDNSProxyProvider, @unchecked Sendable {
         let activity = AppRoutingActivity(
             parentFlowIdentifier: parentIdentifier,
             captureOrigin: .dnsProxy,
-            configurationRevision: runtime.snapshot().revision,
+            configurationRevision: runtime.currentRevision(),
             startedAt: Date(),
             source: AppRoutingActivitySource(
                 processIdentifier: 0,

@@ -87,7 +87,7 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
         self.connectTimeoutSeconds = connectTimeoutSeconds
         self.idleTimeoutSeconds = idleTimeoutSeconds
         self.completion = completion
-        let queue = DispatchQueue(label: "local.harry.myproxy.direct-tcp-relay.\(id.uuidString)")
+        let queue = LoopbackRelayQueuePool.shared.nextQueue()
         self.queue = queue
         activityReporter = AppRoutingRelayActivityReporter(
             queue: queue,

@@ -966,6 +966,93 @@ impl Strategy {
         self.mixed_mode == InboundMode::Global || self.extension_mode == InboundMode::Global
     }
 
+    /// Zero-allocation check for whether this saved/edited strategy differs
+    /// from an applied runtime strategy, treating empty `global_selected` and
+    /// empty per-group `selected` as matching any observed runtime pick.
+    pub fn differs_from_applied(&self, applied: &Self) -> bool {
+        let Self {
+            schema,
+            mixed_port,
+            exclude_filter,
+            developer_mode,
+            update_channel,
+            tun,
+            system_extension,
+            lan_capture,
+            system_proxy,
+            mixed_lan,
+            tailscale,
+            mixed_mode,
+            extension_mode,
+            global_selected,
+            launch_at_login,
+            silent_launch,
+            lite_mode,
+            connect_on_launch,
+            routing_profile,
+            unmatched_via,
+            subscriptions,
+            groups,
+            rule_sets,
+            rules,
+        } = self;
+
+        if schema != &applied.schema
+            || mixed_port != &applied.mixed_port
+            || exclude_filter != &applied.exclude_filter
+            || developer_mode != &applied.developer_mode
+            || update_channel != &applied.update_channel
+            || tun != &applied.tun
+            || system_extension != &applied.system_extension
+            || lan_capture != &applied.lan_capture
+            || system_proxy != &applied.system_proxy
+            || mixed_lan != &applied.mixed_lan
+            || tailscale != &applied.tailscale
+            || mixed_mode != &applied.mixed_mode
+            || extension_mode != &applied.extension_mode
+            || (!global_selected.is_empty() && global_selected != &applied.global_selected)
+            || launch_at_login != &applied.launch_at_login
+            || silent_launch != &applied.silent_launch
+            || lite_mode != &applied.lite_mode
+            || connect_on_launch != &applied.connect_on_launch
+            || routing_profile != &applied.routing_profile
+            || unmatched_via != &applied.unmatched_via
+            || subscriptions != &applied.subscriptions
+            || rule_sets != &applied.rule_sets
+            || rules != &applied.rules
+            || groups.len() != applied.groups.len()
+        {
+            return true;
+        }
+
+        groups.iter().zip(&applied.groups).any(|(a, b)| {
+            let Group {
+                id,
+                name,
+                kind,
+                sources,
+                all_nodes,
+                name_contains,
+                name_excludes,
+                include,
+                exclude,
+                selected,
+                filter,
+            } = a;
+            id != &b.id
+                || name != &b.name
+                || kind != &b.kind
+                || sources != &b.sources
+                || all_nodes != &b.all_nodes
+                || name_contains != &b.name_contains
+                || name_excludes != &b.name_excludes
+                || include != &b.include
+                || exclude != &b.exclude
+                || (!selected.is_empty() && selected != &b.selected)
+                || filter != &b.filter
+        })
+    }
+
     /// Empty GLOBAL pick becomes the default group so「全局」is not silently DIRECT.
     pub fn ensure_global_selected(&mut self) -> bool {
         if !self.global_selected.trim().is_empty() {
@@ -2352,5 +2439,27 @@ mod tests {
         }];
         let error = strategy.validate().expect_err("proxy DNS rule must fail");
         assert!(error.to_string().contains("DIRECT"));
+    }
+
+    #[test]
+    fn differs_from_applied_ignores_empty_intent_selections_only() {
+        let mut intent = Strategy::default();
+        let mut applied = intent.clone();
+        applied.global_selected = "Node A".into();
+        applied.groups[0].selected = "Node B".into();
+        assert!(!intent.differs_from_applied(&applied));
+
+        intent.global_selected = "Node C".into();
+        assert!(intent.differs_from_applied(&applied));
+        intent.global_selected = "Node A".into();
+        assert!(!intent.differs_from_applied(&applied));
+
+        intent.groups[0].selected = "Node X".into();
+        assert!(intent.differs_from_applied(&applied));
+        intent.groups[0].selected = "Node B".into();
+        assert!(!intent.differs_from_applied(&applied));
+
+        intent.mixed_port += 1;
+        assert!(intent.differs_from_applied(&applied));
     }
 }

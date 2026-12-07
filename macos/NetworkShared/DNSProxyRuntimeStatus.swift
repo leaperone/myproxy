@@ -231,21 +231,25 @@ public struct DNSProxyRuntimeStatus: Codable, Equatable, Sendable {
         guard updatedAt >= startedAt else {
             throw DNSProxyRuntimeStatusValidationError.updatedBeforeStart
         }
-        for event in [
-            lastBackendAssociationAt,
-            lastQueryForwardedAt,
-            lastResponseDeliveredAt,
-        ].compactMap({ $0 }) where event > updatedAt {
+        if let t = lastBackendAssociationAt, t > updatedAt {
+            throw DNSProxyRuntimeStatusValidationError.eventAfterHeartbeat
+        }
+        if let t = lastQueryForwardedAt, t > updatedAt {
+            throw DNSProxyRuntimeStatusValidationError.eventAfterHeartbeat
+        }
+        if let t = lastResponseDeliveredAt, t > updatedAt {
             throw DNSProxyRuntimeStatusValidationError.eventAfterHeartbeat
         }
         if let lastFailureAt, lastFailureAt > updatedAt {
             throw DNSProxyRuntimeStatusValidationError.eventAfterHeartbeat
         }
-        for event in [
-            lastBackendAssociationAt,
-            lastQueryForwardedAt,
-            lastResponseDeliveredAt,
-        ].compactMap({ $0 }) where event < startedAt {
+        if let t = lastBackendAssociationAt, t < startedAt {
+            throw DNSProxyRuntimeStatusValidationError.eventBeforeStart
+        }
+        if let t = lastQueryForwardedAt, t < startedAt {
+            throw DNSProxyRuntimeStatusValidationError.eventBeforeStart
+        }
+        if let t = lastResponseDeliveredAt, t < startedAt {
             throw DNSProxyRuntimeStatusValidationError.eventBeforeStart
         }
         if let lastFailureAt, lastFailureAt < startedAt {

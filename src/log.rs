@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -67,9 +68,14 @@ struct State {
 }
 
 static LOG: OnceLock<Mutex<State>> = OnceLock::new();
+static DEVELOPER_FLAG: AtomicBool = AtomicBool::new(false);
 
 fn state() -> &'static Mutex<State> {
-    LOG.get_or_init(|| Mutex::new(State::open()))
+    LOG.get_or_init(|| {
+        let st = State::open();
+        DEVELOPER_FLAG.store(st.developer, Ordering::Release);
+        Mutex::new(st)
+    })
 }
 
 fn lock() -> std::sync::MutexGuard<'static, State> {
@@ -148,15 +154,19 @@ pub fn init() {
 }
 
 pub fn env_forced() -> bool {
-    matches!(
-        std::env::var("MYPROXY_DEV").ok().as_deref(),
-        Some("1") | Some("true") | Some("yes")
-    )
+    static FORCED: OnceLock<bool> = OnceLock::new();
+    *FORCED.get_or_init(|| {
+        matches!(
+            std::env::var("MYPROXY_DEV").ok().as_deref(),
+            Some("1") | Some("true") | Some("yes")
+        )
+    })
 }
 
 pub fn set_developer(on: bool) {
     let on = on || env_forced();
     let mut st = lock();
+    DEVELOPER_FLAG.store(on, Ordering::Release);
     if st.developer == on {
         return;
     }
@@ -280,6 +290,9 @@ fn tail_lines(path: &Path, limit: usize) -> std::io::Result<Vec<String>> {
 }
 
 fn tail_within(path: &Path, limit: usize, budget: u64) -> std::io::Result<Vec<String>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
     let take = len.min(budget);
@@ -289,13 +302,41 @@ fn tail_within(path: &Path, limit: usize, budget: u64) -> std::io::Result<Vec<St
     file.seek(SeekFrom::Start(len - take))?;
     // The seek can land inside a character, and the core's log is not ours
     // to trust as UTF-8.
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(take as usize);
     file.read_to_end(&mut bytes)?;
-    let buf = String::from_utf8_lossy(&bytes);
-    let mut lines: Vec<String> = buf.lines().map(str::to_string).collect();
-    if len > take && !lines.is_empty() {
-        lines.remove(0);
+    // When we didn't read from the start of the file, drop the potentially
+    // truncated first line before scanning backwards for the last `limit` lines.
+    let content_start = if len > take {
+        match bytes.iter().position(|&b| b == b'\n') {
+            Some(pos) => pos + 1,
+            None => return Ok(Vec::new()),
+        }
+    } else {
+        0
+    };
+    let slice = &bytes[content_start..];
+    // Trim a single trailing newline (or CRLF) for newline counting so we locate
+    // the exact byte offset of the last `limit` lines without allocating Strings
+    // for the hundreds of earlier lines in the 64 KiB tail window.
+    let mut end = slice.len();
+    if end > 0 && slice[end - 1] == b'\n' {
+        end -= 1;
     }
+    let mut found = 0usize;
+    let mut start = 0usize;
+    let mut i = end;
+    while i > 0 {
+        i -= 1;
+        if slice[i] == b'\n' {
+            found += 1;
+            if found == limit {
+                start = i + 1;
+                break;
+            }
+        }
+    }
+    let buf = String::from_utf8_lossy(&slice[start..]);
+    let mut lines: Vec<String> = buf.lines().map(str::to_string).collect();
     if lines.len() > limit {
         lines.drain(0..lines.len() - limit);
     }
@@ -325,6 +366,13 @@ fn flock_exclusive(_: &File) {}
 fn flock_unlock(_: &File) {}
 
 fn emit(level: Level, target: &str, msg: &str) {
+    // Lock-free fast path for suppressed debug/trace calls.
+    if matches!(level, Level::Debug | Level::Trace)
+        && !DEVELOPER_FLAG.load(Ordering::Acquire)
+        && !env_forced()
+    {
+        return;
+    }
     let mut st = lock();
     let developer = st.developer || env_forced();
     if !level.to_file(developer) && !level.to_stderr(developer) {
@@ -395,6 +443,28 @@ mod tests {
             vec![
                 "00:00:01Z warn b two".to_string(),
                 "00:00:02Z error c three".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn tail_within_drops_partial_first_line_when_truncated() {
+        let dir = std::env::temp_dir().join(format!("myproxy-tail-trunc-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("big.log");
+        let mut content = String::new();
+        for i in 0..100 {
+            content.push_str(&format!("line-{i:03}-padding-text\n"));
+        }
+        std::fs::write(&path, &content).unwrap();
+        let lines = tail_within(&path, 3, 120).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            lines,
+            vec![
+                "line-097-padding-text".to_string(),
+                "line-098-padding-text".to_string(),
+                "line-099-padding-text".to_string(),
             ]
         );
     }

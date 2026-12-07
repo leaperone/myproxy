@@ -116,7 +116,7 @@ final class UDPFlowSession: @unchecked Sendable {
     }
 
     private struct PendingResponse: Sendable {
-        let id = UUID()
+        let id: UInt64
         let conversationIdentifier: UUID
         let datagram: UDPFlowDatagram
     }
@@ -147,6 +147,7 @@ final class UDPFlowSession: @unchecked Sendable {
         maximumBytes: Limits.maximumQueuedResponseBytes
     )
     private var pendingResponses: ArraySlice<PendingResponse?> = []
+    private var nextResponseID: UInt64 = 1
     private var readInFlight = false
     private var writeInFlight = false
     private var opened = false
@@ -184,7 +185,7 @@ final class UDPFlowSession: @unchecked Sendable {
         self.acquireConversationAdmission = acquireConversationAdmission
         self.releaseConversationAdmission = releaseConversationAdmission
         self.completion = completion
-        queue = DispatchQueue(label: "local.harry.myproxy.udp-session.\(id.uuidString)")
+        queue = LoopbackRelayQueuePool.shared.nextQueue()
     }
 
     func start() {
@@ -499,8 +500,11 @@ final class UDPFlowSession: @unchecked Sendable {
             guard let self else { return }
             self.queue.async {
                 guard let record = self.record(forConversation: identifier) else { return }
+                let responseID = self.nextResponseID
+                self.nextResponseID &+= 1
                 self.enqueueResponse(
                     PendingResponse(
+                        id: responseID,
                         conversationIdentifier: identifier,
                         // A hostname may be used upstream so Mihomo can apply
                         // domain rules, but the app must still observe replies
@@ -551,6 +555,9 @@ final class UDPFlowSession: @unchecked Sendable {
                 }
                 record.pendingPayloads[record.pendingPayloads.startIndex] = nil
                 record.pendingPayloads.removeFirst()
+                if record.pendingPayloads.isEmpty {
+                    record.pendingPayloads.removeAll(keepingCapacity: true)
+                }
                 self.outboundBudget.release(bytes: payload.count)
                 self.resetIdleTimeout(for: record)
                 self.drain(record)
@@ -573,34 +580,65 @@ final class UDPFlowSession: @unchecked Sendable {
     }
 
     private func writeNextResponseIfNeeded() {
-        guard !finished,
-              !writeInFlight,
-              let response = pendingResponses.first ?? nil else { return }
+        guard !finished, !writeInFlight else { return }
+        var batch: [PendingResponse] = []
+        batch.reserveCapacity(min(pendingResponses.count, 16))
+        for item in pendingResponses {
+            guard let response = item else { continue }
+            batch.append(response)
+            if batch.count >= 16 { break }
+        }
+        guard !batch.isEmpty else {
+            if pendingResponses.isEmpty {
+                pendingResponses.removeAll(keepingCapacity: true)
+            }
+            return
+        }
         writeInFlight = true
-        UDPAppProxyFlowCompatibility.write(response.datagram, to: flow) { [weak self] error in
+        let writtenBatch = batch
+        let datagrams = writtenBatch.map(\.datagram)
+        let batchIDs = writtenBatch.map(\.id)
+        UDPAppProxyFlowCompatibility.writeBatch(datagrams, to: flow) { [weak self] error in
             guard let self else { return }
             self.queue.async {
                 guard !self.finished else { return }
                 self.writeInFlight = false
-                guard let pending = self.pendingResponses.first ?? nil,
-                      pending.id == response.id else {
+                if let error {
+                    // Only fail the flow if at least one response in this batch
+                    // is still pending (i.e. its conversation wasn't removed).
+                    let anyStillPending = batchIDs.contains { id in
+                        self.pendingResponses.contains { $0?.id == id }
+                    }
+                    if anyStillPending {
+                        self.finish(error: UDPFlowSessionError.flowWriteFailed(
+                            error.localizedDescription
+                        ))
+                        return
+                    }
                     self.writeNextResponseIfNeeded()
                     return
                 }
-                if let error {
-                    self.finish(error: UDPFlowSessionError.flowWriteFailed(
-                        error.localizedDescription
-                    ))
-                    return
+                var deliveredConversations: Set<UUID> = []
+                for response in writtenBatch {
+                    if let head = self.pendingResponses.first ?? nil, head.id == response.id {
+                        self.pendingResponses[self.pendingResponses.startIndex] = nil
+                        self.pendingResponses.removeFirst()
+                        self.responseBudget.release(bytes: response.datagram.payload.count)
+                        if let record = self.record(forConversation: response.conversationIdentifier),
+                           let conversation = record.conversation {
+                            conversation.responseDelivered(bytes: response.datagram.payload.count)
+                            self.resetIdleTimeout(for: record)
+                            deliveredConversations.insert(response.conversationIdentifier)
+                        }
+                    }
                 }
-                self.pendingResponses[self.pendingResponses.startIndex] = nil
-                self.pendingResponses.removeFirst()
-                self.responseBudget.release(bytes: response.datagram.payload.count)
-                if let record = self.record(forConversation: response.conversationIdentifier),
-                   let conversation = record.conversation {
-                    conversation.responseDelivered(bytes: response.datagram.payload.count)
-                    self.resetIdleTimeout(for: record)
-                    conversation.resumeReceiving()
+                if self.pendingResponses.isEmpty {
+                    self.pendingResponses.removeAll(keepingCapacity: true)
+                }
+                for conversationID in deliveredConversations {
+                    if let record = self.record(forConversation: conversationID) {
+                        record.conversation?.resumeReceiving()
+                    }
                 }
                 self.writeNextResponseIfNeeded()
             }
@@ -1191,6 +1229,20 @@ private final class MihomoUDPConversation: UDPConversation, @unchecked Sendable 
         )
     }
 
+    private static let udpAssociateRequestData: Data = {
+        let unspecified = SOCKS5Endpoint(
+            address: SOCKS5Address(ipAddress: try! IPAddress("0.0.0.0")),
+            port: 0
+        )
+        let request = try! SOCKS5CommandRequest(
+            command: .udpAssociate,
+            endpoint: unspecified
+        )
+        return try! SOCKS5Codec.encodeCommandRequest(request)
+    }()
+
+    private var preencodedUDPHeader: Data?
+
     func send(
         _ payload: Data,
         completion: @escaping @Sendable (Error?) -> Void
@@ -1200,10 +1252,21 @@ private final class MihomoUDPConversation: UDPConversation, @unchecked Sendable 
             return
         }
         do {
-            let wire = try SOCKS5Codec.encodeUDPDatagram(
-                SOCKS5UDPDatagram(destination: endpoint, payload: payload)
-            )
-            udpConnection.send(wire) { [weak self] error in
+            let header: Data
+            if let existing = preencodedUDPHeader {
+                header = existing
+            } else {
+                let encoded = try SOCKS5Codec.encodeUDPHeader(destination: endpoint)
+                preencodedUDPHeader = encoded
+                header = encoded
+            }
+            guard header.count + payload.count <= SOCKS5Limits.maximumUDPDatagramBytes else {
+                throw SOCKS5CodecError.inputTooLarge(
+                    limit: SOCKS5Limits.maximumUDPDatagramBytes,
+                    actual: header.count + payload.count
+                )
+            }
+            udpConnection.send(header: header, payload: payload) { [weak self] error in
                 guard let self else { return }
                 if let error {
                     let failure = UDPFlowSessionError.mihomoRelayFailed(
@@ -1312,15 +1375,7 @@ private final class MihomoUDPConversation: UDPConversation, @unchecked Sendable 
 
     private func sendAssociateRequest() {
         do {
-            let unspecified = SOCKS5Endpoint(
-                address: SOCKS5Address(ipAddress: try IPAddress("0.0.0.0")),
-                port: 0
-            )
-            let request = try SOCKS5CommandRequest(
-                command: .udpAssociate,
-                endpoint: unspecified
-            )
-            try sendControl(SOCKS5Codec.encodeCommandRequest(request)) { [weak self] in
+            try sendControl(Self.udpAssociateRequestData) { [weak self] in
                 self?.receiveAssociateResponse()
             }
         } catch {

@@ -123,7 +123,16 @@ fn try_compile_root(
     root.insert("bind-address".into(), "127.0.0.1".into());
     root.insert("mode".into(), "rule".into());
     root.insert("log-level".into(), "info".into());
-    root.insert("find-process-mode".into(), "always".into());
+    // Under System Extension, Mihomo's loopback connections belong to the
+    // provider process and the real app identity comes from the NE overlay.
+    // Using `strict` avoids kernel-wide `sysctl` PCB-table dumps on every SE
+    // connection while still resolving processes on demand for Mixed/TUN rules.
+    let find_process_mode = if strategy.system_extension {
+        "strict"
+    } else {
+        "always"
+    };
+    root.insert("find-process-mode".into(), find_process_mode.into());
     root.insert("ipv6".into(), true.into());
     root.insert(
         "external-controller".into(),
@@ -151,15 +160,16 @@ fn try_compile_root(
     }
     root.insert("proxies".into(), serde_yaml::Value::Sequence(proxies));
 
-    let mut groups = Vec::new();
+    let known_nodes = catalog::known_node_names(catalog);
+    let mut groups = Vec::with_capacity(strategy.groups.len());
     for group in &strategy.groups {
-        for pin in catalog::missing_pins(group, catalog) {
+        for pin in catalog::missing_pins_with_known(group, &known_nodes) {
             log::warn(
                 "catalog",
                 format!("group {} skip missing pin {}", group.name, pin),
             );
         }
-        let mut members = catalog::resolve_group_members(group, catalog);
+        let mut members = catalog::resolve_group_members_with_known(group, catalog, &known_nodes);
         if members.is_empty() {
             log::warn(
                 "compile",
@@ -186,9 +196,12 @@ fn try_compile_root(
     root.insert("proxy-groups".into(), serde_yaml::Value::Sequence(groups));
     insert_rule_providers(&mut root, strategy);
 
+    let se_inlet_names = strategy
+        .system_extension
+        .then(|| network_extension_inlet_names(request));
     let mut rules = Vec::new();
     if strategy.tailscale {
-        append_tailnet_rules(&mut rules);
+        append_tailnet_rules(&mut rules, se_inlet_names.as_deref());
     }
     append_default_direct_rules(&mut rules);
     rules.extend(
@@ -198,19 +211,19 @@ fn try_compile_root(
     );
     append_gfw_inlet_rules(&mut rules, strategy, request);
     for set in &strategy.rule_sets {
+        let target = via_target(&set.via, strategy);
+        let is_gfw = gfw::gfw_group(&set.via).is_some();
         for matcher in &set.matchers {
             let Some(condition) = matcher_condition(matcher) else {
                 continue;
             };
             let routed = wrap_gfw_condition(&condition, &set.via, matcher.kind.as_str());
-            let target = via_target(&set.via, strategy);
             let se_app = matcher.kind == "app" && strategy.system_extension;
-            let inlet_names = se_app.then(|| network_extension_inlet_names(request));
             if se_app {
                 // A forwarded SE flow belongs to the provider process.
                 // Keep process rules for Mixed/TUN without matching that
                 // forwarding identity a second time on the private inlet.
-                let names = inlet_names.as_deref().expect("se inlet names");
+                let names = se_inlet_names.as_deref().expect("se inlet names");
                 rules.push(format!(
                     "AND,((NOT,((IN-NAME,{names}))),({routed})),{target}"
                 ));
@@ -222,8 +235,9 @@ fn try_compile_root(
             // gfw:<group> is hit → group, miss → DIRECT. Process GFW
             // inlets already MATCH DIRECT; dest/Mixed process rules need
             // the same rest line so later MATCH/group cannot steal a miss.
-            if gfw::gfw_group(&set.via).is_some() && matcher.kind != "cidr" {
-                if let Some(names) = inlet_names.as_deref() {
+            if is_gfw && matcher.kind != "cidr" {
+                if se_app {
+                    let names = se_inlet_names.as_deref().expect("se inlet names");
                     rules.push(format!(
                         "AND,((NOT,((IN-NAME,{names}))),({condition})),DIRECT"
                     ));
@@ -269,10 +283,19 @@ fn tailscale_proxy(mixed_port: u16) -> serde_yaml::Value {
 /// Tailnet rules precede the local DIRECT bypasses (`fd7a:115c:a1e0::/48` is
 /// inside `fc00::/7`) and every user rule, including a user's own Tailscale
 /// DIRECT rule left from the official client.
-fn append_tailnet_rules(rules: &mut Vec<String>) {
+fn append_tailnet_rules(rules: &mut Vec<String>, se_inlet_names: Option<&str>) {
     use crate::tailscale::{MAGICDNS_SUFFIX, PROXY_NAME, TAILNET_IPV4, TAILNET_IPV6};
     // Under TUN the node's own WireGuard and control traffic would loop back into it.
-    rules.push("PROCESS-NAME,tailscaled,DIRECT".into());
+    // Under System Extension, `tailscaled` is already bypassed as a trusted component;
+    // guarding this rule with `NOT(IN-NAME)` lets `find-process-mode: strict` short-circuit
+    // without calling `sysctl` PCB-table lookups on every SE connection.
+    if let Some(names) = se_inlet_names {
+        rules.push(format!(
+            "AND,((NOT,((IN-NAME,{names}))),(PROCESS-NAME,tailscaled)),DIRECT"
+        ));
+    } else {
+        rules.push("PROCESS-NAME,tailscaled,DIRECT".into());
+    }
     rules.push(format!("IP-CIDR,{TAILNET_IPV4},{PROXY_NAME},no-resolve"));
     rules.push(format!("IP-CIDR6,{TAILNET_IPV6},{PROXY_NAME},no-resolve"));
     rules.push(format!("DOMAIN-SUFFIX,{MAGICDNS_SUFFIX},{PROXY_NAME}"));
@@ -1530,16 +1553,34 @@ mod tests {
             },
         );
         let root = compiled(&strategy);
-        let rules = rule_strings(&root);
         assert_eq!(
-            rules[..4],
+            root.get("find-process-mode").and_then(serde_yaml::Value::as_str),
+            Some("strict")
+        );
+        let rules = rule_strings(&root);
+        assert!(
+            rules[0].starts_with("AND,((NOT,((IN-NAME,")
+                && rules[0].ends_with("))),(PROCESS-NAME,tailscaled)),DIRECT"),
+            "unexpected SE tailscaled rule: {}",
+            rules[0]
+        );
+        assert_eq!(
+            rules[1..4],
             [
-                "PROCESS-NAME,tailscaled,DIRECT",
                 "IP-CIDR,100.64.0.0/10,myproxy-tailscale,no-resolve",
                 "IP-CIDR6,fd7a:115c:a1e0::/48,myproxy-tailscale,no-resolve",
                 "DOMAIN-SUFFIX,ts.net,myproxy-tailscale",
             ]
         );
+
+        let mut non_se = strategy.clone();
+        non_se.system_extension = false;
+        let non_se_root = compiled(&non_se);
+        assert_eq!(
+            non_se_root.get("find-process-mode").and_then(serde_yaml::Value::as_str),
+            Some("always")
+        );
+        assert_eq!(rule_strings(&non_se_root)[0], "PROCESS-NAME,tailscaled,DIRECT");
         let position = |rule: &str| rules.iter().position(|item| *item == rule).expect(rule);
         assert!(position("IP-CIDR6,fc00::/7,DIRECT,no-resolve") > 3);
         assert!(position("IP-CIDR,100.64.0.0/10,DIRECT,no-resolve") > 3);

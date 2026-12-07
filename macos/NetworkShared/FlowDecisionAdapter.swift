@@ -268,7 +268,7 @@ public struct FlowContextBuilder: Sendable {
         let normalizedHostname = suppliedHostname?.isEmpty == false
             ? suppliedHostname
             : nil
-        if let address = try? IPAddress(host) {
+        if let address = IPAddress.parse(host) {
             return try FlowDestination(
                 hostname: normalizedHostname,
                 ipAddress: address,
@@ -313,6 +313,10 @@ public struct PreparedCaptureConfiguration: Sendable {
     }
 
     var containsCompiledRuleEngine: Bool { ruleEngine != nil }
+
+    public var hasEnabledUnconstrainedDirectRule: Bool {
+        ruleEngine?.hasEnabledUnconstrainedDirectRule ?? false
+    }
 }
 
 public struct CaptureConfigurationSnapshotLoader: Sendable {
@@ -347,7 +351,6 @@ public struct CaptureConfigurationSnapshotLoader: Sendable {
                 decoder.dateDecodingStrategy = .iso8601
                 snapshot = try decoder.decode(CaptureConfigurationSnapshot.self, from: data)
             }
-            try snapshot.validate()
             guard snapshot.rules.count <= Self.maximumRuleCount else {
                 return .failOpen(.tooManyRules(
                     actual: snapshot.rules.count,

@@ -1021,8 +1021,9 @@ private struct HostActivityProcessBatch: Encodable, Sendable {
     let entries: [Entry]
     let nextCursor: UInt64
     let hasMore: Bool
+    let ok: Bool
 
-    init(_ batch: AppRoutingActivityBatch?) {
+    init(_ batch: AppRoutingActivityBatch?, ok: Bool = true) {
         let joinable: Set<AppRoutingRelayState> = [
             .connecting, .ready, .relaying, .completed
         ]
@@ -1045,6 +1046,7 @@ private struct HostActivityProcessBatch: Encodable, Sendable {
         self.entries = entries
         self.nextCursor = batch?.nextCursor ?? 0
         self.hasMore = batch?.hasMore ?? false
+        self.ok = ok && batch != nil
     }
 
     /// One flow for a diagnostics report.
@@ -1071,12 +1073,29 @@ private struct HostActivityProcessBatch: Encodable, Sendable {
 
     private static func processLabel(_ source: AppRoutingActivitySource) -> String {
         if let path = source.executablePath {
-            let name = URL(fileURLWithPath: path).lastPathComponent
+            let name = Self.lastPathComponent(path)
             if !name.isEmpty { return name }
         }
         if let bundle = source.bundleIdentifier, !bundle.isEmpty { return bundle }
         if let signing = source.signingIdentifier, !signing.isEmpty { return signing }
         return "—"
+    }
+
+    private static func lastPathComponent(_ path: String) -> String {
+        let utf8 = path.utf8
+        var end = utf8.endIndex
+        while end > utf8.startIndex {
+            let prev = utf8.index(before: end)
+            if utf8[prev] == 0x2F { end = prev } else { break }
+        }
+        if end == utf8.startIndex { return path.isEmpty ? "" : "/" }
+        var start = end
+        while start > utf8.startIndex {
+            let prev = utf8.index(before: start)
+            if utf8[prev] == 0x2F { break }
+            start = prev
+        }
+        return String(path[start ..< end])
     }
 
     private static func matcherLabel(
@@ -1130,7 +1149,7 @@ public func myproxy_ne_activity_batch(
                 limit: max(1, min(Int(limit), 500))
             ))
         } catch {
-            boxed.store(HostActivityProcessBatch(nil))
+            boxed.store(HostActivityProcessBatch(nil, ok: false))
         }
         semaphore.signal()
     }
@@ -1142,7 +1161,7 @@ public func myproxy_ne_activity_batch(
           let batch = value,
           let data = try? JSONEncoder().encode(batch),
           let json = String(data: data, encoding: .utf8) else {
-        return duplicateString("{\"entries\":[],\"nextCursor\":0,\"hasMore\":false}")
+        return duplicateString("{\"entries\":[],\"nextCursor\":0,\"hasMore\":false,\"ok\":false}")
     }
     return duplicateString(json)
 }

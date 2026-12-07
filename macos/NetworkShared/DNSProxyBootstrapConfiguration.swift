@@ -244,6 +244,10 @@ public enum DNSQueryScope: Hashable, Sendable {
     case native
 
     public init(name: String) {
+        if let asciiScope = Self.classifyASCII(name) {
+            self = asciiScope
+            return
+        }
         let normalized = name
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
@@ -259,21 +263,169 @@ public enum DNSQueryScope: Hashable, Sendable {
         self = isLocal ? .local : .remote
     }
 
+    private static func classifyASCII(_ name: String) -> DNSQueryScope? {
+        let utf8 = name.utf8
+        // Fall back to Foundation path if any non-ASCII byte is present.
+        for b in utf8 where b >= 0x80 {
+            return nil
+        }
+        var start = utf8.startIndex
+        var end = utf8.endIndex
+        while start < end && isASCIIWhitespace(utf8[start]) {
+            utf8.formIndex(after: &start)
+        }
+        while end > start {
+            let prev = utf8.index(before: end)
+            if isASCIIWhitespace(utf8[prev]) {
+                end = prev
+            } else {
+                break
+            }
+        }
+        while start < end && utf8[start] == 0x2E { // '.'
+            utf8.formIndex(after: &start)
+        }
+        while end > start {
+            let prev = utf8.index(before: end)
+            if utf8[prev] == 0x2E {
+                end = prev
+            } else {
+                break
+            }
+        }
+        let slice = utf8[start ..< end]
+        var hasDot = false
+        for b in slice {
+            if b == 0x2E {
+                hasDot = true
+                break
+            }
+        }
+        if !hasDot {
+            return .local
+        }
+        let isLocal = equalsLowerASCII(slice, "localdomain")
+            || hasLowerASCIISuffix(slice, ".local")
+            || hasLowerASCIISuffix(slice, ".lan")
+            || hasLowerASCIISuffix(slice, ".localdomain")
+            || hasLowerASCIISuffix(slice, ".home.arpa")
+            || hasLowerASCIISuffix(slice, ".in-addr.arpa")
+            || hasLowerASCIISuffix(slice, ".ip6.arpa")
+        return isLocal ? .local : .remote
+    }
+
+    @inline(__always)
+    private static func isASCIIWhitespace(_ b: UInt8) -> Bool {
+        b == 0x20 || (b >= 0x09 && b <= 0x0D)
+    }
+
+    @inline(__always)
+    private static func lowerASCII(_ b: UInt8) -> UInt8 {
+        (b >= 0x41 && b <= 0x5A) ? (b &+ 32) : b
+    }
+
+    private static func equalsLowerASCII(_ slice: Substring.UTF8View, _ literal: StaticString) -> Bool {
+        let count = literal.utf8CodeUnitCount
+        guard slice.count == count else { return false }
+        return literal.withUTF8Buffer { lit in
+            var idx = slice.startIndex
+            for i in 0 ..< count {
+                if lowerASCII(slice[idx]) != lit[i] { return false }
+                slice.formIndex(after: &idx)
+            }
+            return true
+        }
+    }
+
+    private static func hasLowerASCIISuffix(_ slice: Substring.UTF8View, _ suffix: StaticString) -> Bool {
+        let suffixCount = suffix.utf8CodeUnitCount
+        guard slice.count >= suffixCount else { return false }
+        return suffix.withUTF8Buffer { suf in
+            var idx = slice.endIndex
+            for i in stride(from: suffixCount - 1, through: 0, by: -1) {
+                slice.formIndex(before: &idx)
+                if lowerASCII(slice[idx]) != suf[i] { return false }
+            }
+            return true
+        }
+    }
+
     /// First question name of a DNS message; `nil` when the payload is not a
     /// parseable query.
     public static func questionName(in message: Data) -> String? {
-        let bytes = [UInt8](message)
-        guard bytes.count > 12, bytes[4] != 0 || bytes[5] != 0 else { return nil }
-        var labels: [String] = []
-        var index = 12
-        while index < bytes.count {
-            let length = Int(bytes[index])
-            if length == 0 { return labels.joined(separator: ".") }
-            guard length < 64, index + 1 + length <= bytes.count else { return nil }
-            labels.append(String(decoding: bytes[(index + 1)...(index + length)], as: UTF8.self))
-            index += 1 + length
+        message.withUnsafeBytes { raw in
+            let count = raw.count
+            guard count > 12, raw[4] != 0 || raw[5] != 0 else { return nil }
+            var index = 12
+            var totalBytes = 0
+            var labelCount = 0
+            var isASCII = true
+            while index < count {
+                let length = Int(raw[index])
+                if length == 0 {
+                    guard labelCount > 0 else { return "" }
+                    totalBytes += labelCount - 1
+                    if isASCII {
+                        return String(unsafeUninitializedCapacity: totalBytes) { dest in
+                            var writePos = 0
+                            var scan = 12
+                            var first = true
+                            while true {
+                                let len = Int(raw[scan])
+                                if len == 0 { break }
+                                if !first {
+                                    dest[writePos] = 0x2E // '.'
+                                    writePos += 1
+                                }
+                                first = false
+                                let srcStart = scan + 1
+                                for k in 0 ..< len {
+                                    dest[writePos + k] = raw[srcStart + k]
+                                }
+                                writePos += len
+                                scan += 1 + len
+                            }
+                            return writePos
+                        }
+                    } else {
+                        return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: totalBytes) { dest in
+                            var writePos = 0
+                            var scan = 12
+                            var first = true
+                            while true {
+                                let len = Int(raw[scan])
+                                if len == 0 { break }
+                                if !first {
+                                    dest[writePos] = 0x2E // '.'
+                                    writePos += 1
+                                }
+                                first = false
+                                let srcStart = scan + 1
+                                for k in 0 ..< len {
+                                    dest[writePos + k] = raw[srcStart + k]
+                                }
+                                writePos += len
+                                scan += 1 + len
+                            }
+                            return String(decoding: dest[0 ..< writePos], as: UTF8.self)
+                        }
+                    }
+                }
+                guard length < 64, index + 1 + length <= count else { return nil }
+                if isASCII {
+                    for k in 0 ..< length {
+                        if raw[index + 1 + k] >= 0x80 {
+                            isASCII = false
+                            break
+                        }
+                    }
+                }
+                totalBytes += length
+                labelCount += 1
+                index += 1 + length
+            }
+            return nil
         }
-        return nil
     }
 }
 

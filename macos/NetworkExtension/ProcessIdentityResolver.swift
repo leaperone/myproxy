@@ -79,26 +79,27 @@ public struct ProcessIdentityResolver: Sendable {
     }
 
     private func executablePath(for auditToken: inout audit_token_t) throws -> String {
-        var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
-        let byteCount = buffer.withUnsafeMutableBufferPointer { pointer in
-            proc_pidpath_audittoken(&auditToken, pointer.baseAddress, UInt32(pointer.count))
-        }
-        let capturedErrno = errno
-        guard byteCount > 0 else {
-            switch capturedErrno {
-            case ESRCH:
-                throw ProcessIdentityResolutionFailure.processNoLongerExists
-            case EPERM, EACCES:
-                throw ProcessIdentityResolutionFailure.executablePathPermissionDenied(errno: capturedErrno)
-            default:
-                throw ProcessIdentityResolutionFailure.executablePathUnavailable(errno: capturedErrno)
+        let capacity = 4 * Int(MAXPATHLEN)
+        let path: String = try withUnsafeTemporaryAllocation(of: CChar.self, capacity: capacity) { buffer in
+            guard let base = buffer.baseAddress else {
+                throw ProcessIdentityResolutionFailure.emptyExecutablePath
             }
+            let byteCount = proc_pidpath_audittoken(&auditToken, base, UInt32(capacity))
+            let capturedErrno = errno
+            guard byteCount > 0 else {
+                switch capturedErrno {
+                case ESRCH:
+                    throw ProcessIdentityResolutionFailure.processNoLongerExists
+                case EPERM, EACCES:
+                    throw ProcessIdentityResolutionFailure.executablePathPermissionDenied(errno: capturedErrno)
+                default:
+                    throw ProcessIdentityResolutionFailure.executablePathUnavailable(errno: capturedErrno)
+                }
+            }
+            let clamped = min(Int(byteCount), capacity - 1)
+            base[clamped] = 0
+            return String(cString: base)
         }
-
-        let bytes = buffer.prefix(min(Int(byteCount), buffer.count))
-            .prefix { $0 != 0 }
-            .map { UInt8(bitPattern: $0) }
-        let path = String(decoding: bytes, as: UTF8.self)
         guard !path.isEmpty else {
             throw ProcessIdentityResolutionFailure.emptyExecutablePath
         }
@@ -208,9 +209,16 @@ final class ProcessIdentityResolutionCache: @unchecked Sendable {
     // can recover without turning the cache into a trust decision.
     private static let failureCacheTTLNanoseconds: UInt64 = 2_000_000_000
 
+    private struct IdentityEntry {
+        let identity: ResolvedProcessIdentity
+        var previous: SourceAppAuditToken?
+        var next: SourceAppAuditToken?
+    }
+
     private let lock = NSLock()
-    private var identities: [SourceAppAuditToken: ResolvedProcessIdentity] = [:]
-    private var insertionOrder: [SourceAppAuditToken] = []
+    private var identities: [SourceAppAuditToken: IdentityEntry] = [:]
+    private var lruHead: SourceAppAuditToken?
+    private var lruTail: SourceAppAuditToken?
     private struct FailureRecord {
         let resolution: ProcessIdentityResolution
         let expiresAt: UInt64
@@ -228,13 +236,12 @@ final class ProcessIdentityResolutionCache: @unchecked Sendable {
     init(capacity: Int) {
         self.capacity = max(0, capacity)
         identities.reserveCapacity(self.capacity)
-        insertionOrder.reserveCapacity(self.capacity)
-        failures.reserveCapacity(self.capacity)
-        failureOrder.reserveCapacity(self.capacity)
+        failures.reserveCapacity(min(self.capacity, 64))
+        failureOrder.reserveCapacity(min(self.capacity, 64))
     }
 
     func identity(for token: SourceAppAuditToken) -> ResolvedProcessIdentity? {
-        withLock { identities[token] }
+        withLock { identities[token]?.identity }
     }
 
     /// Code-signing inspection is one of the most expensive operations on the
@@ -291,8 +298,9 @@ final class ProcessIdentityResolutionCache: @unchecked Sendable {
         clock: () -> UInt64
     ) -> ProcessIdentityResolution? {
         withLock {
-            if let identity = identities[token] {
-                return .resolved(identity)
+            if let entry = identities[token] {
+                touchIdentityLocked(token)
+                return .resolved(entry.identity)
             }
             if let record = failures[token], record.expiresAt > clock() {
                 return record.resolution
@@ -337,15 +345,52 @@ final class ProcessIdentityResolutionCache: @unchecked Sendable {
         }
     }
 
-    private func insertIdentityLocked(_ identity: ResolvedProcessIdentity) {
-        removeFailureLocked(for: identity.auditToken)
-        guard capacity > 0,
-              identities[identity.auditToken] == nil else { return }
-        while insertionOrder.count >= capacity {
-            identities.removeValue(forKey: insertionOrder.removeFirst())
+    private func touchIdentityLocked(_ token: SourceAppAuditToken) {
+        guard lruTail != token, let entry = identities[token] else { return }
+        if let prev = entry.previous {
+            identities[prev]?.next = entry.next
+        } else {
+            lruHead = entry.next
         }
-        identities[identity.auditToken] = identity
-        insertionOrder.append(identity.auditToken)
+        if let next = entry.next {
+            identities[next]?.previous = entry.previous
+        }
+        let oldTail = lruTail
+        identities[token]?.previous = oldTail
+        identities[token]?.next = nil
+        if let oldTail {
+            identities[oldTail]?.next = token
+        } else {
+            lruHead = token
+        }
+        lruTail = token
+    }
+
+    private func insertIdentityLocked(_ identity: ResolvedProcessIdentity) {
+        let token = identity.auditToken
+        removeFailureLocked(for: token)
+        guard capacity > 0 else { return }
+        if identities[token] != nil {
+            touchIdentityLocked(token)
+            return
+        }
+        while identities.count >= capacity, let oldest = lruHead {
+            let removed = identities.removeValue(forKey: oldest)
+            lruHead = removed?.next
+            if let newHead = lruHead {
+                identities[newHead]?.previous = nil
+            } else {
+                lruTail = nil
+            }
+        }
+        let oldTail = lruTail
+        identities[token] = IdentityEntry(identity: identity, previous: oldTail, next: nil)
+        if let oldTail {
+            identities[oldTail]?.next = token
+        } else {
+            lruHead = token
+        }
+        lruTail = token
     }
 
     private func insertFailureLocked(

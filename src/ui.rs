@@ -1278,6 +1278,8 @@ pub struct AppView {
     pending_port_input: Option<String>,
     appearance: Appearance,
     _appearance_observer: Subscription,
+    _activation_observer: Subscription,
+    external_busy: bool,
     traffic: TrafficSnapshot,
     traffic_up: u64,
     traffic_down: u64,
@@ -1348,22 +1350,40 @@ impl AppView {
 
                 let health_strategy = this
                     .update(cx, |this, _| {
-                        if this.is_busy() {
-                            None
-                        } else {
-                            Some((this.supervisor.clone(), this.live_revision))
-                        }
+                        let local_busy = this.busy || Supervisor::local_operation_in_progress();
+                        Some((this.supervisor.clone(), this.live_revision, local_busy))
                     })
                     .ok()
                     .flatten();
-                if let Some((supervisor, revision)) = health_strategy {
-                    let _health = cx
+                if let Some((supervisor, revision, local_busy)) = health_strategy {
+                    let (ext_busy, op_state, health) = cx
                         .background_executor()
-                        .spawn(async move { supervisor.observe() })
+                        .spawn(async move {
+                            let ext_busy = supervisor.is_busy();
+                            let health = if !local_busy && !ext_busy {
+                                Some(supervisor.observe())
+                            } else {
+                                None
+                            };
+                            let op_state = supervisor.operation_state();
+                            (ext_busy, op_state, health)
+                        })
                         .await;
                     if this
                         .update(cx, |this, cx| {
-                            if !this.is_busy() && this.live_revision == revision && this.apply_health(this.supervisor.last_health()) {
+                            let mut changed =
+                                this.external_busy != ext_busy || this.operation != op_state;
+                            this.external_busy = ext_busy;
+                            this.operation = op_state;
+                            if let Some(health) = health {
+                                if !this.is_busy()
+                                    && this.live_revision == revision
+                                    && this.apply_health(health)
+                                {
+                                    changed = true;
+                                }
+                            }
+                            if changed {
                                 cx.notify();
                             }
                         })
@@ -1427,6 +1447,30 @@ impl AppView {
                     }
                     None => {}
                 }
+
+                let want_logs = this
+                    .update(cx, |this, _| {
+                        (this.page == Page::Settings
+                            && this.advanced_settings_expanded
+                            && this.window_active)
+                            .then_some(this.log_generation)
+                    })
+                    .ok()
+                    .flatten();
+                let fetched_logs = if let Some(prev_gen) = want_logs {
+                    cx.background_executor()
+                        .spawn(async move {
+                            let stamp = log::stamp();
+                            if stamp != prev_gen {
+                                Some((stamp, log::recent(80)))
+                            } else {
+                                None
+                            }
+                        })
+                        .await
+                } else {
+                    None
+                };
 
                 if this
                     .update(cx, |this, cx| {
@@ -1504,13 +1548,10 @@ impl AppView {
                                 }
                             }
                         }
-                        if this.page == Page::Settings {
-                            let stamp = log::stamp();
-                            if stamp != this.log_generation {
-                                this.log_generation = stamp;
-                                this.log_lines = log::recent(80);
-                                dirty = true;
-                            }
+                        if let Some((stamp, lines)) = fetched_logs {
+                            this.log_generation = stamp;
+                            this.log_lines = lines;
+                            dirty = true;
                         }
                         if dirty {
                             cx.notify();
@@ -1557,6 +1598,23 @@ impl AppView {
         let applied = supervisor
             .applied_strategy()
             .unwrap_or_else(|| strategy.clone());
+        let activation_observer = cx.observe_window_activation(window, |this, window, cx| {
+            let active = window.is_window_active();
+            if this.window_active == active {
+                return;
+            }
+            this.window_active = active;
+            if active {
+                if this.connected {
+                    this.refresh_live(cx);
+                }
+            } else {
+                this.live_revision = this.live_revision.wrapping_add(1);
+                this.traffic_has_rate = false;
+                this.traffic_prev = None;
+            }
+            cx.notify();
+        });
         let this = Self {
             page: initial_page(),
             expanded_page_help: HashSet::new(),
@@ -1599,6 +1657,8 @@ impl AppView {
             catalog,
             appearance,
             _appearance_observer: appearance_observer,
+            _activation_observer: activation_observer,
+            external_busy: false,
             traffic: TrafficSnapshot::default(),
             traffic_up: 0,
             traffic_down: 0,
@@ -1609,8 +1669,8 @@ impl AppView {
             proxy_error: None,
             delaying: HashSet::new(),
             window_active: true,
-            log_generation: log::stamp(),
-            log_lines: log::recent(80),
+            log_generation: 0,
+            log_lines: Vec::new(),
             file_dialog_pending: false,
             pending_port_input: None,
             pending_filter_input: None,
@@ -1665,7 +1725,7 @@ impl AppView {
     }
 
     fn is_busy(&self) -> bool {
-        self.busy || self.supervisor.is_busy()
+        self.busy || self.external_busy || Supervisor::local_operation_in_progress()
     }
 
     fn show_status(&self) -> bool {
@@ -1673,7 +1733,7 @@ impl AppView {
     }
 
     fn operation_label(&self) -> &str {
-        match self.supervisor.operation_state() {
+        match Supervisor::local_operation_state().unwrap_or(self.operation) {
             OperationState::Connecting => "正在连接…",
             OperationState::Applying => "正在应用…",
             OperationState::Disconnecting => "正在断开…",
@@ -1893,18 +1953,7 @@ impl AppView {
     }
 
     fn is_dirty(&self) -> bool {
-        let mut applied = self.applied.clone();
-        // An empty saved selection lets the core choose its default member.
-        // Only explicit selections must equal the observed runtime selection.
-        if self.strategy.global_selected.is_empty() {
-            applied.global_selected.clear();
-        }
-        for (intent, runtime) in self.strategy.groups.iter().zip(&mut applied.groups) {
-            if intent.selected.is_empty() {
-                runtime.selected.clear();
-            }
-        }
-        self.strategy != applied
+        self.strategy.differs_from_applied(&self.applied)
     }
 
     fn mark_applied(&mut self) {
@@ -2081,7 +2130,37 @@ impl AppView {
         self.strategy.global_selected.trim().to_string()
     }
 
-    fn global_members(&self, cx: &Context<Self>) -> Vec<(String, Option<u32>)> {
+    fn global_member_count(&self, cx: &Context<Self>) -> usize {
+        let query = self.global_query.read(cx).value().trim().to_lowercase();
+        if let Some(live) = self
+            .proxy_groups
+            .iter()
+            .find(|group| group.name == GLOBAL_GROUP)
+        {
+            if query.is_empty() {
+                return live.members.len();
+            }
+            return live
+                .members
+                .iter()
+                .filter(|member| member.name.to_lowercase().contains(&query))
+                .count();
+        }
+        let mut seen = HashSet::new();
+        ["DIRECT", "REJECT"]
+            .into_iter()
+            .chain(self.strategy.groups.iter().map(|group| group.name.as_str()))
+            .chain(self.catalog.nodes.iter().map(|node| node.name.as_str()))
+            .filter(|name| seen.insert(*name))
+            .filter(|name| query.is_empty() || name.to_lowercase().contains(&query))
+            .count()
+    }
+
+    fn global_members(
+        &self,
+        cx: &Context<Self>,
+        delays: &HashMap<&str, Option<u32>>,
+    ) -> Vec<(String, Option<u32>)> {
         let query = self.global_query.read(cx).value().trim().to_lowercase();
         let now = self.global_now();
         let mut names: Vec<String> = if let Some(live) = self
@@ -2124,7 +2203,6 @@ impl AppView {
             };
             rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
         });
-        let delays = self.member_delays();
         names
             .into_iter()
             .map(|name| {
@@ -2231,7 +2309,22 @@ impl AppView {
         match result {
             Ok(snap) => {
                 let rate_changed = self.note_totals(snap.upload_total, snap.download_total);
-                let changed = self.traffic != snap || self.traffic_error.is_some() || rate_changed;
+                let changed = if self.page == Page::Overview {
+                    // Overview displays totals, rate, and domestic-bypass notice,
+                    // not per-connection durations. Avoid full re-renders every
+                    // 1.5s when only `LiveConnection.duration` ticked.
+                    rate_changed
+                        || self.traffic_error.is_some()
+                        || self.traffic.upload_total != snap.upload_total
+                        || self.traffic.download_total != snap.download_total
+                        || self.traffic.connection_count != snap.connection_count
+                        || controller::domestic_candidates(&self.traffic.connections)
+                            != controller::domestic_candidates(&snap.connections)
+                        || controller::unresolved_ip_candidates(&self.traffic.connections)
+                            != controller::unresolved_ip_candidates(&snap.connections)
+                } else {
+                    self.traffic != snap || self.traffic_error.is_some() || rate_changed
+                };
                 self.traffic = snap;
                 self.traffic_error = None;
                 changed
@@ -3294,16 +3387,17 @@ impl Render for AppView {
             crate::onboard::mark_overview_seen();
         }
         let active = window.is_window_active();
-        if active && !self.window_active && self.connected {
-            self.window_active = true;
-            self.refresh_live(cx);
-        } else {
-            if !active && self.window_active {
+        if self.window_active != active {
+            self.window_active = active;
+            if active {
+                if self.connected {
+                    self.refresh_live(cx);
+                }
+            } else {
                 self.live_revision = self.live_revision.wrapping_add(1);
                 self.traffic_has_rate = false;
                 self.traffic_prev = None;
             }
-            self.window_active = active;
         }
         if let Some(value) = self.pending_port_input.take() {
             self.port_input
@@ -4651,33 +4745,35 @@ impl AppView {
                         }),
                 )
             }))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(format!("当前有 {} 个可用节点。", self.catalog.nodes.len())),
-            )
-            .when(self.catalog.filter_excluded_count() > 0, |this| {
-                this.child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(format!(
-                            "已按过滤词隐藏 {} 个节点。",
-                            self.catalog.filter_excluded_count()
-                        )),
-                )
-            })
-            .when(self.catalog.fetch_failure_count() > 0, |this| {
-                this.child(
-                    div()
-                        .text_xs()
-                        .text_color(theme_ext::warning_text(theme))
-                        .child(format!(
-                            "{} 个订阅暂时未刷新成功，请稍后重试。",
-                        self.catalog.fetch_failure_count()
-                    )),
-            )
+            .child({
+                let filter_excluded = self.catalog.filter_excluded_count();
+                let fetch_failures = self.catalog.fetch_failure_count();
+                v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("当前有 {} 个可用节点。", self.catalog.nodes.len())),
+                    )
+                    .when(filter_excluded > 0, |this| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("已按过滤词隐藏 {filter_excluded} 个节点。")),
+                        )
+                    })
+                    .when(fetch_failures > 0, |this| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme_ext::warning_text(theme))
+                                .child(format!(
+                                    "{fetch_failures} 个订阅暂时未刷新成功，请稍后重试。"
+                                )),
+                        )
+                    })
             })
     }
 
@@ -4708,12 +4804,19 @@ impl AppView {
             }))
             .child({
                 let now = self.global_now();
-                let members = self.global_members(cx);
+                let (members, member_count) = if self.global_expanded {
+                    let members = self.global_members(cx, &delays);
+                    let count = members.len();
+                    (members, count)
+                } else {
+                    (Vec::new(), self.global_member_count(cx))
+                };
                 render_global_card(
                     entity.clone(),
                     theme,
                     &now,
                     &members,
+                    member_count,
                     self.delaying.contains(GLOBAL_GROUP),
                     self.connected,
                     self.strategy.uses_global(),
@@ -4768,7 +4871,7 @@ impl AppView {
                 let now = self.group_now(group, member_names.is_empty()).to_string();
                 let members: Vec<(String, Option<u32>)> = member_names
                     .into_iter()
-                    .filter(|name| name.to_lowercase().contains(&query))
+                    .filter(|name| query.is_empty() || name.to_lowercase().contains(&query))
                     .map(|name| {
                         let delay = delays.get(name.as_str()).copied().flatten();
                         (name, delay)
@@ -5118,6 +5221,22 @@ impl AppView {
                                         entity.update(app, |this, cx| {
                                             this.advanced_settings_expanded =
                                                 !this.advanced_settings_expanded;
+                                            if this.advanced_settings_expanded {
+                                                cx.spawn(async move |this, cx| {
+                                                    let (stamp, lines) = cx
+                                                        .background_executor()
+                                                        .spawn(async move {
+                                                            (log::stamp(), log::recent(80))
+                                                        })
+                                                        .await;
+                                                    let _ = this.update(cx, |this, cx| {
+                                                        this.log_generation = stamp;
+                                                        this.log_lines = lines;
+                                                        cx.notify();
+                                                    });
+                                                })
+                                                .detach();
+                                            }
                                             cx.notify();
                                         });
                                     })
@@ -6151,18 +6270,36 @@ impl AppView {
                             .primary()
                             .label("打开登录链接")
                             .on_click(move |_, _, app| {
-                                entity.update(app, |this, cx| {
-                                    this.status =
-                                        match std::process::Command::new("open").arg(&url).status() {
-                                            Ok(status) if status.success() => {
-                                                "已打开 Tailscale 登录链接。".into()
-                                            }
-                                            Ok(_) => "无法打开 Tailscale 登录链接。".into(),
-                                            Err(error) => {
-                                                format!("无法打开 Tailscale 登录链接：{error}。")
-                                            }
-                                        };
-                                    cx.notify();
+                                let url = url.clone();
+                                entity.update(app, |_, cx| {
+                                    cx.spawn(async move |this, cx| {
+                                        let outcome = cx
+                                            .background_executor()
+                                            .spawn(async move {
+                                                match std::process::Command::new("open")
+                                                    .arg(&url)
+                                                    .status()
+                                                {
+                                                    Ok(status) if status.success() => {
+                                                        "已打开 Tailscale 登录链接。".to_string()
+                                                    }
+                                                    Ok(_) => {
+                                                        "无法打开 Tailscale 登录链接。".to_string()
+                                                    }
+                                                    Err(error) => {
+                                                        format!(
+                                                            "无法打开 Tailscale 登录链接：{error}。"
+                                                        )
+                                                    }
+                                                }
+                                            })
+                                            .await;
+                                        let _ = this.update(cx, |this, cx| {
+                                            this.status = outcome;
+                                            cx.notify();
+                                        });
+                                    })
+                                    .detach();
                                 });
                             }),
                     )
@@ -6990,6 +7127,7 @@ fn render_global_card(
     theme: &Theme,
     now: &str,
     members: &[(String, Option<u32>)],
+    member_count: usize,
     delaying: bool,
     connected: bool,
     inbound_global: bool,
@@ -7014,7 +7152,11 @@ fn render_global_card(
     } else {
         format!("当前 {now_label} · 入站模式不是全局，当前成员仅作备用")
     };
-    let shown: Vec<_> = members.iter().take(limit).cloned().collect();
+    let shown: Vec<_> = if expanded {
+        members.iter().take(limit).cloned().collect()
+    } else {
+        Vec::new()
+    };
     let shown_empty = shown.is_empty();
     surface(theme)
         .id("group-card-GLOBAL")
@@ -7088,7 +7230,7 @@ fn render_global_card(
                 div()
                     .text_xs()
                     .text_color(muted_fg)
-                    .child(format!("{} 个成员可选 · 当前出口保持在上方", members.len())),
+                    .child(format!("{member_count} 个成员可选 · 当前出口保持在上方")),
             )
         })
         .when(expanded, |this| {
@@ -7191,7 +7333,7 @@ fn empty_hint_action(theme: &Theme, text: &str, action: impl IntoElement) -> imp
 fn connection_header_row(
     entity: Entity<AppView>,
     theme: &Theme,
-    connections: &[controller::LiveConnection],
+    _connections: &[controller::LiveConnection],
     filters: &ConnectionFilters,
 ) -> impl IntoElement {
     h_flex()
@@ -7207,7 +7349,6 @@ fn connection_header_row(
             Some(px(116.)),
             ConnectionColumn::Process,
             "进程",
-            controller::connection_column_values(connections, filters, ConnectionColumn::Process),
             filters.process.clone(),
         ))
         .child(connection_filter_header(
@@ -7217,11 +7358,6 @@ fn connection_header_row(
             None,
             ConnectionColumn::Destination,
             "目标",
-            controller::connection_column_values(
-                connections,
-                filters,
-                ConnectionColumn::Destination,
-            ),
             filters.destination.clone(),
         ))
         .child(connection_filter_header(
@@ -7231,7 +7367,6 @@ fn connection_header_row(
             Some(px(64.)),
             ConnectionColumn::Network,
             "网络",
-            controller::connection_column_values(connections, filters, ConnectionColumn::Network),
             filters.network.clone(),
         ))
         .child(connection_filter_header(
@@ -7241,7 +7376,6 @@ fn connection_header_row(
             Some(px(144.)),
             ConnectionColumn::Chain,
             "走向",
-            controller::connection_column_values(connections, filters, ConnectionColumn::Chain),
             filters.chain.clone(),
         ))
 }
@@ -7253,14 +7387,8 @@ fn connection_filter_header(
     width: Option<Pixels>,
     column: ConnectionColumn,
     title: &'static str,
-    mut values: Vec<String>,
     current: Option<String>,
 ) -> impl IntoElement {
-    if let Some(current) = &current {
-        if !values.iter().any(|value| value == current) {
-            values.insert(0, current.clone());
-        }
-    }
     let active = current.is_some();
     let color = if active {
         theme.primary
@@ -7276,7 +7404,20 @@ fn connection_filter_header(
         .dropdown_menu({
             let entity = entity.clone();
             let current = current.clone();
-            move |menu, _, _| {
+            move |menu, _, cx| {
+                let mut values = {
+                    let view = entity.read(cx);
+                    controller::connection_column_values(
+                        &view.traffic.connections,
+                        &view.connection_filters,
+                        column,
+                    )
+                };
+                if let Some(current) = &current {
+                    if !values.iter().any(|value| value == current) {
+                        values.insert(0, current.clone());
+                    }
+                }
                 let mut menu = menu.scrollable(true).min_w(px(168.));
                 let clear_entity = entity.clone();
                 menu = menu.item(

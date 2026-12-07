@@ -6,6 +6,9 @@ struct ProviderSOCKSConfiguration: Equatable, Sendable {
     let host: String
     let port: UInt16
     let credentials: SOCKS5UsernamePasswordCredentials?
+    let loopbackAddress: MyproxyNetworkShared.IPAddress
+    let greetingData: Data
+    let authRequestData: Data?
 
     init?(providerConfiguration: [String: Any]?) {
         guard let providerConfiguration,
@@ -44,6 +47,10 @@ struct ProviderSOCKSConfiguration: Equatable, Sendable {
         self.host = host
         self.port = port
         self.credentials = credentials
+        loopbackAddress = try! MyproxyNetworkShared.IPAddress(host)
+        let negotiator = SOCKS5ClientAuthenticationNegotiator(credentials: credentials)
+        greetingData = try! negotiator.greeting()
+        authRequestData = credentials.map { SOCKS5Codec.encodeUsernamePasswordRequest(credentials: $0) }
     }
 
     init?(routeEndpoint: MihomoRouteProxyEndpoint) {
@@ -66,6 +73,10 @@ struct ProviderSOCKSConfiguration: Equatable, Sendable {
         host = routeEndpoint.host
         port = routeEndpoint.port
         self.credentials = credentials
+        loopbackAddress = try! MyproxyNetworkShared.IPAddress(routeEndpoint.host)
+        let negotiator = SOCKS5ClientAuthenticationNegotiator(credentials: credentials)
+        greetingData = try! negotiator.greeting()
+        authRequestData = credentials.map { SOCKS5Codec.encodeUsernamePasswordRequest(credentials: $0) }
     }
 
     static func routeCatalog(
@@ -124,11 +135,6 @@ struct ProviderSOCKSConfiguration: Equatable, Sendable {
         }
     }
 
-    var loopbackAddress: MyproxyNetworkShared.IPAddress {
-        // `host` is validated as "127.0.0.1" or "::1" by every initializer.
-        try! MyproxyNetworkShared.IPAddress(host)
-    }
-
     var networkHost: NWEndpoint.Host { NWEndpoint.Host(host) }
 
     var networkPort: NWEndpoint.Port {
@@ -182,7 +188,7 @@ struct ProviderSOCKSConfiguration: Equatable, Sendable {
             host.removeFirst()
             host.removeLast()
         }
-        if let address = try? IPAddress(host) {
+        if let address = IPAddress.parse(host) {
             return SOCKS5Address(ipAddress: address)
         }
         return try SOCKS5Address(domain: host)

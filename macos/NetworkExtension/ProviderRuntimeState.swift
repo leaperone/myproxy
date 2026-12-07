@@ -123,6 +123,10 @@ final class ProviderRuntimeState: @unchecked Sendable {
         }
     }
 
+    func currentRevision() -> UInt64 {
+        withLock { storage.revision }
+    }
+
     func snapshot(message: String? = nil) -> ProviderControlResponse {
         withLock {
             response(accepted: true, message: message)
