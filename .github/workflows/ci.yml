@@ -3,11 +3,26 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "!.agents/skills/agent/SKILL.md"
+      - "docs/**"
+      - ".planning/**"
   pull_request:
+    paths-ignore:
+      - "**.md"
+      - "!.agents/skills/agent/SKILL.md"
+      - "docs/**"
+      - ".planning/**"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   build:
     runs-on: macos-15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Check library module cycles
@@ -16,6 +31,8 @@ jobs:
         run: node scripts/test-browser-routing.mjs
       - name: Select repository Rust toolchain
         run: rustup show active-toolchain
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
       - name: Fetch bundled mihomo
         run: scripts/fetch-mihomo.sh
       - name: Set up Go for the bundled Tailscale node
