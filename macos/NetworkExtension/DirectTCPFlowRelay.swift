@@ -54,6 +54,7 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
     private let activityReporter: AppRoutingRelayActivityReporter
 
     private var connection: NWConnection?
+    private var loopbackSocket: LoopbackTCPSocket?
     private var connectionTimeout: DispatchWorkItem?
     private lazy var idleTimer = RelayIdleTimer(
         queue: queue,
@@ -97,6 +98,38 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
     func start() {
         queue.async { [self] in
             guard !finished else { return }
+            if let address = destination.address.ipAddress,
+               address.isLoopback,
+               destination.port > 0 {
+                report(.connecting)
+                let socket = LoopbackTCPSocket(
+                    address: address,
+                    port: destination.port,
+                    queue: queue
+                )
+                loopbackSocket = socket
+                scheduleConnectionTimeout()
+                socket.start(
+                    onReady: { [weak self] localPort in
+                        guard let self, !self.finished, !self.openingFlow, !self.openedFlow else {
+                            return
+                        }
+                        self.openingFlow = true
+                        self.connectionTimeout?.cancel()
+                        self.connectionTimeout = nil
+                        self.relayLocalPort = localPort
+                        self.openFlow()
+                    },
+                    onFailure: { [weak self] error in
+                        guard let self, !self.finished else { return }
+                        self.finish(error: DirectTCPFlowRelayError.upstreamFailed(
+                            error.localizedDescription
+                        ))
+                    }
+                )
+                return
+            }
+
             guard let host = destination.networkHost,
                   let port = destination.networkPort
             else {
@@ -204,6 +237,23 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
                 }
 
                 self.byteLedger.recordAppRead(data.count)
+                if let loopbackSocket = self.loopbackSocket {
+                    loopbackSocket.send(data) { [weak self] error in
+                        guard let self else { return }
+                        if let error {
+                            self.finish(error: DirectTCPFlowRelayError.upstreamFailed(
+                                error.localizedDescription
+                            ))
+                        } else if !self.finished {
+                            self.backpressureState.end(.appToUpstream)
+                            self.byteLedger.recordUpstreamAccepted(data.count)
+                            self.resetIdleTimeout()
+                            self.report(.relaying)
+                            self.readFromFlow()
+                        }
+                    }
+                    return
+                }
                 guard let connection = self.connection else {
                     self.finish(error: DirectTCPFlowRelayError.upstreamFailed(
                         "The connection disappeared before the payload was sent."
@@ -232,6 +282,20 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
     }
 
     private func sendUpstreamEOF() {
+        if let loopbackSocket {
+            loopbackSocket.sendEOF { [weak self] error in
+                guard let self else { return }
+                if let error {
+                    self.finish(error: DirectTCPFlowRelayError.upstreamFailed(
+                        error.localizedDescription
+                    ))
+                } else {
+                    self.backpressureState.end(.appToUpstream)
+                    self.finishIfBothHalvesClosed()
+                }
+            }
+            return
+        }
         guard let connection else {
             finish(error: DirectTCPFlowRelayError.upstreamFailed(
                 "The connection disappeared before the upload half closed."
@@ -259,9 +323,42 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
     private func readFromUpstream() {
         guard !finished,
               !halfCloseState.upstreamReadEnded,
-              let connection,
+              (loopbackSocket != nil || connection != nil),
               backpressureState.begin(.upstreamToApp)
         else { return }
+        if let loopbackSocket {
+            loopbackSocket.receive(maximumLength: 64 * 1_024) { [weak self] data, isComplete, error in
+                guard let self else { return }
+                if let error {
+                    self.finish(error: DirectTCPFlowRelayError.upstreamFailed(
+                        error.localizedDescription
+                    ))
+                    return
+                }
+                if let data, !data.isEmpty {
+                    self.byteLedger.recordUpstreamReceived(data.count)
+                    self.writeToFlow(data) { [weak self] in
+                        guard let self else { return }
+                        self.backpressureState.end(.upstreamToApp)
+                        self.byteLedger.recordAppDelivered(data.count)
+                        self.report(.relaying)
+                        if isComplete {
+                            self.markUpstreamReadFinished()
+                        } else {
+                            self.readFromUpstream()
+                        }
+                    }
+                } else if isComplete {
+                    self.backpressureState.end(.upstreamToApp)
+                    self.markUpstreamReadFinished()
+                } else {
+                    self.backpressureState.end(.upstreamToApp)
+                    self.readFromUpstream()
+                }
+            }
+            return
+        }
+        guard let connection else { return }
         connection.receive(
             minimumIncompleteLength: 1,
             maximumLength: 64 * 1_024
@@ -334,6 +431,8 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
         connection?.stateUpdateHandler = nil
         connection?.cancel()
         connection = nil
+        loopbackSocket?.cancel()
+        loopbackSocket = nil
 
         if let error {
             flow.closeReadWithError(error)

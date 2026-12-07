@@ -1,3 +1,5 @@
+import Darwin
+import Dispatch
 import Foundation
 
 // The repo has no SwiftPM or Xcode test target, so this is a plain executable harness.
@@ -1070,6 +1072,353 @@ struct NetworkSharedTests {
                 transportProtocol: .tcp
             ))
             try expectEqual(https.action, .mihomo(.group("AI Proxy")), "HTTPS still hits proxy rule")
+        }
+
+        func bindLoopbackListener(family: Int32, type: Int32) throws -> (fd: Int32, port: UInt16) {
+            let fd = Darwin.socket(family, type, 0)
+            guard fd >= 0 else {
+                throw ExpectationFailure.message("socket failed errno=\(errno)")
+            }
+            var one: Int32 = 1
+            _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+            let bindResult: Int32
+            if family == AF_INET {
+                var addr = sockaddr_in()
+                addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                addr.sin_family = sa_family_t(AF_INET)
+                addr.sin_port = 0
+                addr.sin_addr.s_addr = in_addr_t(UInt32(0x7F000001).bigEndian)
+                bindResult = withUnsafePointer(to: &addr) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+            } else {
+                var addr = sockaddr_in6()
+                addr.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+                addr.sin6_family = sa_family_t(AF_INET6)
+                addr.sin6_port = 0
+                addr.sin6_addr = in6addr_loopback
+                bindResult = withUnsafePointer(to: &addr) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
+                    }
+                }
+            }
+            guard bindResult == 0 else {
+                let code = errno
+                Darwin.close(fd)
+                throw ExpectationFailure.message("bind failed errno=\(code)")
+            }
+            if type == SOCK_STREAM {
+                guard Darwin.listen(fd, 128) == 0 else {
+                    let code = errno
+                    Darwin.close(fd)
+                    throw ExpectationFailure.message("listen failed errno=\(code)")
+                }
+            }
+            var storage = sockaddr_storage()
+            var len = socklen_t(MemoryLayout<sockaddr_storage>.size)
+            let nameResult = withUnsafeMutablePointer(to: &storage) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.getsockname(fd, $0, &len)
+                }
+            }
+            guard nameResult == 0 else {
+                let code = errno
+                Darwin.close(fd)
+                throw ExpectationFailure.message("getsockname failed errno=\(code)")
+            }
+            let port: UInt16
+            if family == AF_INET {
+                port = withUnsafePointer(to: &storage) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+                        UInt16(bigEndian: $0.pointee.sin_port)
+                    }
+                }
+            } else {
+                port = withUnsafePointer(to: &storage) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) {
+                        UInt16(bigEndian: $0.pointee.sin6_port)
+                    }
+                }
+            }
+            return (fd, port)
+        }
+
+        run.test("loopback_socket_rejects_non_loopback_and_zero_port") {
+            let queue = DispatchQueue(label: "test.loopback.reject")
+            let publicIP = try IPAddress("8.8.8.8")
+            let loopbackIP = try IPAddress("127.0.0.1")
+
+            let tcpNonLoopback = LoopbackTCPSocket(address: publicIP, port: 7892, queue: queue)
+            let tcpDone = DispatchSemaphore(value: 0)
+            final class ErrorBox: @unchecked Sendable { var error: Error? }
+            let box = ErrorBox()
+            queue.async {
+                tcpNonLoopback.start(
+                    onReady: { _ in tcpDone.signal() },
+                    onFailure: { err in
+                        box.error = err
+                        tcpDone.signal()
+                    }
+                )
+            }
+            try expect(tcpDone.wait(timeout: .now() + 2) == .success, "tcp reject completed")
+            try expectEqual(
+                box.error as? LoopbackSocketError,
+                .nonLoopbackAddress("8.8.8.8"),
+                "tcp non-loopback rejected"
+            )
+
+            let udpNonLoopback = LoopbackUDPSocket(address: publicIP, port: 53, queue: queue)
+            try expectThrows(LoopbackSocketError.nonLoopbackAddress("8.8.8.8"), "udp non-loopback") {
+                try queue.sync { _ = try udpNonLoopback.start() }
+            }
+
+            let udpZeroPort = LoopbackUDPSocket(address: loopbackIP, port: 0, queue: queue)
+            try expectThrows(LoopbackSocketError.invalidPort, "udp zero port") {
+                try queue.sync { _ = try udpZeroPort.start() }
+            }
+        }
+
+        run.test("loopback_tcp_socket_round_trip_and_half_close") {
+            let server = try bindLoopbackListener(family: AF_INET, type: SOCK_STREAM)
+            defer { Darwin.close(server.fd) }
+
+            let payload = Data((0 ..< 131_072).map { UInt8($0 & 0xFF) })
+            let serverQueue = DispatchQueue(label: "test.loopback.tcp.server")
+            serverQueue.async {
+                let clientFD = Darwin.accept(server.fd, nil, nil)
+                guard clientFD >= 0 else { return }
+                defer { Darwin.close(clientFD) }
+                var received = Data()
+                var buf = [UInt8](repeating: 0, count: 16_384)
+                while true {
+                    let n = Darwin.recv(clientFD, &buf, buf.count, 0)
+                    if n > 0 {
+                        received.append(contentsOf: buf[0 ..< n])
+                    } else {
+                        break
+                    }
+                }
+                var sent = 0
+                received.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return }
+                    while sent < received.count {
+                        let n = Darwin.send(clientFD, base.advanced(by: sent), received.count - sent, 0)
+                        if n > 0 { sent += n } else { break }
+                    }
+                }
+                Darwin.shutdown(clientFD, SHUT_WR)
+            }
+
+            let clientQueue = DispatchQueue(label: "test.loopback.tcp.client")
+            let socket = LoopbackTCPSocket(
+                address: try IPAddress("127.0.0.1"),
+                port: server.port,
+                queue: clientQueue
+            )
+            final class ResultBox: @unchecked Sendable {
+                var localPort: UInt16?
+                var echoed = Data()
+                var sawEOF = false
+                var error: Error?
+            }
+            let result = ResultBox()
+            let done = DispatchSemaphore(value: 0)
+
+            @Sendable func readLoop() {
+                socket.receive(maximumLength: 16_384) { data, isComplete, error in
+                    if let error {
+                        result.error = error
+                        socket.cancel()
+                        done.signal()
+                        return
+                    }
+                    if let data, !data.isEmpty {
+                        result.echoed.append(data)
+                        readLoop()
+                    } else if isComplete {
+                        result.sawEOF = true
+                        socket.cancel()
+                        done.signal()
+                    }
+                }
+            }
+
+            clientQueue.async {
+                socket.start(
+                    onReady: { localPort in
+                        result.localPort = localPort
+                        readLoop()
+                        socket.send(payload) { sendError in
+                            if let sendError {
+                                result.error = sendError
+                                socket.cancel()
+                                done.signal()
+                                return
+                            }
+                            socket.sendEOF { eofError in
+                                if let eofError {
+                                    result.error = eofError
+                                    socket.cancel()
+                                    done.signal()
+                                }
+                            }
+                        }
+                    },
+                    onFailure: { error in
+                        result.error = error
+                        done.signal()
+                    }
+                )
+            }
+
+            try expect(done.wait(timeout: .now() + 5) == .success, "tcp echo finished")
+            try expect(result.error == nil, "no tcp error: \(String(describing: result.error))")
+            try expect((result.localPort ?? 0) > 0, "local port captured")
+            try expect(result.sawEOF, "received peer EOF")
+            try expectEqual(result.echoed, payload, "full 128 KiB payload echoed")
+        }
+
+        run.test("loopback_tcp_socket_reports_connection_refused") {
+            let unused = try bindLoopbackListener(family: AF_INET, type: SOCK_STREAM)
+            let closedPort = unused.port
+            Darwin.close(unused.fd)
+
+            let queue = DispatchQueue(label: "test.loopback.tcp.refused")
+            let socket = LoopbackTCPSocket(
+                address: try IPAddress("127.0.0.1"),
+                port: closedPort,
+                queue: queue
+            )
+            final class ErrorBox: @unchecked Sendable { var error: Error? }
+            let box = ErrorBox()
+            let done = DispatchSemaphore(value: 0)
+            queue.async {
+                socket.start(
+                    onReady: { _ in
+                        socket.cancel()
+                        done.signal()
+                    },
+                    onFailure: { error in
+                        box.error = error
+                        done.signal()
+                    }
+                )
+            }
+            try expect(done.wait(timeout: .now() + 2) == .success, "refused connect finished")
+            guard case let .posix(code, operation)? = box.error as? LoopbackSocketError else {
+                throw ExpectationFailure.message("expected posix error, got \(String(describing: box.error))")
+            }
+            try expectEqual(operation, "connect", "connect op")
+            try expectEqual(code, ECONNREFUSED, "ECONNREFUSED")
+        }
+
+        run.test("loopback_udp_socket_round_trip_ipv4_and_ipv6") {
+            for (family, host) in [(AF_INET, "127.0.0.1"), (AF_INET6, "::1")] {
+                let server = try bindLoopbackListener(family: family, type: SOCK_DGRAM)
+                defer { Darwin.close(server.fd) }
+
+                let serverQueue = DispatchQueue(label: "test.loopback.udp.server.\(host)")
+                serverQueue.async {
+                    var buf = [UInt8](repeating: 0, count: 2_048)
+                    var peer = sockaddr_storage()
+                    var peerLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
+                    let n = withUnsafeMutablePointer(to: &peer) { ptr in
+                        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                            Darwin.recvfrom(server.fd, &buf, buf.count, 0, $0, &peerLen)
+                        }
+                    }
+                    guard n > 0 else { return }
+                    _ = withUnsafePointer(to: &peer) { ptr in
+                        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                            Darwin.sendto(server.fd, &buf, n, 0, $0, peerLen)
+                        }
+                    }
+                }
+
+                let clientQueue = DispatchQueue(label: "test.loopback.udp.client.\(host)")
+                let socket = LoopbackUDPSocket(
+                    address: try IPAddress(host),
+                    port: server.port,
+                    queue: clientQueue
+                )
+                let request = Data("hello-loopback-\(host)".utf8)
+                final class UDPResultBox: @unchecked Sendable {
+                    var localPort: UInt16?
+                    var reply: Data?
+                    var error: Error?
+                }
+                let result = UDPResultBox()
+                let done = DispatchSemaphore(value: 0)
+                clientQueue.async {
+                    do {
+                        result.localPort = try socket.start()
+                        socket.receiveMessage(maximumLength: 2_048) { data, error in
+                            result.reply = data
+                            result.error = error
+                            socket.cancel()
+                            done.signal()
+                        }
+                        socket.send(request) { error in
+                            if let error {
+                                result.error = error
+                                socket.cancel()
+                                done.signal()
+                            }
+                        }
+                    } catch {
+                        result.error = error
+                        done.signal()
+                    }
+                }
+                try expect(done.wait(timeout: .now() + 2) == .success, "udp echo \(host) finished")
+                try expect(result.error == nil, "no udp error: \(String(describing: result.error))")
+                try expect((result.localPort ?? 0) > 0, "udp local port captured")
+                try expectEqual(result.reply, request, "udp payload echoed \(host)")
+            }
+        }
+
+        run.test("loopback_sockets_deinit_safely_without_explicit_cancel") {
+            let udpServer = try bindLoopbackListener(family: AF_INET, type: SOCK_DGRAM)
+            defer { Darwin.close(udpServer.fd) }
+            let tcpServer = try bindLoopbackListener(family: AF_INET, type: SOCK_STREAM)
+            defer { Darwin.close(tcpServer.fd) }
+
+            let queue = DispatchQueue(label: "test.loopback.deinit")
+            let loopback = try IPAddress("127.0.0.1")
+            try queue.sync {
+                let udp = LoopbackUDPSocket(address: loopback, port: udpServer.port, queue: queue)
+                _ = try udp.start()
+                // Intentionally drop `udp` without calling `cancel()`.
+            }
+            final class TCPHolder: @unchecked Sendable { var tcp: LoopbackTCPSocket? }
+            let holder = TCPHolder()
+            let connected = DispatchSemaphore(value: 0)
+            queue.async {
+                let tcp = LoopbackTCPSocket(
+                    address: loopback,
+                    port: tcpServer.port,
+                    queue: queue
+                )
+                holder.tcp = tcp
+                tcp.start(
+                    onReady: { _ in
+                        // Drop `tcp` without explicit `cancel()`; `deinit` must tear down
+                        // suspended DispatchSources cleanly without libdispatch aborting.
+                        holder.tcp = nil
+                        connected.signal()
+                    },
+                    onFailure: { _ in
+                        holder.tcp = nil
+                        connected.signal()
+                    }
+                )
+            }
+            try expect(connected.wait(timeout: .now() + 2) == .success, "tcp deinit test completed")
+            queue.sync {}
         }
 
         let total = run.passed + run.failed

@@ -82,7 +82,7 @@ final class TCPFlowRelay: @unchecked Sendable {
     private let completion: @Sendable (UUID, TCPFlowRelayExit) -> Void
     private let activityReporter: AppRoutingRelayActivityReporter
 
-    private var connection: NWConnection?
+    private var connection: LoopbackTCPSocket?
     private var handshakeTimeout: DispatchWorkItem?
     private lazy var idleTimer = RelayIdleTimer(
         queue: queue,
@@ -128,45 +128,31 @@ final class TCPFlowRelay: @unchecked Sendable {
     func start() {
         queue.async { [self] in
             guard !finished else { return }
-            let connection = NWConnection(
-                host: proxy.networkHost,
-                port: proxy.networkPort,
-                using: .tcp
+            let connection = LoopbackTCPSocket(
+                address: proxy.loopbackAddress,
+                port: proxy.port,
+                queue: queue
             )
             self.connection = connection
-            connection.stateUpdateHandler = { [weak self] state in
-                guard let self else { return }
-                self.handleConnectionState(state)
-            }
             scheduleHandshakeTimeout()
-            connection.start(queue: queue)
+            connection.start(
+                onReady: { [weak self] localPort in
+                    guard let self, !self.finished, !self.handshakeStarted else { return }
+                    self.handshakeStarted = true
+                    self.relayLocalPort = localPort
+                    self.beginSOCKSHandshake()
+                },
+                onFailure: { [weak self] error in
+                    guard let self, !self.finished else { return }
+                    self.finish(error: self.connectionFailure(error))
+                }
+            )
         }
     }
 
     func cancel() {
         queue.async { [self] in
             finish(error: TCPFlowRelayError.cancelled, allowDirectFallback: false)
-        }
-    }
-
-    private func handleConnectionState(_ state: NWConnection.State) {
-        guard !finished else { return }
-        switch state {
-        case .ready:
-            guard !handshakeStarted else { return }
-            handshakeStarted = true
-            relayLocalPort = Self.localPort(of: connection)
-            beginSOCKSHandshake()
-        case let .waiting(error):
-            // The SOCKS endpoint is always loopback, so waiting means the
-            // listener is gone; no path change will make it ready.
-            finish(error: connectionFailure(error))
-        case let .failed(error):
-            finish(error: connectionFailure(error))
-        case .cancelled:
-            finish(error: nil)
-        default:
-            break
         }
     }
 
@@ -180,7 +166,7 @@ final class TCPFlowRelay: @unchecked Sendable {
 
     /// Before the connection was ever ready, a failure is the listener's.
     /// Later it can be a remote reset that Mihomo passed on.
-    private func connectionFailure(_ error: NWError) -> TCPFlowRelayError {
+    private func connectionFailure(_ error: Error) -> TCPFlowRelayError {
         handshakeStarted
             ? .upstreamFailed(error.localizedDescription)
             : .listenerUnreachable(error.localizedDescription)
@@ -276,7 +262,7 @@ final class TCPFlowRelay: @unchecked Sendable {
         guard let connection else {
             throw TCPFlowRelayError.upstreamClosedDuringHandshake
         }
-        connection.send(content: data, completion: .contentProcessed { [weak self] error in
+        connection.send(data) { [weak self] error in
             guard let self else { return }
             if let error {
                 self.finish(error: TCPFlowRelayError.upstreamFailed(
@@ -285,7 +271,7 @@ final class TCPFlowRelay: @unchecked Sendable {
             } else if !self.finished {
                 next()
             }
-        })
+        }
     }
 
     private func receiveHandshakeChunk(
@@ -295,10 +281,7 @@ final class TCPFlowRelay: @unchecked Sendable {
             finish(error: TCPFlowRelayError.upstreamClosedDuringHandshake)
             return
         }
-        connection.receive(
-            minimumIncompleteLength: 1,
-            maximumLength: 64 * 1_024
-        ) { [weak self] data, _, isComplete, error in
+        connection.receive(maximumLength: 64 * 1_024) { [weak self] data, isComplete, error in
             guard let self else { return }
             if let error {
                 self.finish(error: TCPFlowRelayError.upstreamFailed(
@@ -375,22 +358,17 @@ final class TCPFlowRelay: @unchecked Sendable {
                         ))
                         return
                     }
-                    connection.send(
-                        content: nil,
-                        contentContext: .defaultMessage,
-                        isComplete: true,
-                        completion: .contentProcessed { [weak self] error in
-                            guard let self else { return }
-                            if let error {
-                                self.finish(error: TCPFlowRelayError.upstreamFailed(
-                                    error.localizedDescription
-                                ))
-                            } else {
-                                self.backpressureState.end(.appToUpstream)
-                                self.finishIfBothHalvesClosed()
-                            }
+                    connection.sendEOF { [weak self] error in
+                        guard let self else { return }
+                        if let error {
+                            self.finish(error: TCPFlowRelayError.upstreamFailed(
+                                error.localizedDescription
+                            ))
+                        } else {
+                            self.backpressureState.end(.appToUpstream)
+                            self.finishIfBothHalvesClosed()
                         }
-                    )
+                    }
                     return
                 }
                 self.byteLedger.recordAppRead(data.count)
@@ -400,24 +378,21 @@ final class TCPFlowRelay: @unchecked Sendable {
                     ))
                     return
                 }
-                connection.send(
-                    content: data,
-                    completion: .contentProcessed { [weak self] error in
-                        guard let self else { return }
-                        if let error {
-                            self.finish(error: TCPFlowRelayError.upstreamFailed(
-                                error.localizedDescription
-                            ))
-                        } else {
-                            self.backpressureState.end(.appToUpstream)
-                            self.byteLedger.recordUpstreamAccepted(data.count)
-                            self.resetIdleTimeout()
-                            self.failoverState.markApplicationPayloadForwarded()
-                            self.report(.relaying)
-                            self.readFromFlow()
-                        }
+                connection.send(data) { [weak self] error in
+                    guard let self else { return }
+                    if let error {
+                        self.finish(error: TCPFlowRelayError.upstreamFailed(
+                            error.localizedDescription
+                        ))
+                    } else {
+                        self.backpressureState.end(.appToUpstream)
+                        self.byteLedger.recordUpstreamAccepted(data.count)
+                        self.resetIdleTimeout()
+                        self.failoverState.markApplicationPayloadForwarded()
+                        self.report(.relaying)
+                        self.readFromFlow()
                     }
-                )
+                }
             }
         }
     }
@@ -428,10 +403,7 @@ final class TCPFlowRelay: @unchecked Sendable {
               let connection,
               backpressureState.begin(.upstreamToApp)
         else { return }
-        connection.receive(
-            minimumIncompleteLength: 1,
-            maximumLength: 64 * 1_024
-        ) { [weak self] data, _, isComplete, error in
+        connection.receive(maximumLength: 64 * 1_024) { [weak self] data, isComplete, error in
             guard let self else { return }
             if let error {
                 self.finish(error: TCPFlowRelayError.upstreamFailed(
@@ -507,7 +479,6 @@ final class TCPFlowRelay: @unchecked Sendable {
         handshakeTimeout?.cancel()
         handshakeTimeout = nil
         idleTimer.cancel()
-        connection?.stateUpdateHandler = nil
         connection?.cancel()
         connection = nil
 
@@ -530,7 +501,6 @@ final class TCPFlowRelay: @unchecked Sendable {
         handshakeTimeout?.cancel()
         handshakeTimeout = nil
         idleTimer.cancel()
-        connection?.stateUpdateHandler = nil
         connection?.cancel()
         connection = nil
         completion(id, .directFallback(error.localizedDescription))
@@ -548,13 +518,6 @@ final class TCPFlowRelay: @unchecked Sendable {
             error: error,
             localPort: relayLocalPort
         ))
-    }
-
-    private static func localPort(of connection: NWConnection?) -> UInt16? {
-        guard case let .hostPort(_, port) = connection?.currentPath?.localEndpoint else {
-            return nil
-        }
-        return port.rawValue
     }
 }
 

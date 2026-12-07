@@ -1,6 +1,5 @@
 import Foundation
 import MyproxyNetworkShared
-@preconcurrency import Network
 import OSLog
 
 private let dnsHealthLogger = Logger(
@@ -12,6 +11,9 @@ private let dnsHealthLogger = Logger(
 /// it: the core may be up while its DNS port is not, and a crashed core would
 /// otherwise leave public lookups unanswered until the slower backend probe
 /// confirms the outage.
+///
+/// Uses a direct loopback UDP socket instead of `NWConnection` so health
+/// checks stay isolated from Network.framework's shared workloop.
 final class MihomoDNSHealth: @unchecked Sendable {
     private static let interval: DispatchTimeInterval = .seconds(10)
     private static let timeout: DispatchTimeInterval = .seconds(2)
@@ -26,7 +28,8 @@ final class MihomoDNSHealth: @unchecked Sendable {
     private let lock = NSLock()
     private var healthy = true
     private var timer: DispatchSourceTimer?
-    private var connection: NWConnection?
+    private var socket: LoopbackUDPSocket?
+    private var probeTimeout: DispatchWorkItem?
 
     var isHealthy: Bool {
         lock.lock()
@@ -50,45 +53,52 @@ final class MihomoDNSHealth: @unchecked Sendable {
         queue.async { [self] in
             timer?.cancel()
             timer = nil
-            connection?.cancel()
-            connection = nil
+            probeTimeout?.cancel()
+            probeTimeout = nil
+            socket?.cancel()
+            socket = nil
         }
     }
 
     private func probe() {
-        connection?.cancel()
+        probeTimeout?.cancel()
+        probeTimeout = nil
+        socket?.cancel()
+        socket = nil
+
         let target = DNSProxyUpstreamResolver.mihomoDNS
-        guard let address = target.address.ipAddress,
-              let port = NWEndpoint.Port(rawValue: target.port) else { return }
-        let connection = NWConnection(
-            host: NWEndpoint.Host(address.presentation),
-            port: port,
-            using: .udp
-        )
-        self.connection = connection
+        guard let address = target.address.ipAddress, address.isLoopback else { return }
+        let socket = LoopbackUDPSocket(address: address, port: target.port, queue: queue)
+        self.socket = socket
+
         let finish: @Sendable (Bool) -> Void = { [weak self] answered in
-            guard let self, self.connection === connection else { return }
-            self.connection = nil
-            connection.cancel()
+            guard let self, self.socket === socket else { return }
+            self.probeTimeout?.cancel()
+            self.probeTimeout = nil
+            self.socket = nil
+            socket.cancel()
             self.setHealthy(answered)
         }
-        connection.stateUpdateHandler = { state in
-            switch state {
-            case .ready:
-                connection.send(content: Self.query, completion: .contentProcessed { error in
-                    if error != nil { finish(false) }
-                })
-                connection.receiveMessage { data, _, _, error in
-                    finish(error == nil && data?.isEmpty == false)
-                }
-            case .failed, .waiting:
+
+        do {
+            _ = try socket.start()
+        } catch {
+            finish(false)
+            return
+        }
+
+        let timeout = DispatchWorkItem { finish(false) }
+        probeTimeout = timeout
+        queue.asyncAfter(deadline: .now() + Self.timeout, execute: timeout)
+
+        socket.send(Self.query) { error in
+            if error != nil {
                 finish(false)
-            default:
-                break
             }
         }
-        connection.start(queue: queue)
-        queue.asyncAfter(deadline: .now() + Self.timeout) { finish(false) }
+        socket.receiveMessage(maximumLength: 4_096) { data, error in
+            finish(error == nil && data?.isEmpty == false)
+        }
     }
 
     private func setHealthy(_ value: Bool) {
