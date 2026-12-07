@@ -55,6 +55,96 @@ private final class FDCloseGate: @unchecked Sendable {
     }
 }
 
+/// Shared striped serial queue pool for relays and loopback sockets.
+///
+/// Reusing a bounded set of serial queues avoids creating thousands of
+/// per-connection DispatchQueues under high concurrency while providing each
+/// queue with a dedicated, lock-free reusable 64 KiB read scratch buffer.
+public final class LoopbackRelayQueuePool: @unchecked Sendable {
+    public static let shared = LoopbackRelayQueuePool()
+
+    fileprivate static let scratchBufferCapacity = 65_536
+    fileprivate static let scratchKey = DispatchSpecificKey<ScratchBufferBox>()
+
+    fileprivate final class ScratchBufferBox: @unchecked Sendable {
+        let pointer: UnsafeMutableRawPointer
+        let capacity: Int
+
+        init(capacity: Int) {
+            self.capacity = capacity
+            pointer = UnsafeMutableRawPointer.allocate(byteCount: capacity, alignment: 1)
+        }
+
+        deinit {
+            pointer.deallocate()
+        }
+    }
+
+    private let queues: [DispatchQueue]
+    private let lock = NSLock()
+    private var nextIndex = 0
+
+    public init(stripeCount: Int? = nil, labelPrefix: String = "com.leaperone.myproxy.relay-pool") {
+        let count = max(1, stripeCount ?? max(4, min(16, ProcessInfo.processInfo.activeProcessorCount * 2)))
+        var created: [DispatchQueue] = []
+        created.reserveCapacity(count)
+        for index in 0 ..< count {
+            let queue = DispatchQueue(label: "\(labelPrefix).\(index)", qos: .userInitiated)
+            queue.setSpecific(key: Self.scratchKey, value: ScratchBufferBox(capacity: Self.scratchBufferCapacity))
+            created.append(queue)
+        }
+        queues = created
+    }
+
+    public func nextQueue() -> DispatchQueue {
+        lock.lock()
+        let index = nextIndex
+        nextIndex = (index + 1) % queues.count
+        lock.unlock()
+        return queues[index]
+    }
+}
+
+private final class LoopbackScratchBufferPool: @unchecked Sendable {
+    static let shared = LoopbackScratchBufferPool()
+    static let standardCapacity = LoopbackRelayQueuePool.scratchBufferCapacity
+    private static let maximumCached = 16
+
+    private let lock = NSLock()
+    private var available: [UnsafeMutableRawPointer] = []
+
+    func withBuffer<R>(byteCount: Int, _ body: (UnsafeMutableRawPointer) -> R) -> R {
+        if byteCount <= Self.standardCapacity {
+            if let queueBox = DispatchQueue.getSpecific(key: LoopbackRelayQueuePool.scratchKey) {
+                return body(queueBox.pointer)
+            }
+            let ptr: UnsafeMutableRawPointer
+            lock.lock()
+            if let reused = available.popLast() {
+                lock.unlock()
+                ptr = reused
+            } else {
+                lock.unlock()
+                ptr = UnsafeMutableRawPointer.allocate(byteCount: Self.standardCapacity, alignment: 1)
+            }
+            defer {
+                lock.lock()
+                if available.count < Self.maximumCached {
+                    available.append(ptr)
+                    lock.unlock()
+                } else {
+                    lock.unlock()
+                    ptr.deallocate()
+                }
+            }
+            return body(ptr)
+        }
+        let ptr = UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: 1)
+        defer { ptr.deallocate() }
+        return body(ptr)
+    }
+}
+
 private enum LoopbackPOSIX {
     static func createSocket(
         address: IPAddress,
@@ -87,8 +177,7 @@ private enum LoopbackPOSIX {
     }
 
     static func configure(fd: Int32, enableTCPNoDelay: Bool) throws {
-        let fdFlags = Darwin.fcntl(fd, F_GETFD, 0)
-        guard fdFlags >= 0, Darwin.fcntl(fd, F_SETFD, fdFlags | FD_CLOEXEC) == 0 else {
+        guard Darwin.fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 else {
             throw LoopbackSocketError.posix(code: errno, operation: "fcntl(FD_CLOEXEC)")
         }
         let flFlags = Darwin.fcntl(fd, F_GETFL, 0)
@@ -124,7 +213,7 @@ private enum LoopbackPOSIX {
             addr.sin_family = sa_family_t(AF_INET)
             addr.sin_port = port.bigEndian
             withUnsafeMutableBytes(of: &addr.sin_addr) { dest in
-                dest.copyBytes(from: address.bytes)
+                address.copyNetworkBytes(to: dest)
             }
             return withUnsafePointer(to: &addr) { ptr in
                 ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
@@ -137,7 +226,7 @@ private enum LoopbackPOSIX {
             addr.sin6_family = sa_family_t(AF_INET6)
             addr.sin6_port = port.bigEndian
             withUnsafeMutableBytes(of: &addr.sin6_addr) { dest in
-                dest.copyBytes(from: address.bytes)
+                address.copyNetworkBytes(to: dest)
             }
             return withUnsafePointer(to: &addr) { ptr in
                 ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
@@ -416,6 +505,11 @@ public final class LoopbackTCPSocket: @unchecked Sendable {
     }
 
     private func handleReadable() {
+        guard !closed, fd >= 0 else { return }
+        if pendingReceive == nil {
+            suspendRead()
+            return
+        }
         drainPendingReceive()
     }
 
@@ -426,47 +520,47 @@ public final class LoopbackTCPSocket: @unchecked Sendable {
 
         while !closed, fd >= 0, let request = pendingReceive {
             let maxLen = request.maximumLength
-            let buffer = UnsafeMutableRawPointer.allocate(byteCount: maxLen, alignment: 1)
-
-            var received = 0
-            var readErrno: Int32 = 0
-            while true {
-                received = Darwin.recv(fd, buffer, maxLen, 0)
-                if received < 0 {
-                    readErrno = errno
-                    if readErrno == EINTR { continue }
+            let result: (data: Data?, received: Int, readErrno: Int32) =
+                LoopbackScratchBufferPool.shared.withBuffer(byteCount: maxLen) { buffer in
+                    var received = 0
+                    var readErrno: Int32 = 0
+                    while true {
+                        received = Darwin.recv(fd, buffer, maxLen, 0)
+                        if received < 0 {
+                            readErrno = errno
+                            if readErrno == EINTR { continue }
+                        }
+                        break
+                    }
+                    if received > 0 {
+                        return (Data(bytes: buffer, count: received), received, 0)
+                    }
+                    return (nil, received, readErrno)
                 }
-                break
-            }
 
-            if received > 0 {
-                let data = Data(bytes: buffer, count: received)
-                buffer.deallocate()
+            if result.received > 0, let data = result.data {
                 pendingReceive = nil
-                suspendRead()
+                // Lazy suspend: keep readSource armed to avoid per-chunk kevent
+                // suspend/resume churn. If kqueue fires while pendingReceive is
+                // still nil, handleReadable() suspends it immediately.
                 request.completion(data, false, nil)
                 continue
             }
 
-            buffer.deallocate()
-
-            if received == 0 {
+            if result.received == 0 {
                 pendingReceive = nil
                 suspendRead()
                 request.completion(nil, true, nil)
                 continue
             }
-            if readErrno == EAGAIN || readErrno == EWOULDBLOCK {
+            if result.readErrno == EAGAIN || result.readErrno == EWOULDBLOCK {
                 resumeRead()
                 return
             }
             pendingReceive = nil
             suspendRead()
-            request.completion(nil, false, LoopbackSocketError.posix(code: readErrno, operation: "recv"))
+            request.completion(nil, false, LoopbackSocketError.posix(code: result.readErrno, operation: "recv"))
             continue
-        }
-        if pendingReceive == nil {
-            suspendRead()
         }
     }
 
@@ -531,6 +625,7 @@ public final class LoopbackTCPSocket: @unchecked Sendable {
 /// All methods must be invoked on the serial `queue` supplied to `init`.
 public final class LoopbackUDPSocket: @unchecked Sendable {
     private struct PendingSend {
+        let header: Data?
         let data: Data
         let completion: @Sendable (Error?) -> Void
     }
@@ -599,7 +694,7 @@ public final class LoopbackUDPSocket: @unchecked Sendable {
         let gate = FDCloseGate(fd: rawFD, sources: 2)
         let read = DispatchSource.makeReadSource(fileDescriptor: rawFD, queue: queue)
         read.setEventHandler { [weak self] in
-            self?.drainPendingReceive()
+            self?.handleReadable()
         }
         read.setCancelHandler {
             gate.sourceCancelled()
@@ -628,7 +723,26 @@ public final class LoopbackUDPSocket: @unchecked Sendable {
             completion(LoopbackSocketError.closed)
             return
         }
-        pendingSend = PendingSend(data: data, completion: completion)
+        pendingSend = PendingSend(header: nil, data: data, completion: completion)
+        drainPendingSend()
+    }
+
+    /// Sends a pre-encoded header followed by payload as a single UDP datagram
+    /// via scatter-gather `sendmsg`, avoiding concatenating the buffers.
+    public func send(
+        header: Data,
+        payload: Data,
+        completion: @escaping @Sendable (Error?) -> Void
+    ) {
+        if header.isEmpty {
+            send(payload, completion: completion)
+            return
+        }
+        guard !closed, fd >= 0 else {
+            completion(LoopbackSocketError.closed)
+            return
+        }
+        pendingSend = PendingSend(header: header, data: payload, completion: completion)
         drainPendingSend()
     }
 
@@ -660,13 +774,38 @@ public final class LoopbackUDPSocket: @unchecked Sendable {
             var written = 0
             var sendErrno: Int32 = 0
             while true {
-                written = current.data.withUnsafeBytes { rawBuffer in
-                    if rawBuffer.isEmpty {
-                        var zero: UInt8 = 0
-                        return Darwin.send(fd, &zero, 0, 0)
+                if let header = current.header {
+                    written = header.withUnsafeBytes { headerBuf in
+                        current.data.withUnsafeBytes { payloadBuf in
+                            var iov = (
+                                iovec(
+                                    iov_base: UnsafeMutableRawPointer(mutating: headerBuf.baseAddress),
+                                    iov_len: headerBuf.count
+                                ),
+                                iovec(
+                                    iov_base: UnsafeMutableRawPointer(mutating: payloadBuf.baseAddress),
+                                    iov_len: payloadBuf.count
+                                )
+                            )
+                            return withUnsafeMutablePointer(to: &iov) { iovPtr in
+                                iovPtr.withMemoryRebound(to: iovec.self, capacity: 2) { vec in
+                                    var msg = msghdr()
+                                    msg.msg_iov = vec
+                                    msg.msg_iovlen = payloadBuf.isEmpty ? 1 : 2
+                                    return Darwin.sendmsg(fd, &msg, 0)
+                                }
+                            }
+                        }
                     }
-                    guard let base = rawBuffer.baseAddress else { return -1 }
-                    return Darwin.send(fd, base, rawBuffer.count, 0)
+                } else {
+                    written = current.data.withUnsafeBytes { rawBuffer in
+                        if rawBuffer.isEmpty {
+                            var zero: UInt8 = 0
+                            return Darwin.send(fd, &zero, 0, 0)
+                        }
+                        guard let base = rawBuffer.baseAddress else { return -1 }
+                        return Darwin.send(fd, base, rawBuffer.count, 0)
+                    }
                 }
                 if written < 0 {
                     sendErrno = errno
@@ -694,6 +833,15 @@ public final class LoopbackUDPSocket: @unchecked Sendable {
         }
     }
 
+    private func handleReadable() {
+        guard !closed, fd >= 0 else { return }
+        if pendingReceive == nil {
+            suspendRead()
+            return
+        }
+        drainPendingReceive()
+    }
+
     private func drainPendingReceive() {
         guard !drainingReceive else { return }
         drainingReceive = true
@@ -701,41 +849,39 @@ public final class LoopbackUDPSocket: @unchecked Sendable {
 
         while !closed, fd >= 0, let request = pendingReceive {
             let maxLen = request.maximumLength
-            let buffer = UnsafeMutableRawPointer.allocate(byteCount: maxLen, alignment: 1)
-
-            var received = 0
-            var readErrno: Int32 = 0
-            while true {
-                received = Darwin.recv(fd, buffer, maxLen, 0)
-                if received < 0 {
-                    readErrno = errno
-                    if readErrno == EINTR { continue }
+            let result: (data: Data?, received: Int, readErrno: Int32) =
+                LoopbackScratchBufferPool.shared.withBuffer(byteCount: maxLen) { buffer in
+                    var received = 0
+                    var readErrno: Int32 = 0
+                    while true {
+                        received = Darwin.recv(fd, buffer, maxLen, 0)
+                        if received < 0 {
+                            readErrno = errno
+                            if readErrno == EINTR { continue }
+                        }
+                        break
+                    }
+                    if received >= 0 {
+                        return (Data(bytes: buffer, count: received), received, 0)
+                    }
+                    return (nil, received, readErrno)
                 }
-                break
-            }
 
-            if received >= 0 {
-                let data = Data(bytes: buffer, count: received)
-                buffer.deallocate()
+            if result.received >= 0, let data = result.data {
                 pendingReceive = nil
-                suspendRead()
+                // Lazy suspend: avoid per-datagram kevent suspend/resume churn.
                 request.completion(data, nil)
                 continue
             }
 
-            buffer.deallocate()
-
-            if readErrno == EAGAIN || readErrno == EWOULDBLOCK {
+            if result.readErrno == EAGAIN || result.readErrno == EWOULDBLOCK {
                 resumeRead()
                 return
             }
             pendingReceive = nil
             suspendRead()
-            request.completion(nil, LoopbackSocketError.posix(code: readErrno, operation: "recv"))
+            request.completion(nil, LoopbackSocketError.posix(code: result.readErrno, operation: "recv"))
             continue
-        }
-        if pendingReceive == nil {
-            suspendRead()
         }
     }
 

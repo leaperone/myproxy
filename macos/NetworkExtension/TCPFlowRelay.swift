@@ -117,7 +117,7 @@ final class TCPFlowRelay: @unchecked Sendable {
             unavailableFallback: unavailableFallback
         )
         self.completion = completion
-        let queue = DispatchQueue(label: "local.harry.myproxy.tcp-relay.\(id.uuidString)")
+        let queue = LoopbackRelayQueuePool.shared.nextQueue()
         self.queue = queue
         activityReporter = AppRoutingRelayActivityReporter(
             queue: queue,
@@ -177,7 +177,7 @@ final class TCPFlowRelay: @unchecked Sendable {
             let negotiator = SOCKS5ClientAuthenticationNegotiator(
                 credentials: proxy.credentials
             )
-            try send(negotiator.greeting()) { [weak self] in
+            try send(proxy.greetingData) { [weak self] in
                 self?.receiveMethodSelection(negotiator: negotiator)
             }
         } catch {

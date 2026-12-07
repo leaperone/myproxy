@@ -65,7 +65,7 @@ pub fn install(cx: &mut App) {
             .timer(Duration::from_millis(100))
             .await;
         let mut face = observed.lock().expect("tray observed face").clone();
-        if DISPATCHING.load(Ordering::Acquire) || Supervisor::shared().is_busy() {
+        if DISPATCHING.load(Ordering::Acquire) || Supervisor::local_operation_in_progress() {
             if !face.busy {
                 face.status = "正在处理操作…".into();
             }
@@ -92,7 +92,7 @@ pub fn install(cx: &mut App) {
             for event in menus {
                 handle_menu_event(event, cx);
             }
-            if DISPATCHING.load(Ordering::Acquire) || Supervisor::shared().is_busy() {
+            if DISPATCHING.load(Ordering::Acquire) || Supervisor::local_operation_in_progress() {
                 if !face.busy {
                     face.status = "正在处理操作…".into();
                 }

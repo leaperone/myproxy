@@ -60,6 +60,22 @@ enum UDPAppProxyFlowCompatibility {
         }
     }
 
+    static func writeBatch(
+        _ datagrams: [UDPFlowDatagram],
+        to flow: NEAppProxyUDPFlow,
+        completion: @escaping @Sendable (Error?) -> Void
+    ) {
+        if datagrams.count == 1 {
+            write(datagrams[0], to: flow, completion: completion)
+            return
+        }
+        if #available(macOS 15.0, *) {
+            writeBatchModern(datagrams, to: flow, completion: completion)
+        } else {
+            writeBatchLegacy(datagrams, to: flow, completion: completion)
+        }
+    }
+
     @available(macOS 15.0, *)
     private static func readModern(
         from flow: NEAppProxyUDPFlow,
@@ -91,6 +107,24 @@ enum UDPAppProxyFlowCompatibility {
                 [(datagram.payload, endpoint)],
                 completionHandler: completion
             )
+        } catch {
+            completion(error)
+        }
+    }
+
+    @available(macOS 15.0, *)
+    private static func writeBatchModern(
+        _ datagrams: [UDPFlowDatagram],
+        to flow: NEAppProxyUDPFlow,
+        completion: @escaping @Sendable (Error?) -> Void
+    ) {
+        do {
+            var pairs: [(Data, Network.NWEndpoint)] = []
+            pairs.reserveCapacity(datagrams.count)
+            for datagram in datagrams {
+                pairs.append((datagram.payload, try modernEndpoint(datagram.endpoint)))
+            }
+            flow.writeDatagrams(pairs, completionHandler: completion)
         } catch {
             completion(error)
         }
@@ -144,6 +178,31 @@ enum UDPAppProxyFlowCompatibility {
         }
     }
 
+    @available(macOS, introduced: 14.0, obsoleted: 15.0)
+    private static func writeBatchLegacy(
+        _ datagrams: [UDPFlowDatagram],
+        to flow: NEAppProxyUDPFlow,
+        completion: @escaping @Sendable (Error?) -> Void
+    ) {
+        do {
+            var payloads: [Data] = []
+            var endpoints: [NetworkExtension.__NWEndpoint] = []
+            payloads.reserveCapacity(datagrams.count)
+            endpoints.reserveCapacity(datagrams.count)
+            for datagram in datagrams {
+                payloads.append(datagram.payload)
+                endpoints.append(try legacyEndpoint(datagram.endpoint))
+            }
+            flow.__writeDatagrams(
+                payloads,
+                sentBy: endpoints,
+                completionHandler: completion
+            )
+        } catch {
+            completion(error)
+        }
+    }
+
     @available(macOS 15.0, *)
     private static func socksEndpoint(_ endpoint: Network.NWEndpoint) throws -> SOCKS5Endpoint {
         guard case let .hostPort(host, port) = endpoint else {
@@ -174,7 +233,7 @@ enum UDPAppProxyFlowCompatibility {
             normalizedHost.removeFirst()
             normalizedHost.removeLast()
         }
-        if let address = try? IPAddress(normalizedHost) {
+        if let address = IPAddress.parse(normalizedHost) {
             return SOCKS5Endpoint(
                 address: SOCKS5Address(ipAddress: address),
                 port: port

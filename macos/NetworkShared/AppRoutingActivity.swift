@@ -253,14 +253,16 @@ public final class BoundedAppRoutingActivityRing: @unchecked Sendable {
     public let capacity: Int
 
     private let lock = NSLock()
-    private var active: [UUID: AppRoutingActivity] = [:]
-    private var history: [UUID: HistoryRecord] = [:]
+    private var active: [UUID: LinkedRecord] = [:]
+    private var oldestActiveIdentifier: UUID?
+    private var newestActiveIdentifier: UUID?
+    private var history: [UUID: LinkedRecord] = [:]
     private var oldestHistoryIdentifier: UUID?
     private var newestHistoryIdentifier: UUID?
     private var nextSequence: UInt64 = 1
     private var droppedBefore: UInt64?
 
-    private struct HistoryRecord {
+    private struct LinkedRecord {
         var activity: AppRoutingActivity
         var previous: UUID?
         var next: UUID?
@@ -283,14 +285,31 @@ public final class BoundedAppRoutingActivityRing: @unchecked Sendable {
     /// Returns the current live-flow distribution using the least sensitive
     /// stable process label available to the provider.
     public func activeSourceCounts() -> [String: Int] {
-        let sources = withLock { active.values.map(\.source) }
+        let sources = withLock { active.values.map(\.activity.source) }
         return sources.reduce(into: [:]) { counts, source in
             let label = source.bundleIdentifier
                 ?? source.signingIdentifier
-                ?? source.executablePath.map { URL(fileURLWithPath: $0).lastPathComponent }
+                ?? source.executablePath.map(Self.lastPathComponent)
                 ?? "unknown"
             counts[label, default: 0] += 1
         }
+    }
+
+    private static func lastPathComponent(_ path: String) -> String {
+        let utf8 = path.utf8
+        var end = utf8.endIndex
+        while end > utf8.startIndex {
+            let prev = utf8.index(before: end)
+            if utf8[prev] == 0x2F { end = prev } else { break }
+        }
+        if end == utf8.startIndex { return "/" }
+        var start = end
+        while start > utf8.startIndex {
+            let prev = utf8.index(before: start)
+            if utf8[prev] == 0x2F { break }
+            start = prev
+        }
+        return String(path[start ..< end])
     }
 
     public var historyCount: Int {
@@ -322,12 +341,16 @@ public final class BoundedAppRoutingActivityRing: @unchecked Sendable {
             }
 
             let identifier = stored.flowIdentifier
-            active.removeValue(forKey: identifier)
-            removeHistory(identifier, markAsDropped: false)
-
             if stored.isLiveManagedFlow {
-                active[identifier] = stored
+                if active[identifier] != nil {
+                    moveActiveToNewest(identifier, updatedActivity: stored)
+                } else {
+                    removeHistory(identifier, markAsDropped: false)
+                    appendActive(stored)
+                }
             } else {
+                removeActive(identifier)
+                removeHistory(identifier, markAsDropped: false)
                 appendHistory(stored)
             }
             trimHistoryToCapacity()
@@ -335,9 +358,66 @@ public final class BoundedAppRoutingActivityRing: @unchecked Sendable {
         }
     }
 
+    /// Atomically mutates an existing activity in place under a single lock,
+    /// avoiding a separate `activity(for:)` copy + `upsert(_:)` round-trip.
+    @discardableResult
+    public func update(
+        flowIdentifier: UUID,
+        _ mutate: (inout AppRoutingActivity) -> Void
+    ) -> AppRoutingActivity? {
+        withLock {
+            precondition(nextSequence < UInt64.max, "App Routing activity sequence exhausted")
+            if let index = active.index(forKey: flowIdentifier) {
+                let assignedSequence = nextSequence
+                nextSequence += 1
+                var record = active.values[index]
+                mutate(&record.activity)
+                record.activity.sequence = assignedSequence
+                let becameTerminal = !record.activity.isLiveManagedFlow
+                let updatedCopy = record.activity
+
+                guard capacity > 0 else {
+                    removeActive(flowIdentifier)
+                    markDropped(assignedSequence)
+                    return updatedCopy
+                }
+                if becameTerminal {
+                    removeActive(flowIdentifier)
+                    appendHistory(updatedCopy)
+                    trimHistoryToCapacity()
+                } else {
+                    active.values[index] = record
+                    if newestActiveIdentifier != flowIdentifier {
+                        relinkActiveToNewest(flowIdentifier)
+                    }
+                }
+                return updatedCopy
+            }
+            guard var current = history[flowIdentifier]?.activity else {
+                return nil
+            }
+            mutate(&current)
+            current.sequence = nextSequence
+            nextSequence += 1
+            guard capacity > 0 else {
+                removeHistory(flowIdentifier, markAsDropped: false)
+                markDropped(current.sequence)
+                return current
+            }
+            removeHistory(flowIdentifier, markAsDropped: false)
+            if current.isLiveManagedFlow {
+                appendActive(current)
+            } else {
+                appendHistory(current)
+            }
+            trimHistoryToCapacity()
+            return current
+        }
+    }
+
     public func activity(for flowIdentifier: UUID) -> AppRoutingActivity? {
         withLock {
-            active[flowIdentifier] ?? history[flowIdentifier]?.activity
+            active[flowIdentifier]?.activity ?? history[flowIdentifier]?.activity
         }
     }
 
@@ -347,22 +427,39 @@ public final class BoundedAppRoutingActivityRing: @unchecked Sendable {
         let snapshot: (
             candidates: [AppRoutingActivity]?,
             boundedLimit: Int,
-            droppedBefore: UInt64?
+            droppedBefore: UInt64?,
+            clampedCursor: UInt64
         ) = withLock {
             let boundedLimit = min(max(0, limit), capacity)
-            guard cursor < nextSequence - 1 else {
-                return (nil, boundedLimit, droppedBefore)
+            let latest = nextSequence - 1
+            guard cursor < latest else {
+                // Clamp empty-batch nextCursor to `latest` so callers detect a
+                // provider restart whose sequence restarted below their cursor.
+                return (nil, boundedLimit, droppedBefore, min(cursor, latest))
             }
-            var candidates = active.values.filter { $0.sequence > cursor }
-            candidates.append(contentsOf: history.values.lazy
-                .map(\.activity)
-                .filter { $0.sequence > cursor })
-            return (candidates, boundedLimit, droppedBefore)
+            var candidates: [AppRoutingActivity] = []
+            var activeId = newestActiveIdentifier
+            while let currentId = activeId, let record = active[currentId] {
+                if record.activity.sequence <= cursor {
+                    break
+                }
+                candidates.append(record.activity)
+                activeId = record.previous
+            }
+            var historyId = newestHistoryIdentifier
+            while let currentId = historyId, let record = history[currentId] {
+                if record.activity.sequence <= cursor {
+                    break
+                }
+                candidates.append(record.activity)
+                historyId = record.previous
+            }
+            return (candidates, boundedLimit, droppedBefore, cursor)
         }
         guard var candidates = snapshot.candidates else {
             return AppRoutingActivityBatch(
                 activities: [],
-                nextCursor: cursor,
+                nextCursor: snapshot.clampedCursor,
                 droppedBeforeSequence: snapshot.droppedBefore,
                 hasMore: false
             )
@@ -388,6 +485,8 @@ public final class BoundedAppRoutingActivityRing: @unchecked Sendable {
                 markDropped(nextSequence - 1)
             }
             active.removeAll(keepingCapacity: true)
+            oldestActiveIdentifier = nil
+            newestActiveIdentifier = nil
             removeAllHistory()
         }
     }
@@ -405,9 +504,69 @@ public final class BoundedAppRoutingActivityRing: @unchecked Sendable {
         }
     }
 
+    private func appendActive(_ activity: AppRoutingActivity) {
+        let identifier = activity.flowIdentifier
+        active[identifier] = LinkedRecord(
+            activity: activity,
+            previous: newestActiveIdentifier,
+            next: nil
+        )
+        if let newestActiveIdentifier {
+            active[newestActiveIdentifier]?.next = identifier
+        } else {
+            oldestActiveIdentifier = identifier
+        }
+        newestActiveIdentifier = identifier
+    }
+
+    private func relinkActiveToNewest(_ identifier: UUID) {
+        guard newestActiveIdentifier != identifier,
+              let record = active[identifier] else { return }
+        if let previous = record.previous {
+            active[previous]?.next = record.next
+        } else {
+            oldestActiveIdentifier = record.next
+        }
+        if let next = record.next {
+            active[next]?.previous = record.previous
+        }
+        let oldNewest = newestActiveIdentifier
+        active[identifier]!.previous = oldNewest
+        active[identifier]!.next = nil
+        if let oldNewest {
+            active[oldNewest]?.next = identifier
+        } else {
+            oldestActiveIdentifier = identifier
+        }
+        newestActiveIdentifier = identifier
+    }
+
+    private func moveActiveToNewest(_ identifier: UUID, updatedActivity: AppRoutingActivity) {
+        guard active[identifier] != nil else {
+            appendActive(updatedActivity)
+            return
+        }
+        active[identifier]!.activity = updatedActivity
+        relinkActiveToNewest(identifier)
+    }
+
+    private func removeActive(_ identifier: UUID) {
+        guard let removed = active.removeValue(forKey: identifier) else { return }
+        if let previous = removed.previous {
+            active[previous]?.next = removed.next
+        } else {
+            oldestActiveIdentifier = removed.next
+        }
+        if let next = removed.next {
+            active[next]?.previous = removed.previous
+        } else {
+            newestActiveIdentifier = removed.previous
+        }
+    }
+
     private func appendHistory(_ activity: AppRoutingActivity) {
         let identifier = activity.flowIdentifier
-        history[identifier] = HistoryRecord(
+        history[identifier] = LinkedRecord(
             activity: activity,
             previous: newestHistoryIdentifier,
             next: nil

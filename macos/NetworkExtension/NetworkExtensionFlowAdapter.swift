@@ -5,6 +5,44 @@ import NetworkExtension
 import Security
 
 enum InitialFlowOwnershipPolicy {
+    private nonisolated(unsafe) static let tailscaleRequirement: SecRequirement? = {
+        let expression = #"anchor apple generic and identifier "io.tailscale.ipn.macsys.network-extension" and certificate leaf[subject.OU] = "W5364U7YZB""#
+        var requirement: SecRequirement?
+        guard SecRequirementCreateWithString(expression as CFString, [], &requirement) == errSecSuccess else {
+            return nil
+        }
+        return requirement
+    }()
+
+    private final class TailscaleAuditCache: @unchecked Sendable {
+        static let shared = TailscaleAuditCache()
+        private let lock = NSLock()
+        private var cache: [SourceAppAuditToken: Bool] = [:]
+        private var order: [SourceAppAuditToken] = []
+        private let capacity = 32
+
+        func lookup(_ token: SourceAppAuditToken) -> Bool? {
+            lock.lock()
+            defer { lock.unlock() }
+            return cache[token]
+        }
+
+        func store(_ token: SourceAppAuditToken, shouldEvaluate: Bool) {
+            lock.lock()
+            defer { lock.unlock() }
+            if cache[token] != nil {
+                cache[token] = shouldEvaluate
+                return
+            }
+            if order.count >= capacity {
+                let oldest = order.removeFirst()
+                cache.removeValue(forKey: oldest)
+            }
+            order.append(token)
+            cache[token] = shouldEvaluate
+        }
+    }
+
     static func shouldEvaluate(metadataSigningIdentifier: String) -> Bool {
         !TrustedMyproxyComponentPolicy().contains(
             metadataSigningIdentifier: metadataSigningIdentifier
@@ -16,16 +54,21 @@ enum InitialFlowOwnershipPolicy {
         guard shouldEvaluate(metadataSigningIdentifier: identifier) else { return false }
         guard identifier == "io.tailscale.ipn.macsys.network-extension",
               let audit = metadata.sourceAppAuditToken else { return true }
+        let token = try? SourceAppAuditToken(audit)
+        if let token, let cached = TailscaleAuditCache.shared.lookup(token) {
+            return cached
+        }
+        guard let requirement = tailscaleRequirement else { return true }
         let attributes = [kSecGuestAttributeAudit: audit as CFData] as CFDictionary
         var code: SecCode?
         guard SecCodeCopyGuestWithAttributes(nil, attributes, [], &code) == errSecSuccess,
               let code else { return true }
-        let expression = #"anchor apple generic and identifier "io.tailscale.ipn.macsys.network-extension" and certificate leaf[subject.OU] = "W5364U7YZB""#
-        var requirement: SecRequirement?
-        guard SecRequirementCreateWithString(expression as CFString, [], &requirement) == errSecSuccess,
-              let requirement else { return true }
         // Keep the tunnel's shared discovery and relay socket native in every routing mode.
-        return SecCodeCheckValidity(code, [], requirement) != errSecSuccess
+        let evaluate = SecCodeCheckValidity(code, [], requirement) != errSecSuccess
+        if let token {
+            TailscaleAuditCache.shared.store(token, shouldEvaluate: evaluate)
+        }
+        return evaluate
     }
 
     /// Returning `false` from an NE transparent provider preserves the original
@@ -98,7 +141,7 @@ final class NetworkExtensionFlowDecisionCoordinator: @unchecked Sendable {
 
     private let lock = NSLock()
     private let identityResolver = ProcessIdentityResolver()
-    private let identityCache = ProcessIdentityResolutionCache(capacity: 256)
+    private let identityCache = ProcessIdentityResolutionCache(capacity: 512)
     private let trustedComponentPolicy = TrustedMyproxyComponentPolicy()
     private let contextBuilder = FlowContextBuilder()
     private let decisionAdapter = FlowTrafficDecisionAdapter()
@@ -245,14 +288,55 @@ final class NetworkExtensionFlowDecisionCoordinator: @unchecked Sendable {
     /// restore it and apply the same rule. The port is unknown at lookup time;
     /// host capture rules carry no port ranges.
     func passesNatively(_ flow: NEAppProxyFlow, hostname: String) -> Bool {
+        // Fast O(1) short-circuit: when capture is enabled with a valid loaded
+        // configuration that has no enabled unconstrained (app-only) DIRECT rule,
+        // and hostname is pure ASCII and non-empty after stripping ASCII whitespace
+        // and an outer `[...]` pair (matching `FlowContextBuilder.makeDestination`),
+        // `passesNatively` is guaranteed to return false.
+        let utf8 = hostname.utf8
+        var isASCII = true
+        for b in utf8 where b >= 0x80 {
+            isASCII = false
+            break
+        }
+        if isASCII {
+            var start = utf8.startIndex
+            var end = utf8.endIndex
+            while start < end {
+                let b = utf8[start]
+                if b == 0x20 || (b >= 0x09 && b <= 0x0D) { utf8.formIndex(after: &start) } else { break }
+            }
+            while end > start {
+                let prev = utf8.index(before: end)
+                let b = utf8[prev]
+                if b == 0x20 || (b >= 0x09 && b <= 0x0D) { end = prev } else { break }
+            }
+            if start < end && utf8[start] == 0x5B { // '['
+                let last = utf8.index(before: end)
+                if last > start && utf8[last] == 0x5D { // ']'
+                    utf8.formIndex(after: &start)
+                    end = last
+                }
+            }
+            if start < end {
+                lock.lock()
+                let fastFalse = state.captureEnabled
+                    && state.preparedConfiguration.loadResult.snapshot != nil
+                    && !state.preparedConfiguration.hasEnabledUnconstrainedDirectRule
+                lock.unlock()
+                if fastFalse {
+                    return false
+                }
+            }
+        }
         let currentState = snapshotState()
-        let decision = decide(
+        let decision = decideDecisionOnly(
             flow: flow,
             endpoint: FlowRemoteEndpoint(host: hostname, port: "443"),
             transportProtocol: .tcp,
             state: currentState,
             remoteHostname: hostname
-        ).decision
+        )
         switch (decision.disposition, decision.reason) {
         case (.failOpen, _):
             return true
@@ -357,7 +441,10 @@ final class NetworkExtensionFlowDecisionCoordinator: @unchecked Sendable {
     }
 
     func currentRevision() -> UInt64 {
-        snapshotState().revision
+        lock.lock()
+        let rev = state.revision
+        lock.unlock()
+        return rev
     }
 
     @available(macOS, introduced: 14.0, obsoleted: 15.0)
@@ -375,6 +462,53 @@ final class NetworkExtensionFlowDecisionCoordinator: @unchecked Sendable {
             context: .failOpen(failure),
             captureEnabled: currentState.captureEnabled,
             mihomoAvailable: false
+        )
+    }
+
+    private func decideDecisionOnly(
+        flow: NEAppProxyFlow,
+        endpoint: FlowRemoteEndpoint,
+        transportProtocol: TransportProtocol,
+        state currentState: State,
+        remoteHostname: String? = nil
+    ) -> FlowTrafficDecision {
+        let metadata = flow.metaData
+        let applicationMetadata = FlowApplicationMetadata(
+            sourceAppAuditToken: metadata.sourceAppAuditToken,
+            sourceAppUniqueIdentifier: metadata.sourceAppUniqueIdentifier,
+            sourceAppSigningIdentifier: metadata.sourceAppSigningIdentifier
+        )
+        let identityResolution: ProcessIdentityResolution
+        if let auditTokenData = applicationMetadata.sourceAppAuditToken {
+            identityResolution = identityCache.resolve(
+                sourceAppAuditToken: auditTokenData,
+                using: identityResolver
+            )
+        } else {
+            identityResolution = .unavailable(.invalidAuditTokenLength(expected: 32, actual: 0))
+        }
+        let isTrustedMyproxyComponent = trustedComponentPolicy.contains(identityResolution)
+            || trustedComponentPolicy.contains(
+                metadataSigningIdentifier: applicationMetadata.sourceAppSigningIdentifier
+            )
+        let context = contextBuilder.resolve(
+            endpoint: endpoint,
+            remoteHostname: remoteHostname ?? flow.remoteHostname,
+            metadata: applicationMetadata,
+            identityResolution: identityResolution,
+            transportProtocol: transportProtocol,
+            isTrustedMyproxyComponent: isTrustedMyproxyComponent
+        )
+        let preliminaryDecision = decisionAdapter.decide(
+            preparedConfiguration: currentState.preparedConfiguration,
+            context: context,
+            captureEnabled: currentState.captureEnabled,
+            mihomoAvailable: !currentState.mihomoSOCKSConfigurations.isEmpty
+        )
+        return MihomoRouteAvailabilityPolicy.resolve(
+            preliminaryDecision,
+            availableRoutes: currentState.availableMihomoRoutes,
+            rulesByIdentifier: currentState.rulesByIdentifier
         )
     }
 
@@ -514,8 +648,17 @@ final class NetworkExtensionFlowDecisionCoordinator: @unchecked Sendable {
         }
         let source = resolvedContext?.source
         let resolvedDestination = resolvedContext?.destination
-        let endpointHost = endpoint.host.trimmingCharacters(in: .whitespacesAndNewlines)
-        let endpointAddress = try? IPAddress(endpointHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]")))
+        let ipAddressPresentation: String?
+        if let resolvedIP = resolvedDestination?.ipAddress {
+            ipAddressPresentation = resolvedIP.presentation
+        } else {
+            var host = endpoint.host.trimmingCharacters(in: .whitespacesAndNewlines)
+            if host.hasPrefix("["), host.hasSuffix("]") {
+                host.removeFirst()
+                host.removeLast()
+            }
+            ipAddressPresentation = IPAddress.parse(host)?.presentation
+        }
         let configuredAction = actionRequested(
             by: decision,
             rulesByIdentifier: state.rulesByIdentifier
@@ -524,13 +667,14 @@ final class NetworkExtensionFlowDecisionCoordinator: @unchecked Sendable {
         case .mihomo: false
         case .direct, .reject, .failOpen: true
         }
+        let now = Date()
 
         return AppRoutingActivity(
             flowIdentifier: flowIdentifier ?? UUID(),
             parentFlowIdentifier: parentFlowIdentifier,
             configurationRevision: state.revision,
-            startedAt: Date(),
-            endedAt: terminal ? Date() : nil,
+            startedAt: now,
+            endedAt: terminal ? now : nil,
             source: AppRoutingActivitySource(
                 processIdentifier: source?.processIdentifier ?? identity?.processIdentifier ?? 0,
                 processStartTime: source?.processStartTime ?? identity?.processStartTime,
@@ -542,7 +686,7 @@ final class NetworkExtensionFlowDecisionCoordinator: @unchecked Sendable {
             ),
             destination: AppRoutingActivityDestination(
                 hostname: resolvedDestination?.hostname ?? flow.remoteHostname,
-                ipAddress: resolvedDestination?.ipAddress?.presentation ?? endpointAddress?.presentation,
+                ipAddress: ipAddressPresentation,
                 port: resolvedDestination?.port ?? UInt16(endpoint.port) ?? 0
             ),
             transportProtocol: transportProtocol,

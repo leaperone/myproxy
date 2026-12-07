@@ -252,11 +252,21 @@ pub struct ActivityProcess {
     pub matcher: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ActivityBatch {
     #[serde(default)]
     entries: Vec<ActivityEntry>,
+    #[serde(default)]
+    next_cursor: u64,
+    #[serde(default)]
+    has_more: bool,
+    #[serde(default = "default_true")]
+    ok: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -291,38 +301,158 @@ pub fn recent_flows() -> Vec<String> {
 #[cfg(target_os = "macos")]
 const RECENT_FLOWS: u32 = 300;
 
+#[cfg(target_os = "macos")]
+mod activity_port_cache {
+    use super::ActivityProcess;
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::{Mutex, OnceLock};
+
+    pub(super) const MAX_CACHED_PORTS: usize = 2_000;
+
+    pub(super) struct Cache {
+        pub cursor: u64,
+        pub tick: u64,
+        pub ports: HashMap<u16, (ActivityProcess, u64)>,
+        pub order: VecDeque<(u16, u64)>,
+    }
+
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+
+    pub(super) fn lock() -> &'static Mutex<Cache> {
+        CACHE.get_or_init(|| {
+            Mutex::new(Cache {
+                cursor: 0,
+                tick: 0,
+                ports: HashMap::new(),
+                order: VecDeque::new(),
+            })
+        })
+    }
+
+    pub(super) fn clear() {
+        if let Ok(mut cache) = lock().lock() {
+            cache.cursor = 0;
+            cache.tick = 0;
+            cache.ports.clear();
+            cache.order.clear();
+        }
+    }
+
+    pub(super) fn snapshot(cache: &Cache) -> HashMap<u16, ActivityProcess> {
+        cache
+            .ports
+            .iter()
+            .map(|(&port, (proc_info, _))| (port, proc_info.clone()))
+            .collect()
+    }
+}
+
 /// Latest NE relay-port → process map. Empty when SE is off or the host cannot read activity.
 pub fn activity_process_by_port(
     system_extension: bool,
 ) -> std::collections::HashMap<u16, ActivityProcess> {
-    if !system_extension {
-        return std::collections::HashMap::new();
-    }
     #[cfg(target_os = "macos")]
-    if login_item::is_bundled() {
-        let value = unsafe { ffi::myproxy_ne_activity_batch(0, 500) };
-        if let Some(json) = take_error(value) {
-            if let Ok(batch) = serde_json::from_str::<ActivityBatch>(&json) {
-                return batch
-                    .entries
-                    .into_iter()
-                    .filter(|entry| {
-                        entry.relay_local_port > 0 && joinable_relay_state(&entry.relay_state)
-                    })
-                    .map(|entry| {
-                        (
-                            entry.relay_local_port,
-                            ActivityProcess {
-                                display: entry.process,
-                                matcher: entry.matcher,
-                            },
-                        )
-                    })
-                    .collect();
+    {
+        use std::collections::HashMap;
+
+        if !system_extension {
+            activity_port_cache::clear();
+            return HashMap::new();
+        }
+        if !login_item::is_bundled() {
+            return HashMap::new();
+        }
+
+        let cache_mutex = activity_port_cache::lock();
+        let start_cursor = cache_mutex.lock().map(|c| c.cursor).unwrap_or(0);
+        let mut cursor = start_cursor;
+        let mut reset = false;
+        let mut updates: Vec<(u16, ActivityProcess)> = Vec::new();
+        let mut any_ok = false;
+
+        for page in 0..4 {
+            let value = unsafe { ffi::myproxy_ne_activity_batch(cursor, 500) };
+            let Some(json) = take_error(value) else {
+                break;
+            };
+            let Ok(batch) = serde_json::from_str::<ActivityBatch>(&json) else {
+                break;
+            };
+            if !batch.ok {
+                // Transient IPC timeout/error: preserve cached ports without
+                // resetting or issuing a second blocking FFI call.
+                break;
+            }
+            any_ok = true;
+            if page == 0 && cursor > 0 && batch.next_cursor < cursor {
+                // Provider restarted and sequence reset below our cursor; re-sync from 0.
+                reset = true;
+                cursor = 0;
+                updates.clear();
+                continue;
+            }
+            for entry in batch.entries {
+                if entry.relay_local_port > 0 && joinable_relay_state(&entry.relay_state) {
+                    updates.push((
+                        entry.relay_local_port,
+                        ActivityProcess {
+                            display: entry.process,
+                            matcher: entry.matcher,
+                        },
+                    ));
+                }
+            }
+            let progressed = batch.next_cursor > cursor;
+            cursor = batch.next_cursor;
+            if !batch.has_more || !progressed {
+                break;
             }
         }
+
+        let Ok(mut cache) = cache_mutex.lock() else {
+            return updates.into_iter().collect();
+        };
+        if !any_ok {
+            return activity_port_cache::snapshot(&cache);
+        }
+        if reset {
+            cache.ports.clear();
+            cache.order.clear();
+        }
+        cache.cursor = cursor;
+        for (port, proc_info) in updates {
+            cache.tick = cache.tick.wrapping_add(1);
+            let stamp = cache.tick;
+            cache.ports.insert(port, (proc_info, stamp));
+            cache.order.push_back((port, stamp));
+        }
+        while cache.ports.len() > activity_port_cache::MAX_CACHED_PORTS {
+            let Some((evict_port, evict_stamp)) = cache.order.pop_front() else {
+                break;
+            };
+            if cache
+                .ports
+                .get(&evict_port)
+                .is_some_and(|(_, current_stamp)| *current_stamp == evict_stamp)
+            {
+                cache.ports.remove(&evict_port);
+            }
+        }
+        // Keep stale entries in `order` bounded too.
+        if cache.order.len() > activity_port_cache::MAX_CACHED_PORTS * 2 {
+            let cache = &mut *cache;
+            let ports = &cache.ports;
+            cache.order.retain(|(p, s)| {
+                ports.get(p).is_some_and(|(_, current)| *current == *s)
+            });
+        }
+        activity_port_cache::snapshot(&cache)
     }
-    std::collections::HashMap::new()
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = system_extension;
+        std::collections::HashMap::new()
+    }
 }
 
 /// Reads a bounded in-memory host snapshot. The host refreshes its existing
@@ -408,6 +538,7 @@ pub fn prepare_request(request: &EnableRequest) -> Result<()> {
     bail!("System Extension is macOS-only");
     #[cfg(target_os = "macos")]
     {
+        activity_port_cache::clear();
         if !login_item::is_bundled() {
             bail!("系统接管需要包含 Network Extension 的已签名 .app");
         }
@@ -675,6 +806,7 @@ pub fn enable_request_async(request: &EnableRequest) -> Result<()> {
     bail!("System Extension is macOS-only");
     #[cfg(target_os = "macos")]
     {
+        activity_port_cache::clear();
         if !login_item::is_bundled() {
             bail!("系统接管需要包含 Network Extension 的已签名 .app");
         }
@@ -698,6 +830,7 @@ pub fn enable_request_async(request: &EnableRequest) -> Result<()> {
                 message.unwrap_or_else(|| "系统接管请求提交失败".into())
             );
         }
+        activity_port_cache::clear();
         *LAST_SUBMITTED.lock().expect("ne last request") = Some(submitted);
         log::info(
             "ne",
@@ -725,6 +858,7 @@ pub fn disable_async() -> Result<()> {
     }
     #[cfg(target_os = "macos")]
     {
+        activity_port_cache::clear();
         if !login_item::is_bundled() {
             return Ok(());
         }

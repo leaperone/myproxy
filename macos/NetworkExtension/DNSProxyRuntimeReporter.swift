@@ -74,19 +74,20 @@ final class DNSProxyRuntimeReporter: @unchecked Sendable {
 
     func markRunning() throws {
         try mutateAndPublish { value, now in
-            guard !self.stopped else { return }
+            guard !self.stopped else { return false }
             value.phase = .running
             value.backendReady = true
             value.lastBackendAssociationAt = now
             value.updatedAt = now
+            return true
         }
     }
 
     func beginFlow(_ identifier: UUID, transportProtocol: TransportProtocol) {
         publishBestEffort { value, now in
-            guard !self.stopped else { return }
+            guard !self.stopped else { return false }
             guard self.flows[identifier] == nil,
-                  !self.terminalFlowIdentifiers.contains(identifier) else { return }
+                  !self.terminalFlowIdentifiers.contains(identifier) else { return false }
             self.flows[identifier] = FlowState(transportProtocol: transportProtocol)
             value.totalFlows = Self.increment(value.totalFlows)
             switch transportProtocol {
@@ -94,6 +95,7 @@ final class DNSProxyRuntimeReporter: @unchecked Sendable {
             case .udp: value.activeUDPFlows = Self.increment(value.activeUDPFlows)
             }
             value.updatedAt = now
+            return true
         }
     }
 
@@ -103,8 +105,8 @@ final class DNSProxyRuntimeReporter: @unchecked Sendable {
         transportProtocol: TransportProtocol
     ) {
         publishBestEffort { value, now in
-            guard !self.stopped else { return }
-            guard !self.terminalFlowIdentifiers.contains(flowIdentifier) else { return }
+            guard !self.stopped else { return false }
+            guard !self.terminalFlowIdentifiers.contains(flowIdentifier) else { return false }
             if self.flows[flowIdentifier] == nil {
                 self.flows[flowIdentifier] = FlowState(
                     transportProtocol: transportProtocol
@@ -115,7 +117,7 @@ final class DNSProxyRuntimeReporter: @unchecked Sendable {
                 case .udp: value.activeUDPFlows = Self.increment(value.activeUDPFlows)
                 }
             }
-            guard var flow = self.flows[flowIdentifier], !flow.terminal else { return }
+            guard var flow = self.flows[flowIdentifier], !flow.terminal else { return false }
             let uploadDelta = Self.delta(
                 new: snapshot.uploadBytes,
                 old: flow.uploadBytes
@@ -163,6 +165,7 @@ final class DNSProxyRuntimeReporter: @unchecked Sendable {
                 self.flows[flowIdentifier] = flow
             }
             value.updatedAt = now
+            return true
         }
     }
 
@@ -196,12 +199,13 @@ final class DNSProxyRuntimeReporter: @unchecked Sendable {
 
     func markBackendUnavailable(_ category: DNSProxyFailureCategory) {
         publishBestEffort { value, now in
-            guard !self.stopped else { return }
+            guard !self.stopped else { return false }
             value.phase = .running
             value.backendReady = false
             value.lastFailureAt = now
             value.failureCategory = category
             value.updatedAt = now
+            return true
         }
     }
 
@@ -210,10 +214,11 @@ final class DNSProxyRuntimeReporter: @unchecked Sendable {
     /// the entire provider appear offline.
     func recordFlowFailure(_ category: DNSProxyFailureCategory) {
         publishBestEffort { value, now in
-            guard !self.stopped else { return }
+            guard !self.stopped else { return false }
             value.lastFailureAt = now
             value.failureCategory = category
             value.updatedAt = now
+            return true
         }
     }
 
@@ -242,13 +247,15 @@ final class DNSProxyRuntimeReporter: @unchecked Sendable {
             self.terminalFlowIdentifiers.removeAll(keepingCapacity: false)
             self.terminalFlowOrder.removeAll(keepingCapacity: false)
             self.terminalFlowEvictionIndex = 0
+            return true
         }
     }
 
     private func recordHeartbeat() {
         publishBestEffort { value, now in
-            guard !self.stopped else { return }
+            guard !self.stopped else { return false }
             value.updatedAt = now
+            return true
         }
     }
 
@@ -266,17 +273,17 @@ final class DNSProxyRuntimeReporter: @unchecked Sendable {
     }
 
     private func publishBestEffort(
-        _ mutation: (inout DNSProxyRuntimeStatus, Date) -> Void
+        _ mutation: (inout DNSProxyRuntimeStatus, Date) -> Bool
     ) {
         try? mutateAndPublish(mutation)
     }
 
     private func mutateAndPublish(
-        _ mutation: (inout DNSProxyRuntimeStatus, Date) -> Void
+        _ mutation: (inout DNSProxyRuntimeStatus, Date) -> Bool
     ) throws {
         lock.lock()
         defer { lock.unlock() }
-        mutation(&status, Date())
+        guard mutation(&status, Date()) else { return }
         try registry.publish(status)
     }
 

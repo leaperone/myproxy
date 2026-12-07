@@ -327,7 +327,29 @@ actor AppleTransparentProxyManager {
     private func send(
         _ request: ProviderControlRequest
     ) async throws -> HostProviderControlResponse {
-        try await reload()
+        if manager == nil {
+            try await reload()
+        }
+        let retryable: Bool = switch request.command {
+        case .status, .dnsStatus, .activity: true
+        case .quiesce, .applyConfiguration, .prepareDNS, .clearActivity: false
+        }
+        do {
+            return try await sendOnCurrentManager(request)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            guard retryable else { throw error }
+            // If the cached manager/session became stale on a read-only poll,
+            // reload once from preferences and retry before propagating.
+            try await reload()
+            return try await sendOnCurrentManager(request)
+        }
+    }
+
+    private func sendOnCurrentManager(
+        _ request: ProviderControlRequest
+    ) async throws -> HostProviderControlResponse {
         guard let manager else {
             throw NetworkExtensionControlFailure(
                 operation: .configureTransparentProxy,

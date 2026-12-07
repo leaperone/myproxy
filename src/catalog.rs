@@ -45,16 +45,18 @@ impl Strategy {
     /// Saved intent may refer to nodes from subscriptions that have not refreshed yet.
     pub fn validate_catalog(&self, catalog: &Catalog) -> Result<()> {
         catalog.validate()?;
+        let group_names: HashSet<String> = self
+            .groups
+            .iter()
+            .map(|group| group.name.to_ascii_lowercase())
+            .collect();
         for node in &catalog.nodes {
-            if self
-                .groups
-                .iter()
-                .any(|group| group.name.eq_ignore_ascii_case(&node.name))
-            {
+            if group_names.contains(&node.name.to_ascii_lowercase()) {
                 anyhow::bail!("node name conflicts with a group: {}", node.name);
             }
         }
-        let has_node = |name: &str| catalog.nodes.iter().any(|node| node.name == name);
+        let node_names: HashSet<&str> = catalog.nodes.iter().map(|node| node.name.as_str()).collect();
+        let has_node = |name: &str| node_names.contains(name);
         for set in &self.rule_sets {
             self.validate_target(&set.via, Some(&has_node))
                 .with_context(|| format!("rule {} target", set.name))?;
@@ -139,12 +141,15 @@ impl Catalog {
     }
 
     pub fn fetch_failure_count(&self) -> usize {
-        let mut names: Vec<_> = self.subscription_urls.keys().collect();
-        names.sort();
-        names
-            .into_iter()
-            .filter(|name| self.subscription_warning(name).is_some())
-            .count()
+        let mut failed: HashSet<&str> = HashSet::new();
+        for item in &self.excluded {
+            if item.reason.starts_with("fetch failed:")
+                && self.subscription_urls.contains_key(&item.subscription)
+            {
+                failed.insert(item.subscription.as_str());
+            }
+        }
+        failed.len()
     }
 
     pub fn filter_excluded_count(&self) -> usize {
@@ -423,26 +428,63 @@ fn proxies_from_yaml(text: &str) -> Result<Vec<serde_yaml::Value>> {
     }
 }
 
+pub fn known_node_names(catalog: &Catalog) -> HashSet<&str> {
+    catalog.nodes.iter().map(|node| node.name.as_str()).collect()
+}
+
 pub fn resolve_group_members(group: &crate::strategy::Group, catalog: &Catalog) -> Vec<String> {
+    if group.include.is_empty() {
+        let empty: HashSet<&str> = HashSet::new();
+        return resolve_group_members_inner(group, catalog, &empty);
+    }
+    let known = known_node_names(catalog);
+    resolve_group_members_inner(group, catalog, &known)
+}
+
+pub fn resolve_group_members_with_known(
+    group: &crate::strategy::Group,
+    catalog: &Catalog,
+    known: &HashSet<&str>,
+) -> Vec<String> {
+    resolve_group_members_inner(group, catalog, known)
+}
+
+fn resolve_group_members_inner(
+    group: &crate::strategy::Group,
+    catalog: &Catalog,
+    known: &HashSet<&str>,
+) -> Vec<String> {
     // Pin order is fallback/select priority. Do not alpha-sort: flag-prefixed
     // names would otherwise become the implicit first member.
     let mut names: Vec<String> = Vec::new();
     let mut seen: HashSet<&str> = HashSet::new();
-    let known: HashSet<&str> = catalog.nodes.iter().map(|node| node.name.as_str()).collect();
+    let excluded: HashSet<&str> = group.exclude.iter().map(String::as_str).collect();
     for pin in &group.include {
-        if !known.contains(pin.as_str()) || group.exclude.iter().any(|excluded| excluded == pin) {
+        if !known.contains(pin.as_str()) || excluded.contains(pin.as_str()) {
             continue;
         }
         if seen.insert(pin.as_str()) {
             names.push(pin.clone());
         }
     }
-    let name_contains = lowered_patterns(&group.name_contains);
-    let name_excludes = lowered_patterns(&group.name_excludes);
+    let name_contains = compiled_patterns(&group.name_contains);
+    let name_excludes = compiled_patterns(&group.name_excludes);
+    let needs_chars = name_contains.iter().any(NamePattern::is_wildcard)
+        || name_excludes.iter().any(NamePattern::is_wildcard);
+    let mut char_buf: Vec<char> = Vec::new();
     for node in &catalog.nodes {
-        if !seen.contains(node.name.as_str())
-            && group_accepts(group, node, &name_contains, &name_excludes)
-        {
+        if seen.contains(node.name.as_str()) {
+            continue;
+        }
+        if group_accepts(
+            group,
+            node,
+            &excluded,
+            &name_contains,
+            &name_excludes,
+            needs_chars,
+            &mut char_buf,
+        ) {
             seen.insert(&node.name);
             names.push(node.name.clone());
         }
@@ -452,7 +494,17 @@ pub fn resolve_group_members(group: &crate::strategy::Group, catalog: &Catalog) 
 
 /// Pins whose node no longer exists in the catalog; resolution skips them.
 pub fn missing_pins<'a>(group: &'a crate::strategy::Group, catalog: &Catalog) -> Vec<&'a str> {
-    let known: HashSet<&str> = catalog.nodes.iter().map(|node| node.name.as_str()).collect();
+    if group.include.is_empty() {
+        return Vec::new();
+    }
+    let known = known_node_names(catalog);
+    missing_pins_with_known(group, &known)
+}
+
+pub fn missing_pins_with_known<'a>(
+    group: &'a crate::strategy::Group,
+    known: &HashSet<&str>,
+) -> Vec<&'a str> {
     group
         .include
         .iter()
@@ -461,11 +513,38 @@ pub fn missing_pins<'a>(group: &'a crate::strategy::Group, catalog: &Catalog) ->
         .collect()
 }
 
-fn lowered_patterns(patterns: &[String]) -> Vec<String> {
+enum NamePattern {
+    Substring(String),
+    Wildcard(Vec<char>),
+}
+
+impl NamePattern {
+    fn is_wildcard(&self) -> bool {
+        matches!(self, Self::Wildcard(_))
+    }
+
+    fn matches(&self, text: &str, text_chars: &[char]) -> bool {
+        match self {
+            Self::Substring(sub) => text.contains(sub.as_str()),
+            Self::Wildcard(pat) => wildcard_match(pat, text_chars),
+        }
+    }
+}
+
+fn compiled_patterns(patterns: &[String]) -> Vec<NamePattern> {
     patterns
         .iter()
-        .map(|pattern| pattern.trim().to_lowercase())
-        .filter(|pattern| !pattern.is_empty())
+        .filter_map(|pattern| {
+            let lowered = pattern.trim().to_lowercase();
+            if lowered.is_empty() {
+                return None;
+            }
+            if lowered.contains('*') || lowered.contains('?') {
+                Some(NamePattern::Wildcard(lowered.chars().collect()))
+            } else {
+                Some(NamePattern::Substring(lowered))
+            }
+        })
         .collect()
 }
 
@@ -476,22 +555,32 @@ pub fn count_group_members(group: &crate::strategy::Group, catalog: &Catalog) ->
 fn group_accepts(
     group: &crate::strategy::Group,
     node: &Node,
-    name_contains: &[String],
-    name_excludes: &[String],
+    excluded: &HashSet<&str>,
+    name_contains: &[NamePattern],
+    name_excludes: &[NamePattern],
+    needs_chars: bool,
+    char_buf: &mut Vec<char>,
 ) -> bool {
-    if group.exclude.iter().any(|n| n == &node.name) {
+    if excluded.contains(node.name.as_str()) {
         return false;
-    }
-    if group.include.iter().any(|n| n == &node.name) {
-        return true;
     }
     if !source_matches(group, node) {
         return false;
     }
+    if name_excludes.is_empty() && group.all_nodes {
+        return true;
+    }
+    if name_excludes.is_empty() && name_contains.is_empty() {
+        return false;
+    }
     let text = node.name.to_lowercase();
+    if needs_chars {
+        char_buf.clear();
+        char_buf.extend(text.chars());
+    }
     if name_excludes
         .iter()
-        .any(|pattern| name_matches_pattern(&text, pattern))
+        .any(|pattern| pattern.matches(&text, char_buf))
     {
         return false;
     }
@@ -500,18 +589,7 @@ fn group_accepts(
     }
     name_contains
         .iter()
-        .any(|pattern| name_matches_pattern(&text, pattern))
-}
-
-/// `text` and `pattern` are already lowercased; `pattern` is trimmed and non-empty.
-fn name_matches_pattern(text: &str, pattern: &str) -> bool {
-    if !pattern.contains('*') && !pattern.contains('?') {
-        return text.contains(pattern);
-    }
-    wildcard_match(
-        &pattern.chars().collect::<Vec<_>>(),
-        &text.chars().collect::<Vec<_>>(),
-    )
+        .any(|pattern| pattern.matches(&text, char_buf))
 }
 
 fn wildcard_match(pattern: &[char], value: &[char]) -> bool {
@@ -543,9 +621,10 @@ fn source_matches(group: &crate::strategy::Group, node: &Node) -> bool {
     if group.sources.is_empty() {
         return true;
     }
-    group.sources.iter().any(|source| {
-        source.eq_ignore_ascii_case(&node.subscription) || source == &node.subscription
-    })
+    group
+        .sources
+        .iter()
+        .any(|source| source.eq_ignore_ascii_case(&node.subscription))
 }
 
 #[cfg(test)]

@@ -66,8 +66,7 @@ pub fn ensure_domains() -> Vec<String> {
 /// Reused by explicit subscription/list refresh; a bad download never replaces
 /// the last valid file consumed by either the host or Mihomo rule provider.
 pub fn refresh_domains() -> Result<Vec<String>> {
-    fetch_list()?;
-    Ok(load_domains())
+    fetch_list()
 }
 
 pub fn parse_payload(text: &str) -> Vec<String> {
@@ -133,7 +132,9 @@ pub fn domain_matches(kind: &str, value: &str, domain: &str) -> bool {
 
 fn suffix_match(suffix: &str, domain: &str) -> bool {
     let suffix = suffix.trim_start_matches('.');
-    domain == suffix || domain.ends_with(&format!(".{suffix}"))
+    domain
+        .strip_suffix(suffix)
+        .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
 }
 
 fn normalize_entry(item: &str) -> Option<String> {
@@ -157,7 +158,7 @@ fn normalize_entry(item: &str) -> Option<String> {
     Some(item)
 }
 
-fn fetch_list() -> Result<()> {
+fn fetch_list() -> Result<Vec<String>> {
     let path = list_path()?;
     let body = ureq::get(LIST_URL)
         .timeout(Duration::from_secs(8))
@@ -165,7 +166,8 @@ fn fetch_list() -> Result<()> {
         .with_context(|| format!("GET {LIST_URL}"))?
         .into_string()
         .context("read gfw list")?;
-    if parse_payload(&body).is_empty() {
+    let domains = parse_payload(&body);
+    if domains.is_empty() {
         bail!("GFWList download contains no valid domains");
     }
     let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
@@ -175,7 +177,7 @@ fn fetch_list() -> Result<()> {
         return Err(error).context("publish GFWList candidate");
     }
     log::info("gfw", format!("cached {}", path.display()));
-    Ok(())
+    Ok(domains)
 }
 
 #[cfg(test)]
