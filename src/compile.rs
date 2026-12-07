@@ -48,6 +48,10 @@ const DNS_IPV4_ONLY_NAMESERVERS: [&str; 2] = [
     "udp://8.8.8.8#disable-ipv6=true&disable-qtype-64=true&disable-qtype-65=true",
 ];
 
+/// DIRECT dials resolve here: overseas resolvers hand mainland CDNs (bilibili,
+/// hdslb) their overseas edges. Proxied flows and rule matching keep `nameserver`.
+const DNS_DIRECT_NAMESERVERS: [&str; 2] = ["223.5.5.5", "119.29.29.29"];
+
 /// Health-check URL for fallback / url-test groups.
 const AUTO_GROUP_PROBE_URL: &str = "https://www.gstatic.com/generate_204";
 /// Seconds between member probes. 300 left a dead `now` selected for minutes.
@@ -577,6 +581,12 @@ fn insert_dns(root: &mut serde_yaml::Mapping, hijack: bool, strategy: &Strategy)
         "proxy-server-nameserver".into(),
         yaml_strings(&["8.8.8.8", "1.1.1.1"]),
     );
+    dns.insert(
+        "direct-nameserver".into(),
+        yaml_strings(&DNS_DIRECT_NAMESERVERS),
+    );
+    // Keep IPv4-only nameserver-policy domains IPv4-only on DIRECT too.
+    dns.insert("direct-nameserver-follow-policy".into(), true.into());
     root.insert("dns".into(), serde_yaml::Value::Mapping(dns));
 
     if hijack {
@@ -1109,6 +1119,19 @@ mod tests {
                 .map(|resolver| resolver.to_string())
                 .collect::<Vec<_>>(),
             "the Network Extension relays system DNS to these resolvers, so the lists must agree"
+        );
+    }
+
+    #[test]
+    fn direct_dials_resolve_through_domestic_nameservers() {
+        let mut root = serde_yaml::Mapping::new();
+        insert_dns(&mut root, false, &Strategy::default());
+        let dns = root["dns"].as_mapping().expect("dns mapping");
+
+        assert_eq!(dns["direct-nameserver"], yaml_strings(&DNS_DIRECT_NAMESERVERS));
+        assert_eq!(
+            dns["direct-nameserver-follow-policy"],
+            serde_yaml::Value::Bool(true)
         );
     }
 
