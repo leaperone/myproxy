@@ -123,6 +123,7 @@ final class UDPFlowSession: @unchecked Sendable {
 
     private let flow: NEAppProxyUDPFlow
     private let initialPlan: UDPFlowInterceptionPlan
+    private let propagateSourceMetadata: Bool
     private let queue: DispatchQueue
     private let queryScope: @Sendable (Data) -> DNSQueryScope?
     private let planner: @Sendable (SOCKS5Endpoint, DNSQueryScope?) -> UDPFlowInterceptionPlan
@@ -160,6 +161,7 @@ final class UDPFlowSession: @unchecked Sendable {
         id: UUID,
         flow: NEAppProxyUDPFlow,
         initialPlan: UDPFlowInterceptionPlan,
+        propagateSourceMetadata: Bool = true,
         queryScope: @escaping @Sendable (Data) -> DNSQueryScope?,
         planner: @escaping @Sendable (SOCKS5Endpoint, DNSQueryScope?) -> UDPFlowInterceptionPlan,
         revisionProvider: @escaping @Sendable () -> UInt64,
@@ -173,6 +175,7 @@ final class UDPFlowSession: @unchecked Sendable {
         self.id = id
         self.flow = flow
         self.initialPlan = initialPlan
+        self.propagateSourceMetadata = propagateSourceMetadata
         self.queryScope = queryScope
         self.planner = planner
         self.revisionProvider = revisionProvider
@@ -469,6 +472,7 @@ final class UDPFlowSession: @unchecked Sendable {
             activityIdentifier: record.plan.activity.flowIdentifier,
             endpoint: record.plan.directDestination ?? record.key.destination,
             note: note,
+            propagateSourceMetadata: propagateSourceMetadata,
             observer: observerFactory(record.plan.activity.flowIdentifier),
             ready: conversationReady,
             response: conversationResponse,
@@ -812,12 +816,14 @@ private final class DirectUDPConversation: UDPConversation, @unchecked Sendable 
     private let queue: DispatchQueue
     private let flow: NEAppProxyUDPFlow
     private let note: String?
+    private let propagateSourceMetadata: Bool
     private let reporter: AppRoutingRelayActivityReporter
     private let readyCallback: @Sendable (UUID) -> Void
     private let responseCallback: @Sendable (UUID, UDPFlowDatagram) -> Void
     private let failureCallback:
         @Sendable (UUID, Error, UDPConversationFailureStage) -> Void
     private var connection: NWConnection?
+    private var loopbackSocket: LoopbackUDPSocket?
     private var ready = false
     private var receiveInFlight = false
     private var finished = false
@@ -834,6 +840,7 @@ private final class DirectUDPConversation: UDPConversation, @unchecked Sendable 
         activityIdentifier: UUID,
         endpoint: SOCKS5Endpoint,
         note: String?,
+        propagateSourceMetadata: Bool = true,
         observer: @escaping @Sendable (AppRoutingRelaySnapshot) -> Void,
         ready: @escaping @Sendable (UUID) -> Void,
         response: @escaping @Sendable (UUID, UDPFlowDatagram) -> Void,
@@ -844,6 +851,7 @@ private final class DirectUDPConversation: UDPConversation, @unchecked Sendable 
         self.activityIdentifier = activityIdentifier
         self.endpoint = endpoint
         self.note = note
+        self.propagateSourceMetadata = propagateSourceMetadata
         readyCallback = ready
         responseCallback = response
         failureCallback = failure
@@ -852,8 +860,26 @@ private final class DirectUDPConversation: UDPConversation, @unchecked Sendable 
 
     func start() {
         do {
-            guard endpoint.port > 0,
-                  let port = NWEndpoint.Port(rawValue: endpoint.port),
+            guard endpoint.port > 0 else {
+                throw UDPFlowSessionError.unsupportedDestination
+            }
+            if let address = endpoint.address.ipAddress, address.isLoopback {
+                report(.connecting)
+                let socket = LoopbackUDPSocket(
+                    address: address,
+                    port: endpoint.port,
+                    queue: queue
+                )
+                let boundPort = try socket.start()
+                loopbackSocket = socket
+                ready = true
+                localPort = boundPort
+                report(.ready)
+                readyCallback(id)
+                receiveNext()
+                return
+            }
+            guard let port = NWEndpoint.Port(rawValue: endpoint.port),
                   let host = endpoint.address.ipAddress?.presentation
                     ?? endpoint.address.domain else {
                 throw UDPFlowSessionError.unsupportedDestination
@@ -861,7 +887,7 @@ private final class DirectUDPConversation: UDPConversation, @unchecked Sendable 
             report(.connecting)
             let parameters = NWParameters.udp
             parameters.preferNoProxies = true
-            if #available(macOS 15.0, *) {
+            if propagateSourceMetadata, #available(macOS 15.0, *) {
                 flow.setMetadata(on: parameters)
             }
             let connection = NWConnection(
@@ -884,7 +910,30 @@ private final class DirectUDPConversation: UDPConversation, @unchecked Sendable 
         _ payload: Data,
         completion: @escaping @Sendable (Error?) -> Void
     ) {
-        guard !finished, ready, let connection else {
+        guard !finished, ready else {
+            completion(UDPFlowSessionError.directConnectionFailed("The connection is not ready."))
+            return
+        }
+        if let loopbackSocket {
+            loopbackSocket.send(payload) { [weak self] error in
+                guard let self else { return }
+                if let error {
+                    let failure = UDPFlowSessionError.directConnectionFailed(
+                        error.localizedDescription
+                    )
+                    completion(failure)
+                    self.fail(failure, stage: .relaying)
+                    return
+                }
+                self.byteLedger.recordUpstreamAccepted(payload.count)
+                self.uploadDatagrams = Self.increment(self.uploadDatagrams)
+                self.lastPayloadAt = Date()
+                self.report(.relaying)
+                completion(nil)
+            }
+            return
+        }
+        guard let connection else {
             completion(UDPFlowSessionError.directConnectionFailed("The connection is not ready."))
             return
         }
@@ -935,6 +984,8 @@ private final class DirectUDPConversation: UDPConversation, @unchecked Sendable 
         connection?.stateUpdateHandler = nil
         connection?.cancel()
         connection = nil
+        loopbackSocket?.cancel()
+        loopbackSocket = nil
         if reportTerminal {
             report(error == nil ? .completed : .failed, error: error?.localizedDescription)
         }
@@ -965,7 +1016,33 @@ private final class DirectUDPConversation: UDPConversation, @unchecked Sendable 
     }
 
     private func receiveNext() {
-        guard !finished, ready, !receiveInFlight, let connection else { return }
+        guard !finished, ready, !receiveInFlight else { return }
+        if let loopbackSocket {
+            receiveInFlight = true
+            loopbackSocket.receiveMessage { [weak self] data, error in
+                guard let self else { return }
+                self.receiveInFlight = false
+                if let error {
+                    self.fail(
+                        UDPFlowSessionError.directConnectionFailed(error.localizedDescription),
+                        stage: .relaying
+                    )
+                    return
+                }
+                guard let data else {
+                    self.receiveNext()
+                    return
+                }
+                self.byteLedger.recordUpstreamReceived(data.count)
+                self.lastPayloadAt = Date()
+                self.responseCallback(
+                    self.id,
+                    UDPFlowDatagram(payload: data, endpoint: self.endpoint)
+                )
+            }
+            return
+        }
+        guard let connection else { return }
         receiveInFlight = true
         connection.receiveMessage { [weak self] data, _, isComplete, error in
             guard let self else { return }
@@ -1042,8 +1119,8 @@ private final class MihomoUDPConversation: UDPConversation, @unchecked Sendable 
     private let responseCallback: @Sendable (UUID, UDPFlowDatagram) -> Void
     private let failureCallback:
         @Sendable (UUID, Error, UDPConversationFailureStage) -> Void
-    private var controlConnection: NWConnection?
-    private var udpConnection: NWConnection?
+    private var controlConnection: LoopbackTCPSocket?
+    private var udpConnection: LoopbackUDPSocket?
     private var startupTimeout: DispatchWorkItem?
     private var methodDecoder = SOCKS5MethodSelectionDecoder()
     private var authenticationDecoder = SOCKS5UsernamePasswordResponseDecoder()
@@ -1082,16 +1159,12 @@ private final class MihomoUDPConversation: UDPConversation, @unchecked Sendable 
     func start() {
         guard !finished else { return }
         report(.connecting)
-        let connection = NWConnection(
-            host: proxy.networkHost,
-            port: proxy.networkPort,
-            using: .tcp
+        let connection = LoopbackTCPSocket(
+            address: proxy.loopbackAddress,
+            port: proxy.port,
+            queue: queue
         )
         controlConnection = connection
-        connection.stateUpdateHandler = { [weak self] state in
-            guard let self else { return }
-            self.handleControlState(state)
-        }
         let timeout = DispatchWorkItem { [weak self] in
             self?.fail(
                 UDPFlowSessionError.mihomoSetupFailed("The association timed out."),
@@ -1100,7 +1173,22 @@ private final class MihomoUDPConversation: UDPConversation, @unchecked Sendable 
         }
         startupTimeout = timeout
         queue.asyncAfter(deadline: .now() + .seconds(10), execute: timeout)
-        connection.start(queue: queue)
+        connection.start(
+            onReady: { [weak self] _ in
+                guard let self, !self.finished, !self.handshakeStarted else { return }
+                self.handshakeStarted = true
+                self.beginHandshake()
+            },
+            onFailure: { [weak self] error in
+                guard let self, !self.finished else { return }
+                self.fail(
+                    self.ready
+                        ? UDPFlowSessionError.mihomoRelayFailed(error.localizedDescription)
+                        : UDPFlowSessionError.mihomoSetupFailed(error.localizedDescription),
+                    stage: self.ready ? .relaying : .setup
+                )
+            }
+        )
     }
 
     func send(
@@ -1115,27 +1203,22 @@ private final class MihomoUDPConversation: UDPConversation, @unchecked Sendable 
             let wire = try SOCKS5Codec.encodeUDPDatagram(
                 SOCKS5UDPDatagram(destination: endpoint, payload: payload)
             )
-            udpConnection.send(
-                content: wire,
-                contentContext: .defaultMessage,
-                isComplete: true,
-                completion: .contentProcessed { [weak self] error in
-                    guard let self else { return }
-                    if let error {
-                        let failure = UDPFlowSessionError.mihomoRelayFailed(
-                            error.localizedDescription
-                        )
-                        completion(failure)
-                        self.fail(failure, stage: .relaying)
-                        return
-                    }
-                    self.byteLedger.recordUpstreamAccepted(payload.count)
-                    self.uploadDatagrams = Self.increment(self.uploadDatagrams)
-                    self.lastPayloadAt = Date()
-                    self.report(.relaying)
-                    completion(nil)
+            udpConnection.send(wire) { [weak self] error in
+                guard let self else { return }
+                if let error {
+                    let failure = UDPFlowSessionError.mihomoRelayFailed(
+                        error.localizedDescription
+                    )
+                    completion(failure)
+                    self.fail(failure, stage: .relaying)
+                    return
                 }
-            )
+                self.byteLedger.recordUpstreamAccepted(payload.count)
+                self.uploadDatagrams = Self.increment(self.uploadDatagrams)
+                self.lastPayloadAt = Date()
+                self.report(.relaying)
+                completion(nil)
+            }
         } catch {
             completion(error)
             fail(error, stage: .relaying)
@@ -1165,39 +1248,12 @@ private final class MihomoUDPConversation: UDPConversation, @unchecked Sendable 
         finished = true
         startupTimeout?.cancel()
         startupTimeout = nil
-        controlConnection?.stateUpdateHandler = nil
         controlConnection?.cancel()
         controlConnection = nil
-        udpConnection?.stateUpdateHandler = nil
         udpConnection?.cancel()
         udpConnection = nil
         if reportTerminal {
             report(error == nil ? .completed : .failed, error: error?.localizedDescription)
-        }
-    }
-
-    private func handleControlState(_ state: NWConnection.State) {
-        guard !finished else { return }
-        switch state {
-        case .ready where !handshakeStarted:
-            handshakeStarted = true
-            beginHandshake()
-        case let .failed(error):
-            fail(
-                ready
-                    ? UDPFlowSessionError.mihomoRelayFailed(error.localizedDescription)
-                    : UDPFlowSessionError.mihomoSetupFailed(error.localizedDescription),
-                stage: ready ? .relaying : .setup
-            )
-        case .cancelled:
-            fail(
-                ready
-                    ? UDPFlowSessionError.mihomoRelayFailed("The control connection closed.")
-                    : UDPFlowSessionError.mihomoSetupFailed("The control connection closed."),
-                stage: ready ? .relaying : .setup
-            )
-        default:
-            break
         }
     }
 
@@ -1285,8 +1341,8 @@ private final class MihomoUDPConversation: UDPConversation, @unchecked Sendable 
                     throw UDPFlowRelayError.unexpectedControlData
                 }
                 let relay = try self.normalizedRelayEndpoint(bound)
-                self.monitorControlConnection()
                 try self.startUDPConnection(to: relay)
+                self.monitorControlConnection()
             } catch {
                 self.fail(error, stage: .setup)
             }
@@ -1311,52 +1367,26 @@ private final class MihomoUDPConversation: UDPConversation, @unchecked Sendable 
     }
 
     private func startUDPConnection(to endpoint: SOCKS5Endpoint) throws {
-        guard let host = endpoint.address.ipAddress?.presentation
-                ?? endpoint.address.domain,
-              let port = NWEndpoint.Port(rawValue: endpoint.port) else {
+        guard !finished else { return }
+        guard let address = endpoint.address.ipAddress,
+              address.isLoopback,
+              endpoint.port > 0 else {
             throw UDPFlowRelayError.invalidRelayEndpoint
         }
-        let connection = NWConnection(
-            host: NWEndpoint.Host(host),
-            port: port,
-            using: .udp
+        let connection = LoopbackUDPSocket(
+            address: address,
+            port: endpoint.port,
+            queue: queue
         )
+        let boundPort = try connection.start()
         udpConnection = connection
-        connection.stateUpdateHandler = { [weak self] state in
-            guard let self else { return }
-            self.handleUDPState(state)
-        }
-        connection.start(queue: queue)
-    }
-
-    private func handleUDPState(_ state: NWConnection.State) {
-        guard !finished else { return }
-        switch state {
-        case .ready where !ready:
-            ready = true
-            startupTimeout?.cancel()
-            startupTimeout = nil
-            localPort = Self.localPort(of: udpConnection)
-            report(.ready)
-            readyCallback(id)
-            receiveNext()
-        case let .failed(error):
-            fail(
-                ready
-                    ? UDPFlowSessionError.mihomoRelayFailed(error.localizedDescription)
-                    : UDPFlowSessionError.mihomoSetupFailed(error.localizedDescription),
-                stage: ready ? .relaying : .setup
-            )
-        case .cancelled:
-            fail(
-                ready
-                    ? UDPFlowSessionError.mihomoRelayFailed("The UDP relay closed.")
-                    : UDPFlowSessionError.mihomoSetupFailed("The UDP relay closed."),
-                stage: ready ? .relaying : .setup
-            )
-        default:
-            break
-        }
+        ready = true
+        startupTimeout?.cancel()
+        startupTimeout = nil
+        localPort = boundPort
+        report(.ready)
+        readyCallback(id)
+        receiveNext()
     }
 
     private func sendControl(
@@ -1364,20 +1394,17 @@ private final class MihomoUDPConversation: UDPConversation, @unchecked Sendable 
         then next: @escaping @Sendable () -> Void
     ) throws {
         guard let controlConnection else { throw UDPFlowRelayError.controlConnectionClosed }
-        controlConnection.send(
-            content: data,
-            completion: .contentProcessed { [weak self] error in
-                guard let self else { return }
-                if let error {
-                    self.fail(
-                        UDPFlowSessionError.mihomoSetupFailed(error.localizedDescription),
-                        stage: .setup
-                    )
-                } else if !self.finished {
-                    next()
-                }
+        controlConnection.send(data) { [weak self] error in
+            guard let self else { return }
+            if let error {
+                self.fail(
+                    UDPFlowSessionError.mihomoSetupFailed(error.localizedDescription),
+                    stage: .setup
+                )
+            } else if !self.finished {
+                next()
             }
-        )
+        }
     }
 
     private func receiveControlChunk(
@@ -1387,10 +1414,7 @@ private final class MihomoUDPConversation: UDPConversation, @unchecked Sendable 
             fail(UDPFlowRelayError.controlConnectionClosed, stage: .setup)
             return
         }
-        controlConnection.receive(
-            minimumIncompleteLength: 1,
-            maximumLength: 64 * 1_024
-        ) { [weak self] data, _, isComplete, error in
+        controlConnection.receive(maximumLength: 64 * 1_024) { [weak self] data, isComplete, error in
             guard let self else { return }
             if let error {
                 self.fail(
@@ -1409,20 +1433,20 @@ private final class MihomoUDPConversation: UDPConversation, @unchecked Sendable 
 
     private func monitorControlConnection() {
         guard !finished, let controlConnection else { return }
-        controlConnection.receive(
-            minimumIncompleteLength: 1,
-            maximumLength: 1
-        ) { [weak self] data, _, isComplete, error in
+        controlConnection.receive(maximumLength: 1) { [weak self] data, isComplete, error in
             guard let self else { return }
+            let stage: UDPConversationFailureStage = self.ready ? .relaying : .setup
             if let error {
                 self.fail(
-                    UDPFlowSessionError.mihomoRelayFailed(error.localizedDescription),
-                    stage: .relaying
+                    self.ready
+                        ? UDPFlowSessionError.mihomoRelayFailed(error.localizedDescription)
+                        : UDPFlowSessionError.mihomoSetupFailed(error.localizedDescription),
+                    stage: stage
                 )
             } else if let data, !data.isEmpty {
-                self.fail(UDPFlowRelayError.unexpectedControlData, stage: .relaying)
+                self.fail(UDPFlowRelayError.unexpectedControlData, stage: stage)
             } else if isComplete {
-                self.fail(UDPFlowRelayError.controlConnectionClosed, stage: .relaying)
+                self.fail(UDPFlowRelayError.controlConnectionClosed, stage: stage)
             } else {
                 self.monitorControlConnection()
             }
@@ -1432,7 +1456,7 @@ private final class MihomoUDPConversation: UDPConversation, @unchecked Sendable 
     private func receiveNext() {
         guard !finished, ready, !receiveInFlight, let udpConnection else { return }
         receiveInFlight = true
-        udpConnection.receiveMessage { [weak self] data, _, isComplete, error in
+        udpConnection.receiveMessage { [weak self] data, error in
             guard let self else { return }
             self.receiveInFlight = false
             if let error {
@@ -1440,10 +1464,6 @@ private final class MihomoUDPConversation: UDPConversation, @unchecked Sendable 
                     UDPFlowSessionError.mihomoRelayFailed(error.localizedDescription),
                     stage: .relaying
                 )
-                return
-            }
-            guard isComplete else {
-                self.fail(UDPFlowSessionError.incompleteDatagram, stage: .relaying)
                 return
             }
             guard let data else {
@@ -1486,13 +1506,6 @@ private final class MihomoUDPConversation: UDPConversation, @unchecked Sendable 
         ))
     }
 
-    private static func localPort(of connection: NWConnection?) -> UInt16? {
-        guard case let .hostPort(_, port) = connection?.currentPath?.localEndpoint else {
-            return nil
-        }
-        return port.rawValue
-    }
-
     private static func increment(_ value: UInt64) -> UInt64 {
         value == .max ? .max : value + 1
     }
@@ -1514,6 +1527,7 @@ final class UDPFlowSessionRegistry: @unchecked Sendable {
         id: UUID,
         flow: NEAppProxyUDPFlow,
         initialPlan: UDPFlowInterceptionPlan,
+        propagateSourceMetadata: Bool = true,
         queryScope: @escaping @Sendable (Data) -> DNSQueryScope? = { _ in nil },
         planner: @escaping @Sendable (SOCKS5Endpoint, DNSQueryScope?) -> UDPFlowInterceptionPlan,
         revisionProvider: @escaping @Sendable () -> UInt64,
@@ -1538,6 +1552,7 @@ final class UDPFlowSessionRegistry: @unchecked Sendable {
             id: id,
             flow: flow,
             initialPlan: initialPlan,
+            propagateSourceMetadata: propagateSourceMetadata,
             queryScope: queryScope,
             planner: planner,
             revisionProvider: revisionProvider,

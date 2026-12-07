@@ -46,15 +46,19 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
     private let flow: NEAppProxyTCPFlow
     private let destination: SOCKS5Endpoint
     private let relayNote: String?
+    private let propagateSourceMetadata: Bool
+    private let connectTimeoutSeconds: Int
+    private let idleTimeoutSeconds: Int
     private let queue: DispatchQueue
     private let completion: @Sendable (UUID) -> Void
     private let activityReporter: AppRoutingRelayActivityReporter
 
     private var connection: NWConnection?
+    private var loopbackSocket: LoopbackTCPSocket?
     private var connectionTimeout: DispatchWorkItem?
     private lazy var idleTimer = RelayIdleTimer(
         queue: queue,
-        timeoutSeconds: NetworkRelayLimits.tcpIdleTimeoutSeconds
+        timeoutSeconds: idleTimeoutSeconds
     ) { [weak self] in
         self?.finish(error: DirectTCPFlowRelayError.idleTimedOut)
     }
@@ -70,12 +74,18 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
         flow: NEAppProxyTCPFlow,
         destination: SOCKS5Endpoint,
         relayNote: String? = nil,
+        propagateSourceMetadata: Bool = true,
+        connectTimeoutSeconds: Int = 30,
+        idleTimeoutSeconds: Int = NetworkRelayLimits.tcpIdleTimeoutSeconds,
         activityObserver: @escaping @Sendable (AppRoutingRelaySnapshot) -> Void,
         completion: @escaping @Sendable (UUID) -> Void
     ) {
         self.flow = flow
         self.destination = destination
         self.relayNote = relayNote
+        self.propagateSourceMetadata = propagateSourceMetadata
+        self.connectTimeoutSeconds = connectTimeoutSeconds
+        self.idleTimeoutSeconds = idleTimeoutSeconds
         self.completion = completion
         let queue = DispatchQueue(label: "local.harry.myproxy.direct-tcp-relay.\(id.uuidString)")
         self.queue = queue
@@ -88,6 +98,38 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
     func start() {
         queue.async { [self] in
             guard !finished else { return }
+            if let address = destination.address.ipAddress,
+               address.isLoopback,
+               destination.port > 0 {
+                report(.connecting)
+                let socket = LoopbackTCPSocket(
+                    address: address,
+                    port: destination.port,
+                    queue: queue
+                )
+                loopbackSocket = socket
+                scheduleConnectionTimeout()
+                socket.start(
+                    onReady: { [weak self] localPort in
+                        guard let self, !self.finished, !self.openingFlow, !self.openedFlow else {
+                            return
+                        }
+                        self.openingFlow = true
+                        self.connectionTimeout?.cancel()
+                        self.connectionTimeout = nil
+                        self.relayLocalPort = localPort
+                        self.openFlow()
+                    },
+                    onFailure: { [weak self] error in
+                        guard let self, !self.finished else { return }
+                        self.finish(error: DirectTCPFlowRelayError.upstreamFailed(
+                            error.localizedDescription
+                        ))
+                    }
+                )
+                return
+            }
+
             guard let host = destination.networkHost,
                   let port = destination.networkPort
             else {
@@ -99,10 +141,13 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
             // Direct means the original network path, not the process-wide
             // HTTP/SOCKS proxy. This also prevents a System Proxy feedback loop.
             parameters.preferNoProxies = true
-            if #available(macOS 15.0, *) {
+            if propagateSourceMetadata, #available(macOS 15.0, *) {
                 // This official API carries the source application's metadata
                 // to any subsequent transparent providers. The Swift overlay
                 // exposes it on macOS 15 while the target remains macOS 14.
+                // DNSProxyProvider opts out so its own upstream DNS sockets
+                // keep the trusted extension identity and are not re-captured
+                // by TransparentProxyProvider.
                 flow.setMetadata(on: parameters)
             }
 
@@ -148,7 +193,7 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
             self?.finish(error: DirectTCPFlowRelayError.connectionTimedOut)
         }
         connectionTimeout = work
-        queue.asyncAfter(deadline: .now() + .seconds(30), execute: work)
+        queue.asyncAfter(deadline: .now() + .seconds(connectTimeoutSeconds), execute: work)
     }
 
     private func openFlow() {
@@ -192,6 +237,23 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
                 }
 
                 self.byteLedger.recordAppRead(data.count)
+                if let loopbackSocket = self.loopbackSocket {
+                    loopbackSocket.send(data) { [weak self] error in
+                        guard let self else { return }
+                        if let error {
+                            self.finish(error: DirectTCPFlowRelayError.upstreamFailed(
+                                error.localizedDescription
+                            ))
+                        } else if !self.finished {
+                            self.backpressureState.end(.appToUpstream)
+                            self.byteLedger.recordUpstreamAccepted(data.count)
+                            self.resetIdleTimeout()
+                            self.report(.relaying)
+                            self.readFromFlow()
+                        }
+                    }
+                    return
+                }
                 guard let connection = self.connection else {
                     self.finish(error: DirectTCPFlowRelayError.upstreamFailed(
                         "The connection disappeared before the payload was sent."
@@ -220,6 +282,20 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
     }
 
     private func sendUpstreamEOF() {
+        if let loopbackSocket {
+            loopbackSocket.sendEOF { [weak self] error in
+                guard let self else { return }
+                if let error {
+                    self.finish(error: DirectTCPFlowRelayError.upstreamFailed(
+                        error.localizedDescription
+                    ))
+                } else {
+                    self.backpressureState.end(.appToUpstream)
+                    self.finishIfBothHalvesClosed()
+                }
+            }
+            return
+        }
         guard let connection else {
             finish(error: DirectTCPFlowRelayError.upstreamFailed(
                 "The connection disappeared before the upload half closed."
@@ -247,9 +323,42 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
     private func readFromUpstream() {
         guard !finished,
               !halfCloseState.upstreamReadEnded,
-              let connection,
+              (loopbackSocket != nil || connection != nil),
               backpressureState.begin(.upstreamToApp)
         else { return }
+        if let loopbackSocket {
+            loopbackSocket.receive(maximumLength: 64 * 1_024) { [weak self] data, isComplete, error in
+                guard let self else { return }
+                if let error {
+                    self.finish(error: DirectTCPFlowRelayError.upstreamFailed(
+                        error.localizedDescription
+                    ))
+                    return
+                }
+                if let data, !data.isEmpty {
+                    self.byteLedger.recordUpstreamReceived(data.count)
+                    self.writeToFlow(data) { [weak self] in
+                        guard let self else { return }
+                        self.backpressureState.end(.upstreamToApp)
+                        self.byteLedger.recordAppDelivered(data.count)
+                        self.report(.relaying)
+                        if isComplete {
+                            self.markUpstreamReadFinished()
+                        } else {
+                            self.readFromUpstream()
+                        }
+                    }
+                } else if isComplete {
+                    self.backpressureState.end(.upstreamToApp)
+                    self.markUpstreamReadFinished()
+                } else {
+                    self.backpressureState.end(.upstreamToApp)
+                    self.readFromUpstream()
+                }
+            }
+            return
+        }
+        guard let connection else { return }
         connection.receive(
             minimumIncompleteLength: 1,
             maximumLength: 64 * 1_024
@@ -322,6 +431,8 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
         connection?.stateUpdateHandler = nil
         connection?.cancel()
         connection = nil
+        loopbackSocket?.cancel()
+        loopbackSocket = nil
 
         if let error {
             flow.closeReadWithError(error)

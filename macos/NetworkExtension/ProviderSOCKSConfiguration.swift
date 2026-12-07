@@ -124,6 +124,11 @@ struct ProviderSOCKSConfiguration: Equatable, Sendable {
         }
     }
 
+    var loopbackAddress: MyproxyNetworkShared.IPAddress {
+        // `host` is validated as "127.0.0.1" or "::1" by every initializer.
+        try! MyproxyNetworkShared.IPAddress(host)
+    }
+
     var networkHost: NWEndpoint.Host { NWEndpoint.Host(host) }
 
     var networkPort: NWEndpoint.Port {

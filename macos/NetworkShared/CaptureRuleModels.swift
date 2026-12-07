@@ -589,6 +589,26 @@ public enum BuiltInDirectCaptureRules {
             unavailableFallback: .direct
         )
     }
+
+    /// Standard DNS traffic (port 53) belongs to the DNS proxy provider rather
+    /// than the transparent proxy. Returning DIRECT hands the flow back to
+    /// macOS so `NEDNSProxyProvider` answers public lookups from Mihomo's
+    /// fake-ip DNS instead of the transparent proxy routing `<name>:53` or
+    /// `223.5.5.5:53` into a proxy group or double-hopping through Mihomo.
+    ///
+    /// Placed after `BuiltInTailnetCaptureRule` so Tailscale MagicDNS
+    /// (`100.100.100.100:53`) still reaches Mihomo; `CaptureRuleEngine` keeps
+    /// port 53 traffic aimed at a Mihomo fake-IP (`198.18.0.0/16`) on
+    /// `profileRules`.
+    public static func dnsPort(priority: Int = 0) throws -> CaptureRule {
+        try CaptureRule(
+            id: "builtin-dns-port-direct",
+            priority: priority,
+            portRanges: [try PortRange(DNSProxyUpstreamResolver.defaultPort)],
+            action: .direct,
+            unavailableFallback: .direct
+        )
+    }
 }
 
 /// Destinations of myproxy's embedded tailscaled, mirrored from

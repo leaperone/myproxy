@@ -22,6 +22,8 @@ public enum NetworkRelayLimits {
     /// stream must eventually release its Network Extension admission slot.
     public static let tcpIdleTimeoutSeconds: Int = 15 * 60
     public static let udpIdleTimeoutSeconds: Int = 120
+    public static let dnsTCPConnectTimeoutSeconds: Int = 10
+    public static let dnsTCPIdleTimeoutSeconds: Int = 30
     public static let tcpIdleTimeout: DispatchTimeInterval = .seconds(tcpIdleTimeoutSeconds)
     public static let udpIdleTimeout: DispatchTimeInterval = .seconds(udpIdleTimeoutSeconds)
 
