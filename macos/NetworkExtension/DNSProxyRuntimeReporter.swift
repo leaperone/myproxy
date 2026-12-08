@@ -14,9 +14,12 @@ final class DNSProxyRuntimeReporter: @unchecked Sendable {
     private let lock = NSLock()
     private let registry: DNSProxyRuntimeRegistry
     private let heartbeatQueue = DispatchQueue(
-        label: "local.harry.myproxy.dns-runtime-heartbeat"
+        label: "local.harry.myproxy.dns-runtime-heartbeat",
+        qos: .utility
     )
     private var heartbeat: DispatchSourceTimer?
+    private var flushPending = false
+    private var dirty = false
     private var status: DNSProxyRuntimeStatus
     private var flows: [UUID: FlowState] = [:]
     private var terminalFlowIdentifiers: Set<UUID> = []
@@ -25,6 +28,7 @@ final class DNSProxyRuntimeReporter: @unchecked Sendable {
     private var stopped = false
 
     private static let maximumTerminalFlowIdentifiers = 4_096
+    private static let coalesceFlushDelay: DispatchTimeInterval = .milliseconds(500)
 
     init(
         revision: UInt64,
@@ -84,7 +88,7 @@ final class DNSProxyRuntimeReporter: @unchecked Sendable {
     }
 
     func beginFlow(_ identifier: UUID, transportProtocol: TransportProtocol) {
-        publishBestEffort { value, now in
+        mutateCoalesced { value, now in
             guard !self.stopped else { return false }
             guard self.flows[identifier] == nil,
                   !self.terminalFlowIdentifiers.contains(identifier) else { return false }
@@ -104,7 +108,7 @@ final class DNSProxyRuntimeReporter: @unchecked Sendable {
         flowIdentifier: UUID,
         transportProtocol: TransportProtocol
     ) {
-        publishBestEffort { value, now in
+        mutateCoalesced { value, now in
             guard !self.stopped else { return false }
             guard !self.terminalFlowIdentifiers.contains(flowIdentifier) else { return false }
             if self.flows[flowIdentifier] == nil {
@@ -160,6 +164,9 @@ final class DNSProxyRuntimeReporter: @unchecked Sendable {
             }
             if becameTerminal {
                 self.flows.removeValue(forKey: flowIdentifier)
+                if self.flows.isEmpty && self.flows.capacity > 64 {
+                    self.flows.removeAll(keepingCapacity: false)
+                }
                 self.rememberTerminalFlow(flowIdentifier)
             } else {
                 self.flows[flowIdentifier] = flow
@@ -272,6 +279,43 @@ final class DNSProxyRuntimeReporter: @unchecked Sendable {
             % Self.maximumTerminalFlowIdentifiers
     }
 
+    private func mutateCoalesced(
+        _ mutation: (inout DNSProxyRuntimeStatus, Date) -> Bool
+    ) {
+        let shouldSchedule: Bool
+        lock.lock()
+        if mutation(&status, Date()) {
+            dirty = true
+            if !flushPending && !stopped {
+                flushPending = true
+                shouldSchedule = true
+            } else {
+                shouldSchedule = false
+            }
+        } else {
+            shouldSchedule = false
+        }
+        lock.unlock()
+        if shouldSchedule {
+            heartbeatQueue.asyncAfter(deadline: .now() + Self.coalesceFlushDelay) { [weak self] in
+                self?.flushCoalesced()
+            }
+        }
+    }
+
+    private func flushCoalesced() {
+        lock.lock()
+        flushPending = false
+        guard dirty, !stopped else {
+            lock.unlock()
+            return
+        }
+        dirty = false
+        let snapshot = status
+        lock.unlock()
+        try? registry.publish(snapshot)
+    }
+
     private func publishBestEffort(
         _ mutation: (inout DNSProxyRuntimeStatus, Date) -> Bool
     ) {
@@ -282,9 +326,14 @@ final class DNSProxyRuntimeReporter: @unchecked Sendable {
         _ mutation: (inout DNSProxyRuntimeStatus, Date) -> Bool
     ) throws {
         lock.lock()
-        defer { lock.unlock() }
-        guard mutation(&status, Date()) else { return }
-        try registry.publish(status)
+        guard mutation(&status, Date()) else {
+            lock.unlock()
+            return
+        }
+        dirty = false
+        let snapshot = status
+        lock.unlock()
+        try registry.publish(snapshot)
     }
 
     private static func decrementActive(

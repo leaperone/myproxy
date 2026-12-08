@@ -424,6 +424,41 @@ final class ProcessIdentityResolutionCache: @unchecked Sendable {
         }
     }
 
+    func trimForMemoryPressure(maximumIdentities: Int) {
+        let cap = max(0, min(maximumIdentities, capacity))
+        let now = DispatchTime.now().uptimeNanoseconds
+        withLock {
+            // Purge expired failures first.
+            var remainingOrder: [SourceAppAuditToken] = []
+            remainingOrder.reserveCapacity(failureOrder.count)
+            for token in failureOrder {
+                if let record = failures[token], record.expiresAt > now {
+                    remainingOrder.append(token)
+                } else {
+                    failures.removeValue(forKey: token)
+                }
+            }
+            failureOrder = remainingOrder
+            if failures.isEmpty && failures.capacity > 64 {
+                failures.removeAll(keepingCapacity: false)
+                failureOrder.removeAll(keepingCapacity: false)
+            }
+            // Evict least-recently-used identities down to `cap`.
+            while identities.count > cap, let oldest = lruHead {
+                let removed = identities.removeValue(forKey: oldest)
+                lruHead = removed?.next
+                if let newHead = lruHead {
+                    identities[newHead]?.previous = nil
+                } else {
+                    lruTail = nil
+                }
+            }
+            if identities.isEmpty && identities.capacity > 64 {
+                identities.removeAll(keepingCapacity: false)
+            }
+        }
+    }
+
     private func withLock<T>(_ operation: () throws -> T) rethrows -> T {
         lock.lock()
         defer { lock.unlock() }

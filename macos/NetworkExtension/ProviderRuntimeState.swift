@@ -79,7 +79,7 @@ final class ProviderRuntimeState: @unchecked Sendable {
                 )
             }
             switch request.command {
-            case .status, .prepareDNS, .dnsStatus, .activity, .clearActivity:
+            case .status, .prepareDNS, .dnsStatus, .activity, .activityPorts, .clearActivity:
                 return response(accepted: true, message: nil)
 
             case .quiesce:

@@ -180,6 +180,16 @@ final class NetworkExtensionFlowDecisionCoordinator: @unchecked Sendable {
         lock.unlock()
     }
 
+    func trimForMemoryPressure(level: RelayPressureLevel) {
+        let cap: Int
+        switch level {
+        case .normal: cap = 512
+        case .elevated: cap = 128
+        case .critical: cap = 32
+        }
+        identityCache.trimForMemoryPressure(maximumIdentities: cap)
+    }
+
     func validates(configuration: [String: Any]) -> Bool {
         let captureEnabled = Self.bool(
             configuration[ProviderConfigurationKey.captureEnabled]

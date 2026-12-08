@@ -82,12 +82,7 @@ final class UDPFlowSession: @unchecked Sendable {
 
     private enum Limits {
         static let maximumConversations = 64
-        static let maximumQueuedOutboundDatagrams = 512
-        static let maximumQueuedOutboundBytes = 4 * 1_024 * 1_024
-        static let maximumQueuedResponseDatagrams = 128
-        static let maximumQueuedResponseBytes = 4 * 1_024 * 1_024
-        static let idleTimeoutNanoseconds =
-            UInt64(NetworkRelayLimits.udpIdleTimeoutSeconds) * 1_000_000_000
+        static let sliceShrinkCapacityThreshold = 32
     }
 
     private struct ConversationKey: Hashable, Sendable {
@@ -124,7 +119,9 @@ final class UDPFlowSession: @unchecked Sendable {
     private let flow: NEAppProxyUDPFlow
     private let initialPlan: UDPFlowInterceptionPlan
     private let propagateSourceMetadata: Bool
-    private let queue: DispatchQueue
+    private let profile: UDPFlowSessionProfile
+    private let stripeLease: LoopbackRelayQueuePool.StripeLease
+    private var queue: DispatchQueue { stripeLease.queue }
     private let queryScope: @Sendable (Data) -> DNSQueryScope?
     private let planner: @Sendable (SOCKS5Endpoint, DNSQueryScope?) -> UDPFlowInterceptionPlan
     private let revisionProvider: @Sendable () -> UInt64
@@ -138,21 +135,16 @@ final class UDPFlowSession: @unchecked Sendable {
     private var records: [ConversationKey: ConversationRecord] = [:]
     private var recordKeyByConversationID: [UUID: ConversationKey] = [:]
     private var initialPlanAvailable = true
-    private var outboundBudget = UDPRelayQueueBudget(
-        maximumDatagrams: Limits.maximumQueuedOutboundDatagrams,
-        maximumBytes: Limits.maximumQueuedOutboundBytes
-    )
-    private var responseBudget = UDPRelayQueueBudget(
-        maximumDatagrams: Limits.maximumQueuedResponseDatagrams,
-        maximumBytes: Limits.maximumQueuedResponseBytes
-    )
+    private var outboundBudget: UDPRelayQueueBudget
+    private var responseBudget: UDPRelayQueueBudget
+    private var globalReservedBytes = 0
     private var pendingResponses: ArraySlice<PendingResponse?> = []
     private var nextResponseID: UInt64 = 1
     private var readInFlight = false
     private var writeInFlight = false
     private var opened = false
     private var finished = false
-    private var idleTimer: DispatchSourceTimer?
+    private var idleCheckRegistered = false
     private var emptySince: UInt64?
     private var parentState: AppRoutingRelayState = .connecting
     private var parentDroppedDatagrams: UInt64 = 0
@@ -163,6 +155,7 @@ final class UDPFlowSession: @unchecked Sendable {
         flow: NEAppProxyUDPFlow,
         initialPlan: UDPFlowInterceptionPlan,
         propagateSourceMetadata: Bool = true,
+        profile: UDPFlowSessionProfile = .general,
         queryScope: @escaping @Sendable (Data) -> DNSQueryScope?,
         planner: @escaping @Sendable (SOCKS5Endpoint, DNSQueryScope?) -> UDPFlowInterceptionPlan,
         revisionProvider: @escaping @Sendable () -> UInt64,
@@ -177,6 +170,7 @@ final class UDPFlowSession: @unchecked Sendable {
         self.flow = flow
         self.initialPlan = initialPlan
         self.propagateSourceMetadata = propagateSourceMetadata
+        self.profile = profile
         self.queryScope = queryScope
         self.planner = planner
         self.revisionProvider = revisionProvider
@@ -185,7 +179,17 @@ final class UDPFlowSession: @unchecked Sendable {
         self.acquireConversationAdmission = acquireConversationAdmission
         self.releaseConversationAdmission = releaseConversationAdmission
         self.completion = completion
-        queue = LoopbackRelayQueuePool.shared.nextQueue()
+        stripeLease = LoopbackRelayQueuePool.shared.acquireLeastLoadedStripe()
+        RelayDynamicScheduler.shared.udpSessionStarted()
+        let schedule = RelayDynamicScheduler.shared.udpSchedule(profile: profile)
+        outboundBudget = UDPRelayQueueBudget(
+            maximumDatagrams: schedule.udpMaxOutboundDatagrams,
+            maximumBytes: schedule.udpMaxOutboundBytes
+        )
+        responseBudget = UDPRelayQueueBudget(
+            maximumDatagrams: schedule.udpMaxResponseDatagrams,
+            maximumBytes: schedule.udpMaxResponseBytes
+        )
     }
 
     func start() {
@@ -227,12 +231,56 @@ final class UDPFlowSession: @unchecked Sendable {
         activitySink(activity)
     }
 
+    private func reserveOutbound(bytes: Int) -> Bool {
+        guard outboundBudget.canReserve(bytes: bytes),
+              GlobalUDPByteBudget.shared.reserve(bytes: bytes)
+        else { return false }
+        guard outboundBudget.reserve(bytes: bytes) else {
+            GlobalUDPByteBudget.shared.release(bytes: bytes)
+            return false
+        }
+        globalReservedBytes += bytes
+        return true
+    }
+
+    private func releaseOutbound(bytes: Int) {
+        let clamped = max(0, bytes)
+        outboundBudget.release(bytes: clamped)
+        let toRelease = min(clamped, globalReservedBytes)
+        if toRelease > 0 {
+            globalReservedBytes -= toRelease
+            GlobalUDPByteBudget.shared.release(bytes: toRelease)
+        }
+    }
+
+    private func reserveResponse(bytes: Int) -> Bool {
+        guard responseBudget.canReserve(bytes: bytes),
+              GlobalUDPByteBudget.shared.reserve(bytes: bytes)
+        else { return false }
+        guard responseBudget.reserve(bytes: bytes) else {
+            GlobalUDPByteBudget.shared.release(bytes: bytes)
+            return false
+        }
+        globalReservedBytes += bytes
+        return true
+    }
+
+    private func releaseResponse(bytes: Int) {
+        let clamped = max(0, bytes)
+        responseBudget.release(bytes: clamped)
+        let toRelease = min(clamped, globalReservedBytes)
+        if toRelease > 0 {
+            globalReservedBytes -= toRelease
+            GlobalUDPByteBudget.shared.release(bytes: toRelease)
+        }
+    }
+
     private func readFromFlowIfPossible() {
         guard !finished, opened, !readInFlight else { return }
         guard outboundBudget.datagramCount
-                < Limits.maximumQueuedOutboundDatagrams * 3 / 4,
+                < max(1, outboundBudget.maximumDatagrams * 3 / 4),
               outboundBudget.byteCount
-                < Limits.maximumQueuedOutboundBytes * 3 / 4 else { return }
+                < max(1, outboundBudget.maximumBytes * 3 / 4) else { return }
         readInFlight = true
         UDPAppProxyFlowCompatibility.readSkippingUnsupported(
             from: flow
@@ -265,7 +313,7 @@ final class UDPFlowSession: @unchecked Sendable {
     /// destinations on the same socket keep relaying.
     private func enqueue(_ datagram: UDPFlowDatagram) {
         guard datagram.payload.count <= SOCKS5Limits.maximumUDPDatagramBytes,
-              outboundBudget.reserve(bytes: datagram.payload.count)
+              reserveOutbound(bytes: datagram.payload.count)
         else {
             recordSessionDrop()
             return
@@ -278,12 +326,12 @@ final class UDPFlowSession: @unchecked Sendable {
                 queryScope: queryScope(datagram.payload)
             )
         } catch {
-            outboundBudget.release(bytes: datagram.payload.count)
+            releaseOutbound(bytes: datagram.payload.count)
             recordSessionDrop()
             return
         }
         if let rejection = record.rejection {
-            outboundBudget.release(bytes: datagram.payload.count)
+            releaseOutbound(bytes: datagram.payload.count)
             record.droppedDatagrams = Self.increment(record.droppedDatagrams)
             record.lastActivity = DispatchTime.now().uptimeNanoseconds
             publishRejection(record, reason: rejection)
@@ -484,52 +532,48 @@ final class UDPFlowSession: @unchecked Sendable {
         conversation.start()
     }
 
+    // Both DirectUDPConversation and MihomoUDPConversation run on `self.queue`,
+    // so callbacks execute inline without redundant `queue.async` hops.
     private var conversationReady: @Sendable (UUID) -> Void {
         { [weak self] identifier in
-            guard let self else { return }
-            self.queue.async {
-                guard let record = self.record(forConversation: identifier) else { return }
-                record.ready = true
-                self.drain(record)
-            }
+            guard let self, !self.finished,
+                  let record = self.record(forConversation: identifier) else { return }
+            record.ready = true
+            self.drain(record)
         }
     }
 
     private var conversationResponse: @Sendable (UUID, UDPFlowDatagram) -> Void {
         { [weak self] identifier, datagram in
-            guard let self else { return }
-            self.queue.async {
-                guard let record = self.record(forConversation: identifier) else { return }
-                let responseID = self.nextResponseID
-                self.nextResponseID &+= 1
-                self.enqueueResponse(
-                    PendingResponse(
-                        id: responseID,
-                        conversationIdentifier: identifier,
-                        // A hostname may be used upstream so Mihomo can apply
-                        // domain rules, but the app must still observe replies
-                        // from the exact endpoint it originally addressed.
-                        datagram: UDPFlowDatagram(
-                            payload: datagram.payload,
-                            endpoint: record.key.destination
-                        )
+            guard let self, !self.finished,
+                  let record = self.record(forConversation: identifier) else { return }
+            let responseID = self.nextResponseID
+            self.nextResponseID &+= 1
+            self.enqueueResponse(
+                PendingResponse(
+                    id: responseID,
+                    conversationIdentifier: identifier,
+                    // A hostname may be used upstream so Mihomo can apply
+                    // domain rules, but the app must still observe replies
+                    // from the exact endpoint it originally addressed.
+                    datagram: UDPFlowDatagram(
+                        payload: datagram.payload,
+                        endpoint: record.key.destination
                     )
                 )
-            }
+            )
         }
     }
 
     private var conversationFailed:
         @Sendable (UUID, Error, UDPConversationFailureStage) -> Void {
         { [weak self] identifier, error, stage in
-            guard let self else { return }
-            self.queue.async {
-                self.handleConversationFailure(
-                    identifier: identifier,
-                    error: error,
-                    stage: stage
-                )
-            }
+            guard let self, !self.finished else { return }
+            self.handleConversationFailure(
+                identifier: identifier,
+                error: error,
+                stage: stage
+            )
         }
     }
 
@@ -541,37 +585,35 @@ final class UDPFlowSession: @unchecked Sendable {
               let payload = record.pendingPayloads.first ?? nil else { return }
         record.sendInFlight = true
         conversation.send(payload) { [weak self] error in
-            guard let self else { return }
-            self.queue.async {
-                guard !self.finished,
-                      self.records[record.key] === record else { return }
-                record.sendInFlight = false
-                if let error {
-                    self.remove(record, error: error, reportTerminal: true)
-                    return
-                }
-                if record.conversation is MihomoUDPConversation {
-                    record.mihomoPayloadForwarded = true
-                }
-                record.pendingPayloads[record.pendingPayloads.startIndex] = nil
-                record.pendingPayloads.removeFirst()
-                if record.pendingPayloads.isEmpty {
-                    record.pendingPayloads.removeAll(keepingCapacity: true)
-                }
-                self.outboundBudget.release(bytes: payload.count)
-                self.resetIdleTimeout(for: record)
-                self.drain(record)
-                self.readFromFlowIfPossible()
+            guard let self, !self.finished,
+                  self.records[record.key] === record else { return }
+            record.sendInFlight = false
+            if let error {
+                self.remove(record, error: error, reportTerminal: true)
+                return
             }
+            if record.conversation is MihomoUDPConversation {
+                record.mihomoPayloadForwarded = true
+            }
+            record.pendingPayloads[record.pendingPayloads.startIndex] = nil
+            record.pendingPayloads.removeFirst()
+            if record.pendingPayloads.isEmpty {
+                let keep = record.pendingPayloads.capacity <= Limits.sliceShrinkCapacityThreshold
+                record.pendingPayloads.removeAll(keepingCapacity: keep)
+            }
+            self.releaseOutbound(bytes: payload.count)
+            self.resetIdleTimeout(for: record)
+            self.drain(record)
+            self.readFromFlowIfPossible()
         }
     }
 
     private func enqueueResponse(_ response: PendingResponse) {
         guard !finished else { return }
-        guard responseBudget.reserve(bytes: response.datagram.payload.count) else {
+        guard reserveResponse(bytes: response.datagram.payload.count) else {
             finish(error: UDPFlowSessionError.responseQueueFull(
-                maximumDatagrams: Limits.maximumQueuedResponseDatagrams,
-                maximumBytes: Limits.maximumQueuedResponseBytes
+                maximumDatagrams: responseBudget.maximumDatagrams,
+                maximumBytes: responseBudget.maximumBytes
             ))
             return
         }
@@ -590,7 +632,8 @@ final class UDPFlowSession: @unchecked Sendable {
         }
         guard !batch.isEmpty else {
             if pendingResponses.isEmpty {
-                pendingResponses.removeAll(keepingCapacity: true)
+                let keep = pendingResponses.capacity <= Limits.sliceShrinkCapacityThreshold
+                pendingResponses.removeAll(keepingCapacity: keep)
             }
             return
         }
@@ -623,7 +666,7 @@ final class UDPFlowSession: @unchecked Sendable {
                     if let head = self.pendingResponses.first ?? nil, head.id == response.id {
                         self.pendingResponses[self.pendingResponses.startIndex] = nil
                         self.pendingResponses.removeFirst()
-                        self.responseBudget.release(bytes: response.datagram.payload.count)
+                        self.releaseResponse(bytes: response.datagram.payload.count)
                         if let record = self.record(forConversation: response.conversationIdentifier),
                            let conversation = record.conversation {
                             conversation.responseDelivered(bytes: response.datagram.payload.count)
@@ -633,7 +676,8 @@ final class UDPFlowSession: @unchecked Sendable {
                     }
                 }
                 if self.pendingResponses.isEmpty {
-                    self.pendingResponses.removeAll(keepingCapacity: true)
+                    let keep = self.pendingResponses.capacity <= Limits.sliceShrinkCapacityThreshold
+                    self.pendingResponses.removeAll(keepingCapacity: keep)
                 }
                 for conversationID in deliveredConversations {
                     if let record = self.record(forConversation: conversationID) {
@@ -711,43 +755,72 @@ final class UDPFlowSession: @unchecked Sendable {
     }
 
     private func ensureIdleTimer() {
-        guard !finished, idleTimer == nil else { return }
-        let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.setEventHandler { [weak self] in
-            self?.sweepIdle()
-        }
-        timer.schedule(deadline: .now() + .nanoseconds(Int(Limits.idleTimeoutNanoseconds)))
-        idleTimer = timer
-        timer.resume()
+        guard !finished, !idleCheckRegistered else { return }
+        idleCheckRegistered = true
+        let sweepInterval: UInt64 = profile == .dns ? 2_000_000_000 : 5_000_000_000
+        LoopbackRelayQueuePool.shared.registerIdleCheck(
+            stripeIndex: stripeLease.stripeIndex,
+            id: id,
+            sweepIntervalNanoseconds: sweepInterval,
+            lastActivity: { [weak self] in
+                guard let self else { return 0 }
+                // Returning 1 triggers `onTimeout` (our coalesced sweep) on every
+                // stripe sweep tick so individual conversations & empty linger
+                // follow live dynamic timeouts with zero per-session timers.
+                return self.finished ? 0 : 1
+            },
+            timeoutNanoseconds: { 0 },
+            onTimeout: { [weak self] in
+                guard let self, !self.finished else { return }
+                self.sweepIdle()
+                // Re-register if still alive since stripe sweep removes expired ids.
+                if !self.finished {
+                    self.idleCheckRegistered = false
+                    self.ensureIdleTimer()
+                }
+            }
+        )
+    }
+
+    private func unregisterIdleTimer() {
+        guard idleCheckRegistered else { return }
+        idleCheckRegistered = false
+        LoopbackRelayQueuePool.shared.unregisterIdleCheck(
+            stripeIndex: stripeLease.stripeIndex,
+            id: id
+        )
     }
 
     /// Expires idle destinations, then ends the whole session once it has had
-    /// no destination for a full idle interval so its admission slot returns.
+    /// no destination for the dynamic empty-linger interval so its admission
+    /// slot returns promptly under load or pressure.
     private func sweepIdle() {
-        guard !finished, let idleTimer else { return }
-        let timeout = Limits.idleTimeoutNanoseconds
+        guard !finished else { return }
+        let schedule = RelayDynamicScheduler.shared.udpSchedule(profile: profile)
+        let timeout = UInt64(max(1, schedule.udpIdleTimeoutSeconds)) * 1_000_000_000
+        let linger = UInt64(max(1, schedule.udpEmptyLingerSeconds)) * 1_000_000_000
         let now = DispatchTime.now().uptimeNanoseconds
-        var next = timeout
-        for record in Array(records.values) {
-            let elapsed = now &- record.lastActivity
-            if elapsed >= timeout {
+        if !records.isEmpty {
+            var expired: [ConversationRecord] = []
+            for record in records.values {
+                let elapsed = now >= record.lastActivity ? now - record.lastActivity : 0
+                if elapsed >= timeout {
+                    expired.append(record)
+                }
+            }
+            for record in expired {
                 expire(record: record)
-            } else {
-                next = min(next, timeout - elapsed)
             }
         }
         guard !finished else { return }
         if records.isEmpty {
             let since = emptySince ?? now
             emptySince = since
-            let elapsed = now &- since
-            if elapsed >= timeout {
+            let elapsed = now >= since ? now - since : 0
+            if elapsed >= linger {
                 finish(error: nil)
-                return
             }
-            next = min(next, timeout - elapsed)
         }
-        idleTimer.schedule(deadline: .now() + .nanoseconds(Int(next)))
     }
 
     private func expire(record: ConversationRecord) {
@@ -773,7 +846,7 @@ final class UDPFlowSession: @unchecked Sendable {
                       response.conversationIdentifier == conversationIdentifier else {
                     return false
                 }
-                responseBudget.release(bytes: response.datagram.payload.count)
+                releaseResponse(bytes: response.datagram.payload.count)
                 return true
             }
             conversation.stop(error: error, reportTerminal: reportTerminal)
@@ -783,10 +856,10 @@ final class UDPFlowSession: @unchecked Sendable {
         record.sendInFlight = false
         for payload in record.pendingPayloads {
             if let payload {
-                outboundBudget.release(bytes: payload.count)
+                releaseOutbound(bytes: payload.count)
             }
         }
-        record.pendingPayloads.removeAll()
+        record.pendingPayloads.removeAll(keepingCapacity: false)
         records.removeValue(forKey: record.key)
         if records.isEmpty {
             emptySince = DispatchTime.now().uptimeNanoseconds
@@ -801,8 +874,11 @@ final class UDPFlowSession: @unchecked Sendable {
     private func finish(error: Error?) {
         guard !finished else { return }
         finished = true
-        idleTimer?.cancel()
-        idleTimer = nil
+        unregisterIdleTimer()
+        if globalReservedBytes > 0 {
+            GlobalUDPByteBudget.shared.release(bytes: globalReservedBytes)
+            globalReservedBytes = 0
+        }
         let parentFlowIdentifier = initialPlan.activity.flowIdentifier
         let parentIsReportedByConversation = records.values.contains {
             $0.plan.activity.flowIdentifier == parentFlowIdentifier
@@ -817,6 +893,8 @@ final class UDPFlowSession: @unchecked Sendable {
         records.removeAll(keepingCapacity: false)
         recordKeyByConversationID.removeAll(keepingCapacity: false)
         pendingResponses.removeAll(keepingCapacity: false)
+        stripeLease.release()
+        RelayDynamicScheduler.shared.udpSessionFinished()
         if !parentIsReportedByConversation {
             observerFactory(parentFlowIdentifier)(
                 AppRoutingRelaySnapshot(
@@ -1395,6 +1473,9 @@ private final class MihomoUDPConversation: UDPConversation, @unchecked Sendable 
                 guard self.commandDecoder.remainingData.isEmpty else {
                     throw UDPFlowRelayError.unexpectedControlData
                 }
+                self.methodDecoder.reset()
+                self.authenticationDecoder.reset()
+                self.commandDecoder.reset()
                 let relay = try self.normalizedRelayEndpoint(bound)
                 try self.startUDPConnection(to: relay)
                 self.monitorControlConnection()
@@ -1583,6 +1664,7 @@ final class UDPFlowSessionRegistry: @unchecked Sendable {
         flow: NEAppProxyUDPFlow,
         initialPlan: UDPFlowInterceptionPlan,
         propagateSourceMetadata: Bool = true,
+        profile: UDPFlowSessionProfile = .general,
         queryScope: @escaping @Sendable (Data) -> DNSQueryScope? = { _ in nil },
         planner: @escaping @Sendable (SOCKS5Endpoint, DNSQueryScope?) -> UDPFlowInterceptionPlan,
         revisionProvider: @escaping @Sendable () -> UInt64,
@@ -1608,6 +1690,7 @@ final class UDPFlowSessionRegistry: @unchecked Sendable {
             flow: flow,
             initialPlan: initialPlan,
             propagateSourceMetadata: propagateSourceMetadata,
+            profile: profile,
             queryScope: queryScope,
             planner: planner,
             revisionProvider: revisionProvider,

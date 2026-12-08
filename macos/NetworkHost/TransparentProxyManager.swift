@@ -171,6 +171,14 @@ actor AppleTransparentProxyManager {
         ))
     }
 
+    func fetchActivityPorts(cursor: UInt64, limit: Int) async throws -> HostProviderControlResponse {
+        try await send(ProviderControlRequest(
+            command: .activityPorts,
+            activityCursor: cursor,
+            activityLimit: limit
+        ))
+    }
+
     func stop(dropWedgedConfiguration: Bool = false) async throws {
         let loadedManager: NETransparentProxyManager?
         if let manager {
@@ -331,7 +339,7 @@ actor AppleTransparentProxyManager {
             try await reload()
         }
         let retryable: Bool = switch request.command {
-        case .status, .dnsStatus, .activity: true
+        case .status, .dnsStatus, .activity, .activityPorts: true
         case .quiesce, .applyConfiguration, .prepareDNS, .clearActivity: false
         }
         do {
@@ -454,5 +462,6 @@ struct HostProviderControlResponse: Decodable, Sendable {
     let failOpen: Bool?
     let message: String?
     let activityBatch: AppRoutingActivityBatch?
+    let activityPortBatch: AppRoutingActivityPortBatch?
     let dnsRuntimeReport: DNSProxyRuntimeReport?
 }

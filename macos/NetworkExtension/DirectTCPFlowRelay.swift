@@ -49,19 +49,16 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
     private let propagateSourceMetadata: Bool
     private let connectTimeoutSeconds: Int
     private let idleTimeoutSeconds: Int
-    private let queue: DispatchQueue
+    private let stripeLease: LoopbackRelayQueuePool.StripeLease
+    private var queue: DispatchQueue { stripeLease.queue }
     private let completion: @Sendable (UUID) -> Void
     private let activityReporter: AppRoutingRelayActivityReporter
 
     private var connection: NWConnection?
     private var loopbackSocket: LoopbackTCPSocket?
     private var connectionTimeout: DispatchWorkItem?
-    private lazy var idleTimer = RelayIdleTimer(
-        queue: queue,
-        timeoutSeconds: idleTimeoutSeconds
-    ) { [weak self] in
-        self?.finish(error: DirectTCPFlowRelayError.idleTimedOut)
-    }
+    private var lastActivityNanoseconds: UInt64 = 0
+    private var idleCheckRegistered = false
     private var openedFlow = false
     private var openingFlow = false
     private var halfCloseState = TCPRelayHalfCloseState()
@@ -87,12 +84,13 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
         self.connectTimeoutSeconds = connectTimeoutSeconds
         self.idleTimeoutSeconds = idleTimeoutSeconds
         self.completion = completion
-        let queue = LoopbackRelayQueuePool.shared.nextQueue()
-        self.queue = queue
+        let lease = LoopbackRelayQueuePool.shared.acquireLeastLoadedStripe()
+        stripeLease = lease
         activityReporter = AppRoutingRelayActivityReporter(
-            queue: queue,
+            queue: lease.queue,
             observer: activityObserver
         )
+        RelayDynamicScheduler.shared.tcpRelayStarted()
     }
 
     func start() {
@@ -326,8 +324,9 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
               (loopbackSocket != nil || connection != nil),
               backpressureState.begin(.upstreamToApp)
         else { return }
+        let chunkBytes = RelayDynamicScheduler.shared.tcpReadChunkBytes
         if let loopbackSocket {
-            loopbackSocket.receive(maximumLength: 64 * 1_024) { [weak self] data, isComplete, error in
+            loopbackSocket.receive(maximumLength: chunkBytes) { [weak self] data, isComplete, error in
                 guard let self else { return }
                 if let error {
                     self.finish(error: DirectTCPFlowRelayError.upstreamFailed(
@@ -361,7 +360,7 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
         guard let connection else { return }
         connection.receive(
             minimumIncompleteLength: 1,
-            maximumLength: 64 * 1_024
+            maximumLength: chunkBytes
         ) { [weak self] data, _, isComplete, error in
             guard let self else { return }
             if let error {
@@ -427,12 +426,14 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
         finished = true
         connectionTimeout?.cancel()
         connectionTimeout = nil
-        idleTimer.cancel()
+        unregisterIdleTimeout()
         connection?.stateUpdateHandler = nil
         connection?.cancel()
         connection = nil
         loopbackSocket?.cancel()
         loopbackSocket = nil
+        stripeLease.release()
+        RelayDynamicScheduler.shared.tcpRelayFinished()
 
         if let error {
             flow.closeReadWithError(error)
@@ -449,7 +450,32 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
     }
 
     private func resetIdleTimeout() {
-        idleTimer.touch()
+        lastActivityNanoseconds = DispatchTime.now().uptimeNanoseconds
+        guard !finished, !idleCheckRegistered else { return }
+        idleCheckRegistered = true
+        let configuredNs = UInt64(max(idleTimeoutSeconds, 1)) * 1_000_000_000
+        let sweepNs: UInt64 = configuredNs <= 30_000_000_000 ? 2_000_000_000 : 5_000_000_000
+        LoopbackRelayQueuePool.shared.registerIdleCheck(
+            stripeIndex: stripeLease.stripeIndex,
+            id: id,
+            sweepIntervalNanoseconds: sweepNs,
+            lastActivity: { [weak self] in self?.lastActivityNanoseconds ?? 0 },
+            timeoutNanoseconds: {
+                min(configuredNs, RelayDynamicScheduler.shared.tcpIdleTimeoutNanoseconds)
+            },
+            onTimeout: { [weak self] in
+                self?.finish(error: DirectTCPFlowRelayError.idleTimedOut)
+            }
+        )
+    }
+
+    private func unregisterIdleTimeout() {
+        guard idleCheckRegistered else { return }
+        idleCheckRegistered = false
+        LoopbackRelayQueuePool.shared.unregisterIdleCheck(
+            stripeIndex: stripeLease.stripeIndex,
+            id: id
+        )
     }
 
     private func report(_ state: AppRoutingRelayState, error: String? = nil) {

@@ -52,7 +52,8 @@ final class DNSProxyProvider: NEDNSProxyProvider, @unchecked Sendable {
     private var proxy: ProviderSOCKSConfiguration?
     private var upstreamResolvers: [SOCKS5Endpoint] = []
     private let backendProbeQueue = DispatchQueue(
-        label: "local.harry.myproxy.dns-backend-probe"
+        label: "local.harry.myproxy.dns-backend-probe",
+        qos: .utility
     )
     private let backendProbeLock = NSLock()
     private var backendProbeTimer: DispatchSourceTimer?
@@ -61,12 +62,31 @@ final class DNSProxyProvider: NEDNSProxyProvider, @unchecked Sendable {
     private var activeBackendProbe: MihomoUDPAssociationProbe?
     private var pendingStartCompletion: DNSProxyLifecycleCompletion?
     private var liveUpdaterToken: UUID?
+    private var pressureReclaimerID: UUID?
     private var backendProbeGeneration: UInt64 = 0
     private var consecutiveBackendProbeFailures = 0
     private var backendProbingSuspended = false
+    private var lastDNSFlowNanoseconds: UInt64 = 0
+    private var lastBackendProbeNanoseconds: UInt64 = 0
 
     private static let backendProbeFailureThreshold = 3
     private static let backendProbeConfirmationDelay: DispatchTimeInterval = .seconds(4)
+    private static let backendProbeIdleSkipNanoseconds: UInt64 = 180_000_000_000
+    private static let backendProbeActiveFlowWindowNanoseconds: UInt64 = 60_000_000_000
+
+    override init() {
+        super.init()
+        let coordinator = self.flowDecisionCoordinator
+        pressureReclaimerID = RelayDynamicScheduler.shared.registerReclaimer { schedule in
+            coordinator.trimForMemoryPressure(level: schedule.effectivePressure)
+        }
+    }
+
+    deinit {
+        if let pressureReclaimerID {
+            RelayDynamicScheduler.shared.unregisterReclaimer(pressureReclaimerID)
+        }
+    }
 
     override func startProxy(
         options: [String: Any]? = nil,
@@ -437,7 +457,8 @@ final class DNSProxyProvider: NEDNSProxyProvider, @unchecked Sendable {
         probe?.cancel()
     }
 
-    private func runBackendProbe(expectedGeneration: UInt64? = nil) {
+    private func runBackendProbe(expectedGeneration: UInt64? = nil, force: Bool = false) {
+        let now = DispatchTime.now().uptimeNanoseconds
         backendProbeLock.lock()
         guard expectedGeneration == nil || expectedGeneration == backendProbeGeneration,
               activeBackendProbe == nil,
@@ -448,6 +469,22 @@ final class DNSProxyProvider: NEDNSProxyProvider, @unchecked Sendable {
             backendProbeLock.unlock()
             return
         }
+        // When healthy and no DNS flows arrived recently, back off periodic
+        // SOCKS UDP-ASSOCIATE probes from 60s to 180s to avoid idle wakeups.
+        if !force,
+           consecutiveBackendProbeFailures == 0,
+           lastBackendProbeNanoseconds > 0,
+           now >= lastBackendProbeNanoseconds,
+           (now - lastBackendProbeNanoseconds) < Self.backendProbeIdleSkipNanoseconds {
+            let hasRecentDNS = lastDNSFlowNanoseconds > 0
+                && now >= lastDNSFlowNanoseconds
+                && (now - lastDNSFlowNanoseconds) <= Self.backendProbeActiveFlowWindowNanoseconds
+            if !hasRecentDNS {
+                backendProbeLock.unlock()
+                return
+            }
+        }
+        lastBackendProbeNanoseconds = now
         let probe = MihomoUDPAssociationProbe()
         let probeGeneration = backendProbeGeneration
         activeBackendProbe = probe
@@ -542,7 +579,7 @@ final class DNSProxyProvider: NEDNSProxyProvider, @unchecked Sendable {
         }
         backendProbeLock.unlock()
         cancelBackendProbeConfirmationTimer(timer)
-        runBackendProbe(expectedGeneration: generation)
+        runBackendProbe(expectedGeneration: generation, force: true)
     }
 
     private func takeBackendProbeConfirmationTimerLocked() -> DispatchSourceTimer? {
@@ -566,25 +603,33 @@ final class DNSProxyProvider: NEDNSProxyProvider, @unchecked Sendable {
             reject(flow, category: .backendUnavailable)
             return true
         }
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        backendProbeLock.lock()
+        lastDNSFlowNanoseconds = nowNs
+        backendProbeLock.unlock()
+        mihomoDNSHealth.recordDNSActivity()
         let parentIdentifier = UUID()
         let sourceIsTrusted = flowDecisionCoordinator.isTrustedMyproxyComponent(flow)
+        let initialRoute = DNSRelayRoutingPolicy.route(
+            destination: initialDestination,
+            isTrustedMyproxyComponent: sourceIsTrusted,
+            queryScope: nil,
+            mihomoAvailable: runtimeState.mihomoAvailable
+        )
         let initialPlan = dnsPlan(
             destination: initialDestination,
-            route: DNSRelayRoutingPolicy.route(
-                destination: initialDestination,
-                isTrustedMyproxyComponent: sourceIsTrusted,
-                queryScope: nil,
-                mihomoAvailable: runtimeState.mihomoAvailable
-            ),
+            route: initialRoute,
             parentIdentifier: parentIdentifier,
             resolvers: runtimeState.upstreamResolvers
         )
         let reporter = runtimeState.reporter
+        let dnsHealth = mihomoDNSHealth
         let started = udpSessions.start(
             id: parentIdentifier,
             flow: flow,
             initialPlan: initialPlan,
             propagateSourceMetadata: false,
+            profile: .dns,
             queryScope: { [weak self] message in
                 guard let name = DNSQueryScope.questionName(in: message) else { return nil }
                 let scope = DNSQueryScope(name: name)
@@ -620,6 +665,9 @@ final class DNSProxyProvider: NEDNSProxyProvider, @unchecked Sendable {
             },
             observerFactory: { identifier in
                 { snapshot in
+                    if snapshot.downloadBytes > 0, initialRoute == .mihomo {
+                        dnsHealth.recordPassiveSuccess()
+                    }
                     reporter?.observe(
                         snapshot,
                         flowIdentifier: identifier,
