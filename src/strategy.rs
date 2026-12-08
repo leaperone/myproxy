@@ -1001,7 +1001,6 @@ impl Strategy {
             || mixed_port != &applied.mixed_port
             || exclude_filter != &applied.exclude_filter
             || developer_mode != &applied.developer_mode
-            || update_channel != &applied.update_channel
             || tun != &applied.tun
             || system_extension != &applied.system_extension
             || lan_capture != &applied.lan_capture
@@ -1011,10 +1010,6 @@ impl Strategy {
             || mixed_mode != &applied.mixed_mode
             || extension_mode != &applied.extension_mode
             || (!global_selected.is_empty() && global_selected != &applied.global_selected)
-            || launch_at_login != &applied.launch_at_login
-            || silent_launch != &applied.silent_launch
-            || lite_mode != &applied.lite_mode
-            || connect_on_launch != &applied.connect_on_launch
             || routing_profile != &applied.routing_profile
             || unmatched_via != &applied.unmatched_via
             || subscriptions != &applied.subscriptions
@@ -1024,6 +1019,13 @@ impl Strategy {
         {
             return true;
         }
+        let _ = (
+            update_channel,
+            launch_at_login,
+            silent_launch,
+            lite_mode,
+            connect_on_launch,
+        );
 
         groups.iter().zip(&applied.groups).any(|(a, b)| {
             let Group {
@@ -2460,6 +2462,22 @@ mod tests {
         assert!(!intent.differs_from_applied(&applied));
 
         intent.mixed_port += 1;
+        assert!(intent.differs_from_applied(&applied));
+    }
+
+    #[test]
+    fn differs_from_applied_ignores_launch_and_ui_only_preferences() {
+        let mut intent = Strategy::default();
+        let applied = intent.clone();
+        intent.launch_at_login = !applied.launch_at_login;
+        intent.silent_launch = !applied.silent_launch;
+        intent.lite_mode = !applied.lite_mode;
+        intent.connect_on_launch = !applied.connect_on_launch;
+        intent.update_channel = Some(crate::updates::UpdateChannel::Nightly);
+        assert!(!intent.differs_from_applied(&applied));
+
+        // developer_mode changes compiled mihomo log-level, so it must remain dirty.
+        intent.developer_mode = !applied.developer_mode;
         assert!(intent.differs_from_applied(&applied));
     }
 }

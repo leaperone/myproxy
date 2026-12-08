@@ -246,7 +246,7 @@ fn unavailable_status() -> RuntimeStatus {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivityProcess {
     pub display: String,
     pub matcher: String,

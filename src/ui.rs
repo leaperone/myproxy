@@ -1,3 +1,4 @@
+use crate::runtime_client::RuntimeClient;
 use crate::runtime_labels::{automatic_proxy_status, runtime_dns_label};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -26,14 +27,15 @@ use myproxy::catalog::{self, Catalog};
 use myproxy::controller::{
     self, ConnectionColumn, ConnectionFilters, LiveGroup, LiveNeed, TrafficSnapshot, TrafficTotals,
 };
+use myproxy::host_control::UiStateSnapshot;
 use myproxy::log;
-use myproxy::network_extension::{self, Phase, RuntimeStatus};
+use myproxy::network_extension::{Phase, RuntimeStatus};
 use myproxy::setup::{self, SetupNext};
 use myproxy::strategy::{
     join_list, parse_list, Group, InboundMode, Matcher, RoutingProfile, RuleSet, Strategy,
     Subscription as StrategySubscription, SubscriptionPatch, GLOBAL_GROUP,
 };
-use myproxy::supervisor::{CoreHealth, OperationState, RuntimeIdentity, Supervisor};
+use myproxy::supervisor::{CoreHealth, OperationState, RuntimeIdentity};
 use myproxy::tailscale::TailscaleState;
 use myproxy::theme_ext;
 use myproxy::updates::{self, UpdateChannel};
@@ -1262,7 +1264,8 @@ pub struct AppView {
     cli_installed: bool,
     external_change_pending: bool,
     strategy_stamp: Option<SystemTime>,
-    supervisor: Arc<Supervisor>,
+    runtime_client: RuntimeClient,
+    host_local_op: Option<OperationState>,
     url_input: Entity<InputState>,
     name_input: Entity<InputState>,
     group_modal_open: bool,
@@ -1312,7 +1315,7 @@ pub struct AppView {
 }
 
 impl AppView {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>, runtime_client: RuntimeClient) -> Self {
         let appearance = Appearance::load();
         appearance.apply(Some(window), cx);
         let strategy = match Strategy::load() {
@@ -1327,16 +1330,17 @@ impl AppView {
         log::info(
             "ui",
             format!(
-                "window ready nodes={} groups={} rule_sets={}",
+                "window ready nodes={} groups={} rule_sets={} remote={}",
                 catalog.nodes.len(),
                 strategy.groups.len(),
-                strategy.rule_sets.len()
+                strategy.rule_sets.len(),
+                runtime_client.is_remote()
             ),
         );
         let strategy_path = myproxy::paths::strategy_path().ok();
         let catalog_path = myproxy::paths::catalog_path().ok();
         let initial_strategy_stamp = strategy_path.as_deref().and_then(file_stamp);
-        Supervisor::set_ui_visible(true);
+        runtime_client.set_ui_visible(true);
         cx.spawn(async move |this, cx| {
             let mut catalog_stamp = catalog_path.as_deref().and_then(file_stamp);
             let mut first = true;
@@ -1353,9 +1357,10 @@ impl AppView {
 
                 let tick_input = this
                     .update(cx, |this, _| {
-                        let local_busy = this.busy || Supervisor::local_operation_in_progress();
+                        let local_busy =
+                            this.busy || this.runtime_client.local_operation_state().is_some();
                         (
-                            this.supervisor.clone(),
+                            this.runtime_client.clone(),
                             this.live_revision,
                             local_busy,
                             this.window_active,
@@ -1369,7 +1374,7 @@ impl AppView {
                     })
                     .ok();
                 let Some((
-                    supervisor,
+                    client,
                     revision,
                     local_busy,
                     window_active,
@@ -1382,30 +1387,20 @@ impl AppView {
                     break;
                 };
 
-                // Offload all health observation, file metadata checks, FFI NE
-                // status reads, and log tailing onto a single background task
-                // at Utility QoS so the UI main thread never blocks on flock,
-                // stat, or Swift FFI.
+                // Offload all health observation, file metadata checks, FFI/IPC
+                // status reads, and log tailing onto a single background task at
+                // Utility QoS so the UI main thread never blocks on flock, stat,
+                // Unix socket IPC, or Swift FFI.
                 let sp = strategy_path.clone();
                 let cp = catalog_path.clone();
+                let live_client = client.clone();
                 let bg = cx
                     .background_executor()
                     .spawn(async move {
                         myproxy::process::set_thread_utility_qos();
-                        let ext_busy = supervisor.is_busy();
-                        // When unfocused, let the event-driven tray scheduler own
-                        // health observation so background polling is not duplicated.
-                        let health = if window_active && !local_busy && !ext_busy {
-                            Some(supervisor.observe())
-                        } else if !local_busy && !ext_busy {
-                            Some(supervisor.last_health())
-                        } else {
-                            None
-                        };
-                        let op_state = supervisor.operation_state();
-                        let runtime = supervisor.runtime_identity();
-                        let extension_status = network_extension::status();
-                        let tailscale = myproxy::tailscale::state();
+                        let observe = window_active && !local_busy;
+                        let snap = client.snapshot(observe);
+                        let ext_busy = snap.as_ref().is_ok_and(|s| s.busy);
                         let strategy_reload = if !local_busy && !ext_busy {
                             sp.as_deref().and_then(|path| {
                                 let stamp = file_stamp(path);
@@ -1436,30 +1431,10 @@ impl AppView {
                         } else {
                             None
                         };
-                        (
-                            ext_busy,
-                            op_state,
-                            health,
-                            runtime,
-                            extension_status,
-                            tailscale,
-                            strategy_reload,
-                            catalog_reload,
-                            fetched_logs,
-                        )
+                        (snap, strategy_reload, catalog_reload, fetched_logs)
                     })
                     .await;
-                let (
-                    ext_busy,
-                    op_state,
-                    health,
-                    runtime,
-                    extension_status,
-                    tailscale,
-                    strategy_reload,
-                    catalog_reload,
-                    fetched_logs,
-                ) = bg;
+                let (snap, strategy_reload, catalog_reload, fetched_logs) = bg;
 
                 if let Some((stamp, _)) = &catalog_reload {
                     catalog_stamp = *stamp;
@@ -1467,20 +1442,25 @@ impl AppView {
 
                 let live_job = match this.update(cx, |this, cx| {
                     let started = Instant::now();
-                    let mut dirty = this.external_busy != ext_busy
-                        || this.apply_runtime_snapshot(
-                            runtime,
-                            op_state,
-                            extension_status,
-                            tailscale,
-                        );
-                    this.external_busy = ext_busy;
-                    if let Some(health) = health {
-                        if !this.is_busy()
-                            && this.live_revision == revision
-                            && this.apply_health_without_sync(health)
-                        {
-                            dirty = true;
+                    let mut dirty = false;
+                    match snap {
+                        Ok(snap) => {
+                            let snap_busy = snap.busy;
+                            let health = snap.health.clone();
+                            if this.apply_ui_snapshot(snap) {
+                                dirty = true;
+                            }
+                            if !local_busy
+                                && !snap_busy
+                                && !this.is_busy()
+                                && this.live_revision == revision
+                                && this.apply_health_without_sync(health)
+                            {
+                                dirty = true;
+                            }
+                        }
+                        Err(err) => {
+                            log::debug("ui", format!("host snapshot failed: {err:#}"));
                         }
                     }
                     if !this.is_busy() && !this.wanted && this.connected {
@@ -1521,7 +1501,7 @@ impl AppView {
                                             this.strategy = strategy.clone();
                                             this.saved = strategy.clone();
                                             this.applied.update_channel = strategy.update_channel;
-                                            crate::sparkle::set_channel(
+                                            this.runtime_client.set_update_channel(
                                                 strategy.update_channel.unwrap_or_default(),
                                             );
                                             this.pending_port_input =
@@ -1587,7 +1567,8 @@ impl AppView {
                             .background_executor()
                             .spawn(async move {
                                 myproxy::process::set_thread_utility_qos();
-                                controller::fetch(identity.mixed_port, join_activity)
+                                live_client
+                                    .fetch_connections(identity.mixed_port, join_activity)
                                     .map_err(|err| err.to_string())
                             })
                             .await;
@@ -1607,7 +1588,8 @@ impl AppView {
                             .background_executor()
                             .spawn(async move {
                                 myproxy::process::set_thread_utility_qos();
-                                controller::fetch_live(identity.mixed_port, need, system_extension)
+                                live_client
+                                    .fetch_live(identity.mixed_port, need, system_extension)
                                     .map_err(|err| err.to_string())
                             })
                             .await;
@@ -1628,8 +1610,29 @@ impl AppView {
         })
         .detach();
 
-        let supervisor = Supervisor::shared();
-        let wanted = supervisor.wanted();
+        let initial_snap = if runtime_client.is_remote() {
+            None
+        } else {
+            runtime_client.snapshot(false).ok()
+        };
+        let wanted = initial_snap.as_ref().is_some_and(|s| s.wanted);
+        let applied = initial_snap
+            .as_ref()
+            .and_then(|s| s.applied.clone())
+            .unwrap_or_else(|| strategy.clone());
+        let initial_extension = initial_snap
+            .as_ref()
+            .map(|s| s.extension.clone())
+            .unwrap_or_else(|| runtime_client.initial_extension_status());
+        let initial_tailscale = initial_snap
+            .as_ref()
+            .map(|s| s.tailscale.clone())
+            .unwrap_or(TailscaleState::Off);
+        let initial_runtime = initial_snap.as_ref().and_then(|s| s.runtime);
+        let initial_operation = initial_snap
+            .as_ref()
+            .map(|s| s.operation)
+            .unwrap_or(OperationState::Idle);
         let entity = cx.entity();
         let appearance_observer = window.observe_window_appearance(move |window, cx| {
             entity.update(cx, |this, cx| {
@@ -1654,18 +1657,15 @@ impl AppView {
             cx.notify();
         })
         .detach();
-        let applied = supervisor
-            .applied_strategy()
-            .unwrap_or_else(|| strategy.clone());
         let activation_observer = cx.observe_window_activation(window, |this, window, cx| {
             let active = window.is_window_active();
             if this.window_active == active {
                 return;
             }
             this.window_active = active;
-            Supervisor::set_ui_visible(active);
+            this.runtime_client.set_ui_visible(active);
             if active {
-                this.sync_runtime();
+                this.sync_runtime_async(cx);
                 if this.connected {
                     this.refresh_live(cx);
                 }
@@ -1709,7 +1709,8 @@ impl AppView {
             cli_installed: myproxy::cli_install::is_installed(),
             external_change_pending: false,
             strategy_stamp: initial_strategy_stamp,
-            supervisor,
+            runtime_client,
+            host_local_op: None,
             url_input: cx.new(|cx| InputState::new(window, cx).placeholder("https://…/clash.yaml")),
             name_input: cx.new(|cx| InputState::new(window, cx).placeholder("订阅名")),
             group_modal_open: false,
@@ -1752,10 +1753,10 @@ impl AppView {
             cached_domestic_candidates: Vec::new(),
             cached_unresolved_ip_candidates: Vec::new(),
             ignored_domestic: HashSet::new(),
-            runtime: None,
-            operation: OperationState::Idle,
-            extension_status: network_extension::status(),
-            tailscale: myproxy::tailscale::state(),
+            runtime: initial_runtime,
+            operation: initial_operation,
+            extension_status: initial_extension,
+            tailscale: initial_tailscale,
             live_revision: 0,
             member_query,
             member_limits: HashMap::new(),
@@ -1801,7 +1802,10 @@ impl AppView {
     }
 
     fn is_busy(&self) -> bool {
-        self.busy || self.external_busy || Supervisor::local_operation_in_progress()
+        self.busy
+            || self.external_busy
+            || self.host_local_op.is_some()
+            || self.runtime_client.local_operation_state().is_some()
     }
 
     fn show_status(&self) -> bool {
@@ -1809,7 +1813,12 @@ impl AppView {
     }
 
     fn operation_label(&self) -> &str {
-        match Supervisor::local_operation_state().unwrap_or(self.operation) {
+        match self
+            .runtime_client
+            .local_operation_state()
+            .or(self.host_local_op)
+            .unwrap_or(self.operation)
+        {
             OperationState::Connecting => "正在连接…",
             OperationState::Applying => "正在应用…",
             OperationState::Disconnecting => "正在断开…",
@@ -1853,38 +1862,58 @@ impl AppView {
         }
     }
 
-    fn sync_runtime(&mut self) -> bool {
-        let runtime = self.supervisor.runtime_identity();
-        let operation = self.supervisor.operation_state();
-        let extension_status = network_extension::status();
-        let tailscale = myproxy::tailscale::state();
-        self.apply_runtime_snapshot(runtime, operation, extension_status, tailscale)
+    fn sync_runtime_async(&mut self, cx: &mut Context<Self>) {
+        let client = self.runtime_client.clone();
+        cx.spawn(async move |this, cx| {
+            let snap = cx
+                .background_executor()
+                .spawn(async move {
+                    myproxy::process::set_thread_utility_qos();
+                    client.snapshot(false)
+                })
+                .await;
+            if let Ok(snap) = snap {
+                this.update(cx, |this, cx| {
+                    let health = snap.health.clone();
+                    let mut dirty = this.apply_ui_snapshot(snap);
+                    if !this.is_busy() && this.apply_health_without_sync(health) {
+                        dirty = true;
+                    }
+                    if dirty {
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
+        })
+        .detach();
     }
 
-    fn apply_runtime_snapshot(
-        &mut self,
-        runtime: Option<RuntimeIdentity>,
-        operation: OperationState,
-        extension_status: RuntimeStatus,
-        tailscale: TailscaleState,
-    ) -> bool {
-        let changed = self.runtime != runtime
-            || self.operation != operation
-            || self.extension_status != extension_status
-            || self.tailscale != tailscale;
-        if self.runtime != runtime {
+    fn apply_ui_snapshot(&mut self, snap: UiStateSnapshot) -> bool {
+        let mut changed = self.external_busy != snap.busy
+            || self.host_local_op != snap.local_operation
+            || self.runtime != snap.runtime
+            || self.operation != snap.operation
+            || self.extension_status != snap.extension
+            || self.tailscale != snap.tailscale;
+        self.external_busy = snap.busy;
+        self.host_local_op = snap.local_operation;
+        if self.runtime != snap.runtime {
             self.live_revision = self.live_revision.wrapping_add(1);
             self.clear_live();
-            if runtime.is_some() {
-                if let Some(applied) = self.supervisor.applied_strategy() {
+        }
+        if snap.runtime.is_some() {
+            if let Some(applied) = snap.applied {
+                if self.applied != applied {
                     self.applied = applied;
+                    changed = true;
                 }
             }
         }
-        self.runtime = runtime;
-        self.operation = operation;
-        self.extension_status = extension_status;
-        self.tailscale = tailscale;
+        self.runtime = snap.runtime;
+        self.operation = snap.operation;
+        self.extension_status = snap.extension;
+        self.tailscale = snap.tailscale;
         if self.strategy.system_extension {
             match self.extension_status.phase {
                 Phase::WaitingApproval => {
@@ -1905,7 +1934,7 @@ impl AppView {
         self.connected
             && !self.is_busy()
             && self.live_revision == revision
-            && self.supervisor.runtime_identity() == Some(identity)
+            && self.runtime == Some(identity)
     }
 
     fn persist(&mut self) -> bool {
@@ -1941,7 +1970,8 @@ impl AppView {
                 }
                 self.saved = self.strategy.clone();
                 self.applied.update_channel = self.strategy.update_channel;
-                crate::sparkle::set_channel(self.strategy.update_channel.unwrap_or_default());
+                self.runtime_client
+                    .set_update_channel(self.strategy.update_channel.unwrap_or_default());
                 self.external_change_pending = false;
                 self.status = "已保存策略。".into();
                 true
@@ -1976,7 +2006,7 @@ impl AppView {
         }
         let strategy = self.strategy.clone();
         let refresh = refresh || !self.catalog.matches_strategy(&strategy);
-        let supervisor = self.supervisor.clone();
+        let client = self.runtime_client.clone();
         self.busy = true;
         self.live_revision = self.live_revision.wrapping_add(1);
         self.status = if refresh {
@@ -1988,26 +2018,27 @@ impl AppView {
         cx.notify();
         cx.spawn(async move |this, cx| {
             let apply_strategy = strategy.clone();
-            let result = cx
+            let (result, snap) = cx
                 .background_executor()
                 .spawn(async move {
-                    (if refresh {
-                        supervisor.apply(&apply_strategy)
-                    } else {
-                        supervisor.apply_cached(&apply_strategy)
-                    })
-                    .map_err(|err| err.to_string())
+                    let result = client
+                        .apply(&apply_strategy, refresh)
+                        .map_err(|err| err.to_string());
+                    let snap = client.snapshot(false).ok();
+                    (result, snap)
                 })
                 .await;
             this.update(cx, |this, cx| {
                 this.busy = false;
+                if let Some(snap) = snap {
+                    this.apply_ui_snapshot(snap);
+                }
                 match result {
                     Ok(cat) => {
                         this.catalog = cat;
                         if this.strategy == strategy {
                             this.mark_applied();
                         }
-                        this.sync_runtime();
                         this.status = format!(
                             "配置已应用 · {} 个节点 · 手动代理 {}。",
                             this.catalog.nodes.len(),
@@ -2063,11 +2094,6 @@ impl AppView {
         self.traffic_error = None;
         self.traffic_prev = None;
         dirty
-    }
-
-    fn apply_health(&mut self, health: CoreHealth) -> bool {
-        let sync_dirty = self.sync_runtime();
-        self.apply_health_without_sync(health) || sync_dirty
     }
 
     fn apply_health_without_sync(&mut self, health: CoreHealth) -> bool {
@@ -2152,7 +2178,7 @@ impl AppView {
         if !self.window_active || !self.connected || self.is_busy() {
             return None;
         }
-        let runtime = self.supervisor.runtime_identity()?;
+        let runtime = self.runtime?;
         self.live_revision = self.live_revision.wrapping_add(1);
         match self.page {
             Page::Connections => Some(LivePageJob::Rows(
@@ -2365,12 +2391,14 @@ impl AppView {
         let Some(job) = self.live_page_job() else {
             return;
         };
+        let client = self.runtime_client.clone();
         cx.spawn(async move |this, cx| match job {
             LivePageJob::Rows(identity, revision, join_activity) => {
                 let traffic = cx
                     .background_executor()
                     .spawn(async move {
-                        controller::fetch(identity.mixed_port, join_activity)
+                        client
+                            .fetch_connections(identity.mixed_port, join_activity)
                             .map_err(|err| err.to_string())
                     })
                     .await;
@@ -2385,7 +2413,8 @@ impl AppView {
                 let snap = cx
                     .background_executor()
                     .spawn(async move {
-                        controller::fetch_live(identity.mixed_port, need, system_extension)
+                        client
+                            .fetch_live(identity.mixed_port, need, system_extension)
                             .map_err(|err| err.to_string())
                     })
                     .await;
@@ -2646,41 +2675,48 @@ impl AppView {
             cx.notify();
             return;
         }
-        let connect = !self.supervisor.wanted();
+        let connect = !self.wanted;
         if connect && !self.persist() {
             cx.notify();
             return;
         }
         let strategy = self.strategy.clone();
-        let supervisor = self.supervisor.clone();
+        let client = self.runtime_client.clone();
         self.busy = true;
         self.live_revision = self.live_revision.wrapping_add(1);
         self.status = if connect {
-            "正在连接…".into()
+            "正在连接…"
         } else {
-            "正在断开…".into()
-        };
+            "正在断开…"
+        }
+        .into();
         cx.notify();
         cx.spawn(async move |this, cx| {
             let connect_strategy = strategy.clone();
-            let result = cx
+            let (result, snap) = cx
                 .background_executor()
                 .spawn(async move {
-                    if connect {
-                        supervisor
+                    let result = if connect {
+                        client
                             .connect(&connect_strategy)
                             .map(|_| Some(Catalog::load().unwrap_or_default()))
                             .map_err(|err| err.to_string())
                     } else {
-                        supervisor
+                        client
                             .disconnect()
                             .map(|_| None)
                             .map_err(|err| err.to_string())
-                    }
+                    };
+                    let snap = client.snapshot(false).ok();
+                    (result, snap)
                 })
                 .await;
             this.update(cx, |this, cx| {
                 this.busy = false;
+                let health = snap.as_ref().map(|s| s.health.clone());
+                if let Some(snap) = snap {
+                    this.apply_ui_snapshot(snap);
+                }
                 match result {
                     Ok(Some(catalog)) => {
                         this.wanted = true;
@@ -2688,7 +2724,9 @@ impl AppView {
                         if this.strategy == strategy {
                             this.mark_applied();
                         }
-                        this.apply_health(this.supervisor.last_health());
+                        if let Some(health) = health {
+                            this.apply_health_without_sync(health);
+                        }
                         if this.connected {
                             this.status =
                                 format!("代理已就绪 · {}（HTTP + SOCKS5）", this.mixed_endpoint());
@@ -3379,11 +3417,7 @@ impl AppView {
             cx.notify();
             return;
         }
-        let Some(identity) = self
-            .supervisor
-            .runtime_identity()
-            .filter(|_| self.connected)
-        else {
+        let Some(identity) = self.runtime.filter(|_| self.connected) else {
             self.status = "选择已保存，下次连接后生效。".into();
             cx.notify();
             return;
@@ -3392,22 +3426,26 @@ impl AppView {
         self.live_revision = self.live_revision.wrapping_add(1);
         self.status = format!("正在将 {group_name} 切换到 {node}…");
         let node = node.to_string();
-        let supervisor = self.supervisor.clone();
+        let client = self.runtime_client.clone();
         cx.notify();
         cx.spawn(async move |this, cx| {
             let request_group = group_name.clone();
             let request_node = node.clone();
-            let result = cx
+            let (result, snap) = cx
                 .background_executor()
                 .spawn(async move {
-                    supervisor
+                    let result = client
                         .select_proxy(identity, &request_group, &request_node)
-                        .map_err(|err| err.to_string())
+                        .map_err(|err| err.to_string());
+                    let snap = client.snapshot(false).ok();
+                    (result, snap)
                 })
                 .await;
             this.update(cx, |this, cx| {
                 this.busy = false;
-                this.sync_runtime();
+                if let Some(snap) = snap {
+                    this.apply_ui_snapshot(snap);
+                }
                 match result {
                     Ok(()) => this.status = format!("{group_name} 已切换到 {node}。"),
                     Err(err) => this.status = format!("切换失败：{err}。选择已保存，尚未生效。"),
@@ -3424,11 +3462,7 @@ impl AppView {
         if self.is_busy() {
             return;
         }
-        let Some(identity) = self
-            .supervisor
-            .runtime_identity()
-            .filter(|_| self.connected)
-        else {
+        let Some(identity) = self.runtime.filter(|_| self.connected) else {
             return;
         };
         self.busy = true;
@@ -3439,23 +3473,21 @@ impl AppView {
             "正在关闭所有连接（包含筛选外的连接）…"
         }
         .into();
-        let supervisor = self.supervisor.clone();
+        let client = self.runtime_client.clone();
         cx.notify();
         cx.spawn(async move |this, cx| {
             let request_id = id.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    match request_id {
-                        Some(id) => supervisor.close_one(identity, &id),
-                        None => supervisor.close_all(identity),
-                    }
-                    .map_err(|err| err.to_string())
+                    client
+                        .close_connection(identity, request_id.as_deref())
+                        .map_err(|err| err.to_string())
                 })
                 .await;
             this.update(cx, |this, cx| {
                 this.busy = false;
-                if this.supervisor.runtime_identity() == Some(identity) {
+                if this.runtime == Some(identity) {
                     match result {
                         Ok(()) => {
                             if let Some(id) = &id {
@@ -3493,7 +3525,7 @@ impl AppView {
             return;
         }
         self.status = format!("正在测 {group_name} 延迟…");
-        let Some(identity) = self.supervisor.runtime_identity() else {
+        let Some(identity) = self.runtime else {
             return;
         };
         let name = group_name.to_string();
@@ -3509,7 +3541,7 @@ impl AppView {
                 .await;
             this.update(cx, |this, cx| {
                 this.delaying.remove(&name);
-                if this.supervisor.runtime_identity() != Some(identity) {
+                if this.runtime != Some(identity) {
                     return;
                 }
                 match result {
@@ -5718,8 +5750,9 @@ impl AppView {
         self.pending_filter_input = Some(self.strategy.exclude_filter.clone());
         log::set_developer(self.strategy.developer_mode);
         self.applied.update_channel = self.strategy.update_channel;
-        crate::sparkle::set_channel(self.strategy.update_channel.unwrap_or_default());
-        if let Err(error) = myproxy::login_item::sync(self.strategy.launch_at_login) {
+        self.runtime_client
+            .set_update_channel(self.strategy.update_channel.unwrap_or_default());
+        if let Err(error) = self.runtime_client.sync_login_item(self.strategy.launch_at_login) {
             log::warn("login", format!("{error:#}"));
         }
         let backup_note = outcome
@@ -6239,7 +6272,7 @@ impl AppView {
                         button = button.primary();
                     button.on_click(move |_, _, app| {
                         entity.update(app, |this, cx| {
-                            match network_extension::open_login_items_settings() {
+                            match this.runtime_client.open_login_items_settings() {
                                 Ok(()) => {
                                     this.status = format!(
                                         "已打开系统设置。到 {} 允许 myproxy。",
@@ -6518,8 +6551,9 @@ impl AppView {
                         let previous = this.strategy.launch_at_login;
                         this.strategy.launch_at_login = !previous;
                         if this.persist() {
-                            if let Err(err) =
-                                myproxy::login_item::sync(this.strategy.launch_at_login)
+                            if let Err(err) = this
+                                .runtime_client
+                                .sync_login_item(this.strategy.launch_at_login)
                             {
                                 log::warn("login", format!("{err:#}"));
                                 this.status = format!("已保存。开机启动未生效：{err}");
@@ -6764,8 +6798,8 @@ impl AppView {
                         .label("检查更新")
                         .disabled(!crate::sparkle::available())
                         .on_click(move |_, _, app| {
-                            crate::sparkle::check();
                             entity.update(app, |this, cx| {
+                                this.runtime_client.check_for_updates();
                                 this.status = if crate::sparkle::available() {
                                     "已请求检查更新。".into()
                                 } else {

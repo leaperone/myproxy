@@ -26,6 +26,9 @@ pub fn available() -> bool {
 
 pub fn init() {
     Supervisor::shared().set_update_proxy_hook(note_mixed_port);
+    if !available() || !myproxy::login_item::is_bundled() {
+        return;
+    }
     start_local_feed();
     note_mixed_port(Supervisor::shared().update_download_port());
     #[cfg(all(target_os = "macos", feature = "sparkle"))]
@@ -38,6 +41,9 @@ pub fn set_channel(channel: UpdateChannel) {
     let remote = channel.feed_url().to_string();
     let nightly = channel == UpdateChannel::Nightly;
     *REMOTE_FEED.lock().expect("sparkle feed") = Some((remote, nightly));
+    if !available() || !myproxy::login_item::is_bundled() {
+        return;
+    }
     let port = start_local_feed();
     let local = format!("http://127.0.0.1:{port}/appcast.xml");
     #[cfg(all(target_os = "macos", feature = "sparkle"))]

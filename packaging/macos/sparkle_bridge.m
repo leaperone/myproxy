@@ -22,40 +22,67 @@ static BOOL gNightly;
 static MyproxyUpdaterDelegate *gDelegate;
 
 void myproxy_sparkle_set_channel(const char *feedURL, int nightly) {
+    if (feedURL == NULL) {
+        return;
+    }
     @autoreleasepool {
         NSString *next = [NSString stringWithUTF8String:feedURL];
-        if ([gFeedURL isEqualToString:next] && gNightly == (nightly != 0)) {
-            return;
+        BOOL isNightly = nightly != 0;
+        void (^applyChannel)(void) = ^{
+            @autoreleasepool {
+                if ([gFeedURL isEqualToString:next] && gNightly == isNightly) {
+                    return;
+                }
+                gFeedURL = next;
+                gNightly = isNightly;
+                [gController.updater resetUpdateCycleAfterShortDelay];
+            }
+        };
+        if ([NSThread isMainThread]) {
+            applyChannel();
+        } else {
+            dispatch_async(dispatch_get_main_queue(), applyChannel);
         }
-        gFeedURL = next;
-        gNightly = nightly != 0;
-        [gController.updater resetUpdateCycleAfterShortDelay];
     }
 }
 
 void myproxy_sparkle_init(void) {
-    @autoreleasepool {
-        NSString *path = [[NSBundle mainBundle] bundlePath];
-        if (![path hasSuffix:@".app"]) {
-            return;
+    void (^runInit)(void) = ^{
+        @autoreleasepool {
+            NSString *path = [[NSBundle mainBundle] bundlePath];
+            if (![path hasSuffix:@".app"]) {
+                return;
+            }
+            if (gController != nil) {
+                return;
+            }
+            gDelegate = [[MyproxyUpdaterDelegate alloc] init];
+            gController = [[SPUStandardUpdaterController alloc]
+                initWithStartingUpdater:YES
+                        updaterDelegate:gDelegate
+                     userDriverDelegate:nil];
         }
-        if (gController != nil) {
-            return;
-        }
-        gDelegate = [[MyproxyUpdaterDelegate alloc] init];
-        gController = [[SPUStandardUpdaterController alloc]
-            initWithStartingUpdater:YES
-                    updaterDelegate:gDelegate
-                 userDriverDelegate:nil];
+    };
+    if ([NSThread isMainThread]) {
+        runInit();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), runInit);
     }
 }
 
 void myproxy_sparkle_check(void) {
-    @autoreleasepool {
-        myproxy_sparkle_init();
-        if (gController == nil) {
-            return;
+    void (^runCheck)(void) = ^{
+        @autoreleasepool {
+            myproxy_sparkle_init();
+            if (gController == nil) {
+                return;
+            }
+            [gController checkForUpdates:nil];
         }
-        [gController checkForUpdates:nil];
+    };
+    if ([NSThread isMainThread]) {
+        runCheck();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), runCheck);
     }
 }
