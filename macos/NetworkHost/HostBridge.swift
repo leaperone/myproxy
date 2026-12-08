@@ -458,10 +458,13 @@ private actor HostController {
 
     func activityBatch(cursor: UInt64, limit: Int) async throws -> HostActivityProcessBatch {
         let response = try await transparentProxy.fetchActivityPorts(cursor: cursor, limit: limit)
-        if let portBatch = response.activityPortBatch {
+        if response.accepted, let portBatch = response.activityPortBatch {
             return HostActivityProcessBatch(portBatch)
         }
-        return HostActivityProcessBatch(response.activityBatch)
+        // Backward-compatibility fallback when the running System Extension
+        // predates `.activityPorts` (e.g. after app update before SE reload).
+        let legacy = try await transparentProxy.fetchActivity(cursor: cursor, limit: limit)
+        return HostActivityProcessBatch(legacy.activityBatch)
     }
 
     /// The most recently updated flows as formatted lines. The provider pages

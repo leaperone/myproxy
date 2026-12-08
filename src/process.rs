@@ -198,9 +198,14 @@ fn macos_resource_samples() -> Vec<ResourceSample> {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut live_pids = Vec::with_capacity(targets.len());
     let mut samples = Vec::with_capacity(targets.len());
+    let mut ps_fallback: Vec<(&'static str, i32)> = Vec::new();
 
     for (name, pid) in targets {
         let Some((rss_kb, cpu_ns)) = macos_pid_task_stats(pid) else {
+            // Root-owned processes (System Extension, setuid TUN mihomo) reject
+            // non-root `proc_pidinfo(PROC_PIDTASKINFO)`; fall back to a targeted
+            // `ps -p` for just those PIDs so metrics still record them.
+            ps_fallback.push((name, pid));
             continue;
         };
         live_pids.push(pid);
@@ -222,6 +227,37 @@ fn macos_resource_samples() -> Vec<ResourceSample> {
         });
     }
     prev_map.retain(|pid, _| live_pids.contains(pid));
+    drop(prev_map);
+
+    if !ps_fallback.is_empty() {
+        let pid_arg = ps_fallback
+            .iter()
+            .map(|(_, pid)| pid.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        if let Ok(output) = Command::new("/bin/ps")
+            .args(["-o", "pid=,rss=,pcpu=", "-p", &pid_arg])
+            .output()
+        {
+            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                let mut fields = line.split_whitespace();
+                let (Some(pid_s), Some(rss_s), Some(cpu_s)) =
+                    (fields.next(), fields.next(), fields.next())
+                else {
+                    continue;
+                };
+                if let Ok(pid) = pid_s.parse::<i32>() {
+                    if let Some((name, _)) = ps_fallback.iter().find(|(_, p)| *p == pid) {
+                        samples.push(ResourceSample {
+                            name,
+                            rss_kb: rss_s.parse().unwrap_or(0),
+                            cpu_percent: cpu_s.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
     samples.sort_by_key(|sample| sample.name);
     samples
 }

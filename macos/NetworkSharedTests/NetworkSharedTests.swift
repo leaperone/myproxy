@@ -1606,7 +1606,7 @@ struct NetworkSharedTests {
                 udpProfile: .general
             )
             try expectEqual(highLoad.effectivePressure, .elevated, "70%+ load elevates pressure")
-            try expectEqual(highLoad.tcpIdleTimeoutSeconds, 180, "elevated tcp idle")
+            try expectEqual(highLoad.tcpIdleTimeoutSeconds, NetworkRelayLimits.tcpIdleTimeoutSeconds, "elevated keeps long-idle tcp connections alive")
             try expectEqual(highLoad.tcpReadChunkBytes, 32_768, "elevated chunk")
             try expect(highLoad.udpMaxOutboundBytes < 2 * 1_024 * 1_024, "udp per-session cap scales down")
             try expectEqual(highLoad.activityReportIntervalNanoseconds, 2_000_000_000, "high-load report interval backs off")
@@ -1619,7 +1619,7 @@ struct NetworkSharedTests {
                 udpProfile: .general
             )
             try expectEqual(critical.effectivePressure, .critical, "critical memory pressure")
-            try expectEqual(critical.tcpIdleTimeoutSeconds, 60, "critical tcp idle")
+            try expectEqual(critical.tcpIdleTimeoutSeconds, 300, "critical tcp idle")
             try expectEqual(critical.tcpReadChunkBytes, 16_384, "critical chunk")
             try expectEqual(critical.activityHistoryCap, 64, "critical history cap")
 
@@ -1630,7 +1630,8 @@ struct NetworkSharedTests {
                 activeUDPSessions: 1,
                 udpProfile: .dns
             )
-            try expectEqual(dns.udpMaxOutboundBytes, 64 * 1_024, "dns lightweight outbound budget")
+            try expectEqual(dns.udpMaxOutboundBytes, 128 * 1_024, "dns lightweight outbound budget")
+            try expectEqual(dns.udpMaxResponseBytes, 256 * 1_024, "dns burst-safe response budget")
             try expectEqual(dns.udpIdleTimeoutSeconds, 15, "dns short idle timeout")
             try expectEqual(dns.udpEmptyLingerSeconds, 5, "dns short empty linger")
         }

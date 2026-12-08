@@ -20,7 +20,6 @@ final class MihomoDNSHealth: @unchecked Sendable {
     private static let idleInterval: DispatchTimeInterval = .seconds(20)
     private static let unhealthyRetryInterval: DispatchTimeInterval = .seconds(3)
     private static let timeout: DispatchTimeInterval = .seconds(2)
-    private static let passiveFreshNanoseconds: UInt64 = 8_000_000_000
     private static let idleFlowThresholdNanoseconds: UInt64 = 30_000_000_000
     /// `localhost A`, which Mihomo answers from hosts without an upstream.
     private static let query = Data(
@@ -32,7 +31,6 @@ final class MihomoDNSHealth: @unchecked Sendable {
     private let queue = DispatchQueue(label: "local.harry.myproxy.dns-health", qos: .utility)
     private let lock = NSLock()
     private var healthy = true
-    private var lastPassiveSuccessNanoseconds: UInt64 = 0
     private var lastDNSActivityNanoseconds: UInt64 = 0
     private var running = false
     private var timer: DispatchSourceTimer?
@@ -45,22 +43,6 @@ final class MihomoDNSHealth: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return healthy
-    }
-
-    /// Called by DNSProxyProvider when a real query to 127.0.0.1:1053 receives
-    /// a valid reply. Marks Mihomo DNS healthy and lets the next probe skip a
-    /// redundant loopback round-trip.
-    func recordPassiveSuccess() {
-        let now = DispatchTime.now().uptimeNanoseconds
-        lock.lock()
-        let changed = !healthy
-        healthy = true
-        lastPassiveSuccessNanoseconds = now
-        lastDNSActivityNanoseconds = now
-        lock.unlock()
-        if changed {
-            dnsHealthLogger.notice("mihomo DNS answers again; public lookups return to fake-ip")
-        }
     }
 
     func recordDNSActivity() {
@@ -122,15 +104,6 @@ final class MihomoDNSHealth: @unchecked Sendable {
 
     private func timerTick() {
         guard running, !probeInFlight else { return }
-        let now = DispatchTime.now().uptimeNanoseconds
-        lock.lock()
-        let isOk = healthy
-        let lastPassive = lastPassiveSuccessNanoseconds
-        lock.unlock()
-        if isOk && lastPassive > 0 && now >= lastPassive && (now - lastPassive) < Self.passiveFreshNanoseconds {
-            scheduleNextProbe(after: nextDelay())
-            return
-        }
         probe()
     }
 

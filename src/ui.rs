@@ -1492,43 +1492,47 @@ impl AppView {
                         this.group_modal_open || this.rule_modal_open || this.subscription_modal_open;
                     if !this.is_busy() {
                         if let Some((stamp, loaded)) = strategy_reload {
-                            this.strategy_stamp = stamp;
-                            match loaded {
-                                Err(err) => {
-                                    log::warn("ui", format!("reload strategy.json failed: {err}"));
-                                    this.status =
-                                        format!("外部策略文件无法读取，界面保留当前配置：{err}");
-                                    dirty = true;
-                                }
-                                Ok(strategy) => {
-                                    log::set_developer(strategy.developer_mode);
-                                    let local_inputs_dirty = this.port_input.read(cx).value().trim()
-                                        != this.strategy.mixed_port.to_string()
-                                        || this.filter_input.read(cx).value().to_string()
-                                            != this.strategy.exclude_filter;
-                                    if editing || this.strategy != this.saved || local_inputs_dirty {
-                                        this.external_change_pending = true;
-                                        this.status = if editing {
-                                            "编辑期间检测到外部策略变更。请取消编辑后再决定是否应用覆盖。"
-                                        } else {
-                                            "检测到外部策略变更。点击「覆盖并应用」保留本地配置，或重新打开窗口放弃本地修改。"
-                                        }
-                                        .into();
-                                    } else {
-                                        this.strategy = strategy.clone();
-                                        this.saved = strategy.clone();
-                                        this.applied.update_channel = strategy.update_channel;
-                                        crate::sparkle::set_channel(
-                                            strategy.update_channel.unwrap_or_default(),
-                                        );
-                                        this.pending_port_input =
-                                            Some(strategy.mixed_port.to_string());
-                                        this.pending_filter_input =
-                                            Some(strategy.exclude_filter.clone());
-                                        this.external_change_pending = false;
+                            // Only apply the background reload if no local save
+                            // updated `strategy_stamp` while the tick was in flight.
+                            if this.strategy_stamp == prev_strategy_stamp {
+                                this.strategy_stamp = stamp;
+                                match loaded {
+                                    Err(err) => {
+                                        log::warn("ui", format!("reload strategy.json failed: {err}"));
+                                        this.status =
+                                            format!("外部策略文件无法读取，界面保留当前配置：{err}");
+                                        dirty = true;
                                     }
-                                    dirty = true;
-                                    log::debug("ui", "reload strategy.json");
+                                    Ok(strategy) => {
+                                        log::set_developer(strategy.developer_mode);
+                                        let local_inputs_dirty = this.port_input.read(cx).value().trim()
+                                            != this.strategy.mixed_port.to_string()
+                                            || this.filter_input.read(cx).value().to_string()
+                                                != this.strategy.exclude_filter;
+                                        if editing || this.strategy != this.saved || local_inputs_dirty {
+                                            this.external_change_pending = true;
+                                            this.status = if editing {
+                                                "编辑期间检测到外部策略变更。请取消编辑后再决定是否应用覆盖。"
+                                            } else {
+                                                "检测到外部策略变更。点击「覆盖并应用」保留本地配置，或重新打开窗口放弃本地修改。"
+                                            }
+                                            .into();
+                                        } else {
+                                            this.strategy = strategy.clone();
+                                            this.saved = strategy.clone();
+                                            this.applied.update_channel = strategy.update_channel;
+                                            crate::sparkle::set_channel(
+                                                strategy.update_channel.unwrap_or_default(),
+                                            );
+                                            this.pending_port_input =
+                                                Some(strategy.mixed_port.to_string());
+                                            this.pending_filter_input =
+                                                Some(strategy.exclude_filter.clone());
+                                            this.external_change_pending = false;
+                                        }
+                                        dirty = true;
+                                        log::debug("ui", "reload strategy.json");
+                                    }
                                 }
                             }
                         }

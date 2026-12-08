@@ -253,16 +253,25 @@ final class UDPFlowSession: @unchecked Sendable {
         }
     }
 
-    private func reserveResponse(bytes: Int) -> Bool {
-        guard responseBudget.canReserve(bytes: bytes),
-              GlobalUDPByteBudget.shared.reserve(bytes: bytes)
-        else { return false }
+    private enum ResponseReservation {
+        case reserved
+        case sessionFull
+        case globalFull
+    }
+
+    private func reserveResponse(bytes: Int) -> ResponseReservation {
+        guard responseBudget.canReserve(bytes: bytes) else {
+            return .sessionFull
+        }
+        guard GlobalUDPByteBudget.shared.reserve(bytes: bytes) else {
+            return .globalFull
+        }
         guard responseBudget.reserve(bytes: bytes) else {
             GlobalUDPByteBudget.shared.release(bytes: bytes)
-            return false
+            return .sessionFull
         }
         globalReservedBytes += bytes
-        return true
+        return .reserved
     }
 
     private func releaseResponse(bytes: Int) {
@@ -340,6 +349,12 @@ final class UDPFlowSession: @unchecked Sendable {
             if !records.values.contains(where: { $0.conversation != nil }) {
                 finish(error: UDPFlowSessionError.rejected(rejection))
             }
+            return
+        }
+        // Guard against a record removed during setup failure before returning.
+        guard records[record.key] === record else {
+            releaseOutbound(bytes: datagram.payload.count)
+            recordSessionDrop()
             return
         }
         record.pendingPayloads.append(datagram.payload)
@@ -532,14 +547,19 @@ final class UDPFlowSession: @unchecked Sendable {
         conversation.start()
     }
 
-    // Both DirectUDPConversation and MihomoUDPConversation run on `self.queue`,
-    // so callbacks execute inline without redundant `queue.async` hops.
+    // Keep setup/failure lifecycle callbacks asynchronous so synchronous setup
+    // completion or failure inside `conversation.start()` cannot re-enter
+    // `enqueue()` before `conversationRecord()` returns. Per-datagram responses
+    // and send completions remain inline on `self.queue`.
     private var conversationReady: @Sendable (UUID) -> Void {
         { [weak self] identifier in
-            guard let self, !self.finished,
-                  let record = self.record(forConversation: identifier) else { return }
-            record.ready = true
-            self.drain(record)
+            guard let self else { return }
+            self.queue.async {
+                guard !self.finished,
+                      let record = self.record(forConversation: identifier) else { return }
+                record.ready = true
+                self.drain(record)
+            }
         }
     }
 
@@ -568,12 +588,15 @@ final class UDPFlowSession: @unchecked Sendable {
     private var conversationFailed:
         @Sendable (UUID, Error, UDPConversationFailureStage) -> Void {
         { [weak self] identifier, error, stage in
-            guard let self, !self.finished else { return }
-            self.handleConversationFailure(
-                identifier: identifier,
-                error: error,
-                stage: stage
-            )
+            guard let self else { return }
+            self.queue.async {
+                guard !self.finished else { return }
+                self.handleConversationFailure(
+                    identifier: identifier,
+                    error: error,
+                    stage: stage
+                )
+            }
         }
     }
 
@@ -610,15 +633,33 @@ final class UDPFlowSession: @unchecked Sendable {
 
     private func enqueueResponse(_ response: PendingResponse) {
         guard !finished else { return }
-        guard reserveResponse(bytes: response.datagram.payload.count) else {
-            finish(error: UDPFlowSessionError.responseQueueFull(
-                maximumDatagrams: responseBudget.maximumDatagrams,
-                maximumBytes: responseBudget.maximumBytes
-            ))
-            return
+        switch reserveResponse(bytes: response.datagram.payload.count) {
+        case .reserved:
+            pendingResponses.append(response)
+            writeNextResponseIfNeeded()
+        case .globalFull:
+            // Global budget exhaustion from other busy sessions drops only this
+            // datagram instead of tearing down an unrelated UDP or DNS flow.
+            if let record = record(forConversation: response.conversationIdentifier) {
+                record.conversation?.recordDropped()
+            } else {
+                recordSessionDrop()
+            }
+        case .sessionFull:
+            if profile == .dns {
+                // Never tear down a shared mDNSResponder flow on a transient burst.
+                if let record = record(forConversation: response.conversationIdentifier) {
+                    record.conversation?.recordDropped()
+                } else {
+                    recordSessionDrop()
+                }
+            } else {
+                finish(error: UDPFlowSessionError.responseQueueFull(
+                    maximumDatagrams: responseBudget.maximumDatagrams,
+                    maximumBytes: responseBudget.maximumBytes
+                ))
+            }
         }
-        pendingResponses.append(response)
-        writeNextResponseIfNeeded()
     }
 
     private func writeNextResponseIfNeeded() {

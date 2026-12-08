@@ -4,7 +4,7 @@
 //! identifier, so its WireGuard UDP never enters the transparent proxy.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
@@ -614,7 +614,11 @@ impl Node {
         let _ = fs::remove_file(&socket);
         let log_path = dir.join(LOG);
         let _ = fs::rename(&log_path, log_path.with_extension("log.1"));
-        let log_file = File::create(&log_path).context("tailscaled.log")?;
+        let log_file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .context("tailscaled.log")?;
         // The node dials control and its relays directly. A proxy variable
         // inherited from whatever launched the app would send them through
         // Mixed, and in global mode through a remote node.

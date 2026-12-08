@@ -543,6 +543,10 @@ impl<'de> DeserializeSeed<'de> for ChainsIntoSeed<'_> {
                 Ok(())
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while let Some(mut s) = self.chains.pop() {
+                    s.clear();
+                    self.pool.push(s);
+                }
                 loop {
                     let mut buf = self.pool.pop().unwrap_or_default();
                     if seq.next_element_seed(StrIntoSeed(&mut buf))?.is_some() {

@@ -623,7 +623,6 @@ final class DNSProxyProvider: NEDNSProxyProvider, @unchecked Sendable {
             resolvers: runtimeState.upstreamResolvers
         )
         let reporter = runtimeState.reporter
-        let dnsHealth = mihomoDNSHealth
         let started = udpSessions.start(
             id: parentIdentifier,
             flow: flow,
@@ -665,9 +664,6 @@ final class DNSProxyProvider: NEDNSProxyProvider, @unchecked Sendable {
             },
             observerFactory: { identifier in
                 { snapshot in
-                    if snapshot.downloadBytes > 0, initialRoute == .mihomo {
-                        dnsHealth.recordPassiveSuccess()
-                    }
                     reporter?.observe(
                         snapshot,
                         flowIdentifier: identifier,

@@ -153,13 +153,15 @@ final class RelayDynamicScheduler: @unchecked Sendable {
         memoryPressure = level
         refreshScheduleLocked()
         let schedule = cachedSchedule
+        let tcpCount = activeTCPRelays
+        let udpCount = activeUDPSessions
         let callbacks = Array(reclaimers.values)
         lock.unlock()
 
         if level != previous {
             AppLog.info(
                 "NetworkExtension.Scheduler",
-                "memory_pressure=\(level) active_tcp=\(activeTCPRelays) active_udp=\(activeUDPSessions) tcp_idle=\(schedule.tcpIdleTimeoutSeconds)s chunk=\(schedule.tcpReadChunkBytes) udp_global_mb=\(schedule.globalUDPByteLimit / (1024 * 1024))"
+                "memory_pressure=\(level) active_tcp=\(tcpCount) active_udp=\(udpCount) tcp_idle=\(schedule.tcpIdleTimeoutSeconds)s chunk=\(schedule.tcpReadChunkBytes) udp_global_mb=\(schedule.globalUDPByteLimit / (1024 * 1024))"
             )
         }
         if level >= .elevated {

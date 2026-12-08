@@ -24,7 +24,7 @@ use crate::strategy::{InboundMode, Strategy, GLOBAL_GROUP};
 
 const HEALTH_INTERVAL: Duration = Duration::from_secs(2);
 const HEALTH_VISIBLE_STEADY_INTERVAL: Duration = Duration::from_secs(3);
-const HEALTH_BG_MAX_INTERVAL: Duration = Duration::from_secs(15);
+const HEALTH_BG_MAX_INTERVAL: Duration = Duration::from_secs(10);
 const HEALTH_DISCONNECTED_INTERVAL: Duration = Duration::from_secs(60);
 const FAIL_BEFORE_RETRY: u32 = 3;
 const RECOVER_INTERVAL: Duration = Duration::from_secs(8);
@@ -35,7 +35,7 @@ const EGRESS_PROBE_BG_INTERVAL: Duration = Duration::from_secs(120);
 const RESOURCE_SAMPLE_INTERVAL: Duration = Duration::from_secs(60);
 const RESOURCE_SAMPLE_BG_INTERVAL: Duration = Duration::from_secs(300);
 const EXTENSION_STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
-const DEFAULT_MIHOMO_GOMEMLIMIT: &str = "256MiB";
+const DEFAULT_MIHOMO_GOMEMLIMIT: &str = "384MiB";
 
 static UI_VISIBLE: AtomicBool = AtomicBool::new(false);
 static STATE_CHANGE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -70,7 +70,6 @@ pub fn compute_health_delay(
     let secs = match steady_ok_count {
         0..=1 => 3,
         2..=3 => 6,
-        4..=5 => 12,
         _ => HEALTH_BG_MAX_INTERVAL.as_secs(),
     };
     Duration::from_secs(secs)
@@ -2804,10 +2803,6 @@ mod tests {
         );
         assert_eq!(
             compute_health_delay(true, false, true, 0, 4, false),
-            Duration::from_secs(12)
-        );
-        assert_eq!(
-            compute_health_delay(true, false, true, 0, 8, false),
             HEALTH_BG_MAX_INTERVAL
         );
     }

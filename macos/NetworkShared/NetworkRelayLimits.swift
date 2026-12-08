@@ -105,12 +105,14 @@ public struct DynamicRelaySchedule: Equatable, Sendable {
             globalUDPLimit = NetworkRelayLimits.globalUDPQueueSoftByteLimit
             historyCap = 2_000
         case .elevated:
-            tcpIdle = 180
+            // Preserve the full 15-minute TCP idle timeout under routine macOS
+            // warning pressure so long-idle SSH/IMAP/WebSocket connections stay alive.
+            tcpIdle = NetworkRelayLimits.tcpIdleTimeoutSeconds
             tcpChunk = 32_768
             globalUDPLimit = NetworkRelayLimits.globalUDPQueueElevatedByteLimit
             historyCap = 256
         case .critical:
-            tcpIdle = 60
+            tcpIdle = 300
             tcpChunk = 16_384
             globalUDPLimit = NetworkRelayLimits.globalUDPQueueCriticalByteLimit
             historyCap = 64
@@ -126,10 +128,10 @@ public struct DynamicRelaySchedule: Equatable, Sendable {
         case .dns:
             udpIdle = effective == .critical ? 10 : 15
             udpLinger = 5
-            udpOutDatagrams = 32
-            udpOutBytes = 64 * 1_024
-            udpRespDatagrams = 32
-            udpRespBytes = 64 * 1_024
+            udpOutDatagrams = 64
+            udpOutBytes = 128 * 1_024
+            udpRespDatagrams = 128
+            udpRespBytes = 256 * 1_024
         case .general:
             switch effective {
             case .normal:
