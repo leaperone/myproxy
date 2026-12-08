@@ -32,7 +32,10 @@ const LOG: &str = "tailscaled.log";
 
 const SOCKET_WAIT: Duration = Duration::from_secs(3);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(3);
+const STEADY_STATUS_INTERVAL: Duration = Duration::from_secs(15);
 const PEERS_INTERVAL: Duration = Duration::from_secs(60);
+const TAILSCALE_LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
+const DEFAULT_TAILSCALED_GOMEMLIMIT: &str = "128MiB";
 /// Go reads both spellings, so both are removed from the node's environment.
 const PROXY_ENV: [&str; 8] = [
     "HTTPS_PROXY",
@@ -66,18 +69,22 @@ struct Node {
     /// SOCKS port the node should serve; `None` while it should not run.
     port: Option<u16>,
     child: Option<(Child, u16)>,
+    adopted_pid: Option<(i32, u16)>,
     login: Option<Child>,
     started: Option<Instant>,
     login_started: Option<Instant>,
+    last_status_checked: Option<Instant>,
     peers_checked: Option<Instant>,
 }
 
 static NODE: Mutex<Node> = Mutex::new(Node {
     port: None,
     child: None,
+    adopted_pid: None,
     login: None,
     started: None,
     login_started: None,
+    last_status_checked: None,
     peers_checked: None,
 });
 // Kept apart from NODE so the UI never waits behind a spawn or a status call.
@@ -106,8 +113,38 @@ pub fn adopt(mixed_port: u16) {
 pub fn stop() {
     let mut node = node();
     node.port = None;
+    node.adopted_pid = None;
+    node.last_status_checked = None;
+    node.peers_checked = None;
     node.shutdown();
+    if let Ok(mut seen) = PEER_PATHS.lock() {
+        seen.clear();
+    }
+    if let Ok(mut net) = NETWORK.lock() {
+        net.0.clear();
+        net.0.shrink_to_fit();
+        net.1.clear();
+        net.1.shrink_to_fit();
+    }
     set_state(TailscaleState::Off);
+}
+
+/// Rotates `tailscaled.log` while running if it exceeds `TAILSCALE_LOG_MAX_BYTES`.
+pub fn rotate_log_if_large() {
+    let Some(dir) = existing_dir() else {
+        return;
+    };
+    let path = dir.join(LOG);
+    let Ok(meta) = fs::metadata(&path) else {
+        return;
+    };
+    if meta.len() < TAILSCALE_LOG_MAX_BYTES {
+        return;
+    }
+    let backup = path.with_extension("log.1");
+    if fs::copy(&path, &backup).is_ok() {
+        let _ = fs::OpenOptions::new().write(true).truncate(true).open(&path);
+    }
 }
 
 /// Refreshes `state()` and restarts the node if it exited.
@@ -118,6 +155,7 @@ pub fn poll() -> TailscaleState {
     };
     node.reap_login();
     if !node.serving(port) {
+        node.last_status_checked = None;
         if node
             .started
             .is_some_and(|at| at.elapsed() < RESTART_INTERVAL)
@@ -134,6 +172,18 @@ pub fn poll() -> TailscaleState {
         }
         return state();
     }
+    let current_state = state();
+    let peers_due = node
+        .peers_checked
+        .is_none_or(|at| at.elapsed() >= PEERS_INTERVAL);
+    let status_due = !matches!(current_state, TailscaleState::Running { .. })
+        || peers_due
+        || node
+            .last_status_checked
+            .is_none_or(|at| at.elapsed() >= STEADY_STATUS_INTERVAL);
+    if !status_due {
+        return current_state;
+    }
     let socket = match paths::tailscale_dir() {
         Ok(dir) => dir.join(SOCKET),
         Err(error) => {
@@ -143,29 +193,19 @@ pub fn poll() -> TailscaleState {
             return state();
         }
     };
-    let peers_due = node
-        .peers_checked
-        .is_none_or(|at| at.elapsed() >= PEERS_INTERVAL);
+    let now = Instant::now();
+    node.last_status_checked = Some(now);
     if peers_due {
-        node.peers_checked = Some(Instant::now());
+        node.peers_checked = Some(now);
     }
     let started = node.started;
     let in_grace = started.is_some_and(|at| at.elapsed() < STARTUP_GRACE);
-    // The CLI calls can take seconds. A connect or disconnect must not wait
-    // for the node lock behind them.
+    // The LocalAPI / CLI calls can take seconds. A connect or disconnect must
+    // not wait for the node lock behind them.
     drop(node);
-    let status_result = if peers_due {
-        status_json(&socket, true).map(|json| {
-            observe_peers(&json);
-            json
-        })
-    } else {
-        status_json(&socket, false)
-    };
-    let next = match status_result.and_then(|json| {
-        observe_network(&json);
-        parse_status(&json)
-    }) {
+    let next = match status_json(&socket, peers_due)
+        .and_then(|json| parse_and_observe_status(&json, peers_due))
+    {
         Ok(next) => next,
         Err(_) if in_grace => TailscaleState::Starting,
         Err(error) => TailscaleState::Failed {
@@ -284,67 +324,11 @@ fn cli(socket: &Path) -> Command {
 /// Home relay region and health warnings last seen by `poll`.
 static NETWORK: Mutex<(String, Vec<String>)> = Mutex::new((String::new(), Vec::new()));
 
-/// Logs home relay moves and health warnings. A relayed connection breaks
-/// whenever the home relay moves, and nothing else in myproxy.log shows it.
-fn observe_network(json: &[u8]) {
-    #[derive(Deserialize)]
-    struct Status {
-        #[serde(rename = "Self", default)]
-        own: Option<Own>,
-        #[serde(rename = "Health", default)]
-        health: Option<Vec<String>>,
-    }
-    #[derive(Deserialize)]
-    struct Own {
-        #[serde(rename = "Relay", default)]
-        relay: String,
-    }
-    let Ok(status) = serde_json::from_slice::<Status>(json) else {
-        return;
-    };
-    let relay = status.own.map(|own| own.relay).unwrap_or_default();
-    let health = status.health.unwrap_or_default();
-    let mut seen = NETWORK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if !relay.is_empty() && seen.0 != relay {
-        let from = if seen.0.is_empty() { "-" } else { seen.0.as_str() };
-        log::info("tailscale", format!("home relay {from} -> {relay}"));
-        seen.0 = relay;
-    }
-    if seen.1 != health {
-        if health.is_empty() {
-            log::info("tailscale", "health warnings cleared");
-        } else {
-            log::warn("tailscale", format!("health: {}", health.join(" | ")));
-        }
-        seen.1 = health;
-    }
-}
-
 /// Last reported path of each peer that carried traffic, by node key. Two
 /// devices can share a host name, one of them a stale offline entry.
 static PEER_PATHS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 
-/// Logs when a peer moves between a direct path, a relay, and offline. An idle
-/// peer has no path, so it keeps its last one and idle spells stay quiet. A
-/// peer that never carried traffic is not reported as offline.
-fn observe_peers(json: &[u8]) {
-    let mut seen = PEER_PATHS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    for peer in peer_paths(json) {
-        let last = seen.get(&peer.key);
-        if last == Some(&peer.path) || (last.is_none() && peer.path == "offline") {
-            continue;
-        }
-        let from = last.map_or("-", String::as_str);
-        log::info(
-            "tailscale",
-            format!("peer {} path {from} -> {}", peer.name, peer.path),
-        );
-        seen.insert(peer.key, peer.path);
-    }
-}
-
+#[cfg(test)]
 #[derive(Debug, PartialEq)]
 struct PeerPath {
     key: String,
@@ -352,6 +336,7 @@ struct PeerPath {
     path: String,
 }
 
+#[cfg(test)]
 fn peer_paths(json: &[u8]) -> Vec<PeerPath> {
     #[derive(Deserialize)]
     struct Status {
@@ -407,7 +392,131 @@ fn query_socket(socket: &Path) -> Result<TailscaleState> {
     parse_status(&status_json(socket, false)?)
 }
 
+/// Parses status, home relay, health warnings, and (optionally) peer paths
+/// in a single JSON pass instead of deserializing the response 2–3 times.
+fn parse_and_observe_status(json: &[u8], with_peers: bool) -> Result<TailscaleState> {
+    #[derive(Deserialize)]
+    struct FullStatus {
+        #[serde(rename = "BackendState", default)]
+        backend_state: String,
+        #[serde(rename = "AuthURL", default)]
+        auth_url: String,
+        #[serde(rename = "TailscaleIPs", default)]
+        tailscale_ips: Option<Vec<String>>,
+        #[serde(rename = "Self", default)]
+        self_status: Option<FullSelfStatus>,
+        #[serde(rename = "Health", default)]
+        health: Option<Vec<String>>,
+        #[serde(rename = "Peer", default)]
+        peers: Option<BTreeMap<String, FullPeer>>,
+    }
+    #[derive(Deserialize)]
+    struct FullSelfStatus {
+        #[serde(rename = "TailscaleIPs", default)]
+        tailscale_ips: Option<Vec<String>>,
+        #[serde(rename = "Relay", default)]
+        relay: String,
+    }
+    #[derive(Deserialize)]
+    struct FullPeer {
+        #[serde(rename = "HostName", default)]
+        host_name: String,
+        #[serde(rename = "Online", default)]
+        online: bool,
+        #[serde(rename = "Active", default)]
+        active: bool,
+        #[serde(rename = "CurAddr", default)]
+        cur_addr: String,
+        #[serde(rename = "Relay", default)]
+        relay: String,
+    }
+
+    let status: FullStatus =
+        serde_json::from_slice(json).context("无法解析 tailscale status")?;
+
+    let relay = status
+        .self_status
+        .as_ref()
+        .map(|own| own.relay.as_str())
+        .unwrap_or("");
+    let health = status.health.unwrap_or_default();
+    {
+        let mut seen = NETWORK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !relay.is_empty() && seen.0 != relay {
+            let from = if seen.0.is_empty() { "-" } else { seen.0.as_str() };
+            log::info("tailscale", format!("home relay {from} -> {relay}"));
+            seen.0.clear();
+            seen.0.push_str(relay);
+        }
+        if seen.1 != health {
+            if health.is_empty() {
+                log::info("tailscale", "health warnings cleared");
+            } else {
+                log::warn("tailscale", format!("health: {}", health.join(" | ")));
+            }
+            seen.1 = health;
+        }
+    }
+
+    if with_peers {
+        if let Some(peers) = status.peers {
+            let mut seen = PEER_PATHS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            seen.retain(|key, _| peers.contains_key(key));
+            for (key, peer) in peers {
+                let path = if !peer.online {
+                    "offline".to_string()
+                } else if !peer.active {
+                    continue;
+                } else if !peer.cur_addr.is_empty() {
+                    "direct".to_string()
+                } else {
+                    format!("relay:{}", peer.relay)
+                };
+                let last = seen.get(&key);
+                if last == Some(&path) || (last.is_none() && path == "offline") {
+                    continue;
+                }
+                let from = last.map_or("-", String::as_str);
+                log::info(
+                    "tailscale",
+                    format!("peer {} path {from} -> {}", peer.host_name, path),
+                );
+                seen.insert(key, path);
+            }
+        }
+    }
+
+    Ok(match status.backend_state.as_str() {
+        "NeedsLogin" => TailscaleState::NeedsLogin {
+            url: Some(status.auth_url).filter(|url| url.starts_with("https://")),
+        },
+        "Running" => TailscaleState::Running {
+            ips: status
+                .self_status
+                .and_then(|own| own.tailscale_ips)
+                .or(status.tailscale_ips)
+                .unwrap_or_default(),
+        },
+        "" | "NoState" | "Starting" => TailscaleState::Starting,
+        "NeedsMachineAuth" => TailscaleState::Failed {
+            reason: "等待 tailnet 管理员批准此设备".into(),
+        },
+        "Stopped" => TailscaleState::Failed {
+            reason: "节点已停止".into(),
+        },
+        other => TailscaleState::Failed {
+            reason: format!("未知状态 {other}"),
+        },
+    })
+}
+
 fn status_json(socket: &Path, peers: bool) -> Result<Vec<u8>> {
+    #[cfg(unix)]
+    if let Ok(body) = status_json_localapi(socket, peers) {
+        return Ok(body);
+    }
     let mut command = cli(socket);
     command.args(["status", "--json"]);
     if !peers {
@@ -422,6 +531,37 @@ fn status_json(socket: &Path, peers: bool) -> Result<Vec<u8>> {
     })
 }
 
+/// Queries tailscaled's LocalAPI directly over its Unix domain socket, avoiding
+/// spawning the Go `tailscale` CLI binary on every poll tick.
+#[cfg(unix)]
+fn status_json_localapi(socket: &Path, peers: bool) -> Result<Vec<u8>> {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    let mut stream = UnixStream::connect(socket)?;
+    stream.set_read_timeout(Some(STATUS_TIMEOUT))?;
+    stream.set_write_timeout(Some(STATUS_TIMEOUT))?;
+    let path = if peers {
+        "/localapi/v0/status"
+    } else {
+        "/localapi/v0/status?peers=false"
+    };
+    let req = format!("GET {path} HTTP/1.0\r\nHost: local-tailscaled.sock\r\n\r\n");
+    stream.write_all(req.as_bytes())?;
+    let mut raw = Vec::with_capacity(4096);
+    stream.read_to_end(&mut raw)?;
+    let header_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .context("localapi missing HTTP headers")?;
+    let headers = std::str::from_utf8(&raw[..header_end]).context("localapi headers utf8")?;
+    let status_line = headers.lines().next().unwrap_or("");
+    if !status_line.contains(" 200 ") {
+        bail!("localapi non-200 status: {status_line}");
+    }
+    Ok(raw[header_end + 4..].to_vec())
+}
+
 impl Node {
     fn serving(&mut self, port: u16) -> bool {
         if let Some((child, child_port)) = self.child.as_mut() {
@@ -431,16 +571,27 @@ impl Node {
             self.child = None;
         }
         let Some(dir) = existing_dir() else {
+            self.adopted_pid = None;
             return false;
         };
-        read_pid(&dir).is_some_and(|pid| {
-            let alive = unsafe { libc::kill(pid, 0) == 0 };
-            alive
-                && process::process_command(pid).is_some_and(|command| {
-                    is_node_command(&command, &dir.join("state"))
-                        && has_arg(&command, &format!("--socks5-server=127.0.0.1:{port}"))
-                })
-        })
+        let Some(pid) = read_pid(&dir) else {
+            self.adopted_pid = None;
+            return false;
+        };
+        let alive = unsafe { libc::kill(pid, 0) == 0 };
+        if !alive {
+            self.adopted_pid = None;
+            return false;
+        }
+        if self.adopted_pid == Some((pid, port)) {
+            return true;
+        }
+        let verified = process::process_command(pid).is_some_and(|command| {
+            is_node_command(&command, &dir.join("state"))
+                && has_arg(&command, &format!("--socks5-server=127.0.0.1:{port}"))
+        });
+        self.adopted_pid = verified.then_some((pid, port));
+        verified
     }
 
     fn restart(&mut self, port: u16) {
@@ -473,6 +624,9 @@ impl Node {
             .collect();
         let mut command = Command::new(&bin);
         drop_proxy_env(&mut command);
+        if std::env::var_os("GOMEMLIMIT").is_none() {
+            command.env("GOMEMLIMIT", DEFAULT_TAILSCALED_GOMEMLIMIT);
+        }
         let mut child = command
             .arg("--tun=userspace-networking")
             .arg(format!("--socks5-server=127.0.0.1:{port}"))
@@ -735,5 +889,40 @@ mod tests {
             "/Applications/myproxy.app/Contents/MacOS/tailscale --statedir=/Users/me/Library/Application Support/myproxy/tailscale/state",
             state
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn localapi_unix_socket_returns_status_json_without_cli() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("myproxy-ts-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let sock = dir.join("tailscaled.sock");
+        let _ = fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        let body = br#"{"BackendState":"Running","Self":{"TailscaleIPs":["100.64.0.9"],"Relay":"hkg"},"Health":[]}"#;
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.write_all(body).unwrap();
+        });
+        let fetched = status_json_localapi(&sock, false).unwrap();
+        server.join().unwrap();
+        let state = parse_and_observe_status(&fetched, false).unwrap();
+        assert_eq!(
+            state,
+            TailscaleState::Running {
+                ips: vec!["100.64.0.9".into()]
+            }
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

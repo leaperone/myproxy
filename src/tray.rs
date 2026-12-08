@@ -1,6 +1,9 @@
+use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::task::{Context, Poll, Waker};
 
 use gpui_kit::*;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -32,6 +35,131 @@ struct MenuFace {
     tooltip: String,
 }
 
+enum TraySignal {
+    Icon(TrayIconEvent),
+    Menu(MenuEvent),
+    Face(MenuFace),
+    StateChanged,
+}
+
+/// Zero-dependency event-driven async queue that wakes GPUI tasks immediately
+/// on tray/menu/state events with zero periodic polling while idle.
+struct WakeQueue<T> {
+    inner: Mutex<(VecDeque<T>, Option<Waker>)>,
+}
+
+impl<T> WakeQueue<T> {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new((VecDeque::new(), None)),
+        })
+    }
+
+    fn push(&self, item: T) {
+        let waker = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.0.push_back(item);
+            guard.1.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn drain_all(&self) -> Vec<T> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0.drain(..).collect()
+    }
+
+    fn wait_next(self: &Arc<Self>) -> WaitNext<T> {
+        WaitNext {
+            queue: Arc::clone(self),
+        }
+    }
+}
+
+struct WaitNext<T> {
+    queue: Arc<WakeQueue<T>>,
+}
+
+impl<T> Future for WaitNext<T> {
+    type Output = Vec<T>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut guard = self.queue.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.0.is_empty() {
+            return Poll::Ready(guard.0.drain(..).collect());
+        }
+        guard.1 = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+/// Simple async wake flag used to interrupt the adaptive health sleep early
+/// whenever a connect/apply/disconnect/visibility transition occurs.
+struct WakeSignal {
+    inner: Mutex<(bool, Option<Waker>)>,
+}
+
+impl WakeSignal {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new((false, None)),
+        })
+    }
+
+    fn notify(&self) {
+        let waker = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.0 = true;
+            guard.1.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn wait(self: &Arc<Self>) -> WaitSignal {
+        WaitSignal {
+            signal: Arc::clone(self),
+        }
+    }
+}
+
+struct WaitSignal {
+    signal: Arc<WakeSignal>,
+}
+
+impl Future for WaitSignal {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let mut guard = self.signal.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.0 {
+            guard.0 = false;
+            return Poll::Ready(());
+        }
+        guard.1 = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+struct RaceFuture<A, B> {
+    a: Pin<Box<A>>,
+    b: Pin<Box<B>>,
+}
+
+impl<A: Future, B: Future> Future for RaceFuture<A, B> {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.a.as_mut().poll(cx).is_ready() || self.b.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(());
+        }
+        Poll::Pending
+    }
+}
+
 pub fn install(cx: &mut App) {
     let initial = menu_face();
     match build_tray() {
@@ -41,50 +169,101 @@ pub fn install(cx: &mut App) {
         }
         Err(err) => myproxy::log::warn("tray", format!("menu bar icon failed: {err:#}")),
     }
-    let observed = Arc::new(Mutex::new(initial.clone()));
-    let health_face = observed.clone();
-    // Health work may recover the core; event consumption runs independently.
+
+    let ui_queue = WakeQueue::<TraySignal>::new();
+    let health_wake = WakeSignal::new();
+
+    // Push OS tray/menu events directly into the async queue (0 idle wakeups/sec).
+    {
+        let q = Arc::clone(&ui_queue);
+        TrayIconEvent::set_event_handler(Some(move |event| {
+            q.push(TraySignal::Icon(event));
+        }));
+    }
+    {
+        let q = Arc::clone(&ui_queue);
+        MenuEvent::set_event_handler(Some(move |event| {
+            q.push(TraySignal::Menu(event));
+        }));
+    }
+    {
+        let q = Arc::clone(&ui_queue);
+        let hw = Arc::clone(&health_wake);
+        Supervisor::set_state_wake_hook(Arc::new(move || {
+            q.push(TraySignal::StateChanged);
+            hw.notify();
+        }));
+    }
+
+    // Adaptive background health & menu-face observer. Sleeps cleanly for up to
+    // 15s in steady healthy background or 60s when disconnected, waking
+    // immediately on any state transition.
+    let face_queue = Arc::clone(&ui_queue);
+    let wake_for_health = Arc::clone(&health_wake);
     cx.spawn(async move |cx| loop {
-        let health_face = health_face.clone();
-        cx.background_executor()
+        let delay = cx
+            .background_executor()
             .spawn(async move {
-                if !Supervisor::shared().is_busy() {
-                    Supervisor::shared().observe();
+                myproxy::process::set_thread_utility_qos();
+                let supervisor = Supervisor::shared();
+                if !supervisor.is_busy() {
+                    supervisor.observe();
                 }
-                *health_face.lock().expect("tray observed face") = menu_face();
+                let face = menu_face();
+                let delay = supervisor.next_health_delay();
+                (face, delay)
             })
             .await;
-        cx.background_executor()
-            .timer(Duration::from_millis(1500))
-            .await;
+        face_queue.push(TraySignal::Face(delay.0));
+        let timer = cx.background_executor().timer(delay.1);
+        let wake = wake_for_health.wait();
+        RaceFuture {
+            a: Box::pin(timer),
+            b: Box::pin(wake),
+        }
+        .await;
     })
     .detach();
+
+    // Event-driven UI dispatcher for tray clicks, menu actions, and face updates.
     let last = Arc::new(Mutex::new(initial));
+    let event_queue = Arc::clone(&ui_queue);
     cx.spawn(async move |cx| loop {
-        cx.background_executor()
-            .timer(Duration::from_millis(100))
-            .await;
-        let mut face = observed.lock().expect("tray observed face").clone();
-        if DISPATCHING.load(Ordering::Acquire) || Supervisor::local_operation_in_progress() {
-            if !face.busy {
-                face.status = "正在处理操作…".into();
-            }
-            face.busy = true;
-            face.action = "处理中…".into();
-        }
-        let displayed = last.lock().expect("tray menu face").clone();
-        let face_changed = displayed != face;
+        let mut signals = event_queue.wait_next().await;
+        // Coalesce any burst that arrived while waking.
+        signals.extend(event_queue.drain_all());
+
         let mut clicks = Vec::new();
         let mut menus = Vec::new();
-        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-            clicks.push(event);
+        let mut latest_face: Option<MenuFace> = None;
+        let mut state_changed = false;
+        for signal in signals {
+            match signal {
+                TraySignal::Icon(ev) => clicks.push(ev),
+                TraySignal::Menu(ev) => menus.push(ev),
+                TraySignal::Face(face) => latest_face = Some(face),
+                TraySignal::StateChanged => state_changed = true,
+            }
         }
-        while let Ok(event) = MenuEvent::receiver().try_recv() {
-            menus.push(event);
+
+        if state_changed && latest_face.is_none() {
+            let busy_now =
+                DISPATCHING.load(Ordering::Acquire) || Supervisor::local_operation_in_progress();
+            if busy_now {
+                let mut current = last.lock().expect("tray menu face").clone();
+                if !current.busy {
+                    current.status = "正在处理操作…".into();
+                }
+                current.busy = true;
+                current.action = "处理中…".into();
+                latest_face = Some(current);
+            }
         }
-        if !face_changed && clicks.is_empty() && menus.is_empty() {
+
+        if clicks.is_empty() && menus.is_empty() && latest_face.is_none() {
             continue;
         }
+
         cx.update(|cx| {
             for event in clicks {
                 handle_tray_event(event, cx);
@@ -92,18 +271,22 @@ pub fn install(cx: &mut App) {
             for event in menus {
                 handle_menu_event(event, cx);
             }
-            if DISPATCHING.load(Ordering::Acquire) || Supervisor::local_operation_in_progress() {
-                if !face.busy {
-                    face.status = "正在处理操作…".into();
+            if let Some(mut face) = latest_face {
+                if DISPATCHING.load(Ordering::Acquire) || Supervisor::local_operation_in_progress()
+                {
+                    if !face.busy {
+                        face.status = "正在处理操作…".into();
+                    }
+                    face.busy = true;
+                    face.action = "处理中…".into();
                 }
-                face.busy = true;
-                face.action = "处理中…".into();
-            }
-            if face_changed || displayed != face {
-                if let Some(tray) = cx.try_global::<TrayKeepAlive>() {
-                    tray.apply(&face);
+                let mut displayed = last.lock().expect("tray menu face");
+                if *displayed != face {
+                    if let Some(tray) = cx.try_global::<TrayKeepAlive>() {
+                        tray.apply(&face);
+                    }
+                    *displayed = face;
                 }
-                *last.lock().expect("tray menu face") = face;
             }
         });
     })
@@ -162,17 +345,20 @@ fn menu_face() -> MenuFace {
     let busy = operation.is_busy() || DISPATCHING.load(Ordering::Acquire);
     let health = supervisor.last_health();
     let runtime = supervisor.runtime_identity();
-    let extension = network_extension::status();
-    let automatic_enabled = supervisor
-        .applied_strategy()
-        .is_some_and(|strategy| strategy.system_extension);
+    let wanted = supervisor.wanted();
     let mut status = match operation {
         OperationState::Connecting => "正在连接…".into(),
         OperationState::Applying => "正在应用策略…".into(),
         OperationState::Disconnecting => "正在断开…".into(),
         _ if busy => "正在处理操作…".into(),
         _ if health.ready && runtime.is_some() => {
-            let automatic = crate::runtime_labels::automatic_proxy_status(&extension, automatic_enabled);
+            let automatic_enabled = supervisor.applied_system_extension();
+            let automatic = if automatic_enabled {
+                let extension = network_extension::status();
+                crate::runtime_labels::automatic_proxy_status(&extension, true)
+            } else {
+                "未开启"
+            };
             let scope = runtime
                 .map(|identity| {
                     if identity.mixed_lan {
@@ -184,7 +370,7 @@ fn menu_face() -> MenuFace {
                 .unwrap_or("仅本机可用");
             format!("已连接 · 手动代理可用 · 自动代理{automatic} · {scope}")
         }
-        _ if supervisor.wanted() => health.note.clone().unwrap_or_else(|| "代理正在恢复".into()),
+        _ if wanted => health.note.clone().unwrap_or_else(|| "代理正在恢复".into()),
         _ => health.note.clone().unwrap_or_else(|| "未连接".into()),
     };
     if !busy && operation == OperationState::Error {
@@ -196,7 +382,7 @@ fn menu_face() -> MenuFace {
         busy,
         action: if busy {
             "处理中…"
-        } else if supervisor.wanted() {
+        } else if wanted {
             "断开"
         } else {
             "连接"
@@ -266,6 +452,7 @@ fn handle_menu_event(event: MenuEvent, cx: &mut App) {
                         myproxy::log::error("tray", format!("operation failed: {err:#}"));
                     }
                     DISPATCHING.store(false, Ordering::Release);
+                    Supervisor::notify_state_changed();
                 })
                 .detach();
         }
