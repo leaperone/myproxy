@@ -271,18 +271,17 @@ impl RuntimeClient {
 
 #[cfg(target_os = "macos")]
 fn enqueue_remote_ui_visibility(visible: bool) {
-    static VISIBILITY_QUEUE: OnceLock<(Mutex<(u64, bool)>, Condvar)> = OnceLock::new();
-    let (lock, cvar) = VISIBILITY_QUEUE.get_or_init(|| {
-        let pair = (Mutex::new((0u64, false)), Condvar::new());
+    static VISIBILITY_QUEUE: OnceLock<Arc<(Mutex<(u64, bool)>, Condvar)>> = OnceLock::new();
+    let shared = VISIBILITY_QUEUE.get_or_init(|| {
+        let pair = Arc::new((Mutex::new((0u64, false)), Condvar::new()));
+        let worker_pair = Arc::clone(&pair);
         let _ = std::thread::Builder::new()
             .name("ui-visibility-worker".into())
-            .spawn(|| {
+            .spawn(move || {
                 myproxy::process::set_thread_utility_qos();
                 let mut sent_seq = 0u64;
+                let (lock, cvar) = &*worker_pair;
                 loop {
-                    let Some((lock, cvar)) = VISIBILITY_QUEUE.get() else {
-                        return;
-                    };
                     let (next_seq, next_visible) = {
                         let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                         let guard = cvar
@@ -298,6 +297,7 @@ fn enqueue_remote_ui_visibility(visible: bool) {
             });
         pair
     });
+    let (lock, cvar) = &**shared;
     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     guard.0 = guard.0.wrapping_add(1);
     guard.1 = visible;

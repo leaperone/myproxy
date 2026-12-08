@@ -410,7 +410,7 @@ fn spawn_safe_quit() {
     if QUITTING.swap(true, Ordering::SeqCst) {
         return;
     }
-    let _ = std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("lite-shutdown".into())
         .spawn(move || match Supervisor::shared().shutdown() {
             Ok(()) => {
@@ -432,6 +432,13 @@ fn spawn_safe_quit() {
                 }
             }
         });
+    if let Err(err) = spawned {
+        QUITTING.store(false, Ordering::SeqCst);
+        myproxy::log::error("lite-host", format!("spawn shutdown thread failed: {err}"));
+        unsafe {
+            myproxy_lite_host_cancel_terminate();
+        }
+    }
 }
 
 extern "C" fn on_menu_populate() {
