@@ -77,6 +77,20 @@ fn main() {
         if let Err(err) = myproxy::host_control::start() {
             myproxy::log::error("host-control", format!("start failed: {err:#}"));
         }
+        cx.on_window_closed(move |cx, _| {
+            if cx.windows().is_empty() {
+                Supervisor::set_ui_visible(false);
+                myproxy::network_extension::clear_activity_port_cache();
+                #[cfg(target_os = "macos")]
+                {
+                    let lite_now = Strategy::load().map(|s| s.lite_mode).unwrap_or(lite);
+                    if lite_now {
+                        set_accessory(true);
+                    }
+                }
+            }
+        })
+        .detach();
         if strategy.connect_on_launch && !host_control_launch {
             let strategy = strategy.clone();
             cx.background_executor()
@@ -110,6 +124,7 @@ fn window_options() -> WindowOptions {
 }
 
 fn open_main_window(cx: &mut App) {
+    Supervisor::set_ui_visible(true);
     cx.open_window(window_options(), |window, cx| {
         window.set_window_title("MyProxy");
         let view = cx.new(|cx| AppView::new(window, cx));

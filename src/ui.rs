@@ -1294,6 +1294,8 @@ pub struct AppView {
     log_lines: Vec<String>,
     file_dialog_pending: bool,
     connection_filters: ConnectionFilters,
+    cached_domestic_candidates: Vec<controller::DomesticCandidate>,
+    cached_unresolved_ip_candidates: Vec<controller::DomesticCandidate>,
     ignored_domestic: HashSet<String>,
     runtime: Option<RuntimeIdentity>,
     operation: OperationState,
@@ -1334,83 +1336,253 @@ impl AppView {
         let strategy_path = myproxy::paths::strategy_path().ok();
         let catalog_path = myproxy::paths::catalog_path().ok();
         let initial_strategy_stamp = strategy_path.as_deref().and_then(file_stamp);
+        Supervisor::set_ui_visible(true);
         cx.spawn(async move |this, cx| {
             let mut catalog_stamp = catalog_path.as_deref().and_then(file_stamp);
             let mut first = true;
             loop {
                 if !first {
-                    let wait_ms = this
-                        .update(cx, |this, _| this.live_poll_ms())
-                        .unwrap_or(2500);
+                    let Ok(wait_ms) = this.update(cx, |this, _| this.live_poll_ms()) else {
+                        break;
+                    };
                     cx.background_executor()
                         .timer(Duration::from_millis(wait_ms))
                         .await;
                 }
                 first = false;
 
-                let health_strategy = this
+                let tick_input = this
                     .update(cx, |this, _| {
                         let local_busy = this.busy || Supervisor::local_operation_in_progress();
-                        Some((this.supervisor.clone(), this.live_revision, local_busy))
+                        (
+                            this.supervisor.clone(),
+                            this.live_revision,
+                            local_busy,
+                            this.window_active,
+                            this.strategy_stamp,
+                            catalog_stamp,
+                            this.page == Page::Settings
+                                && this.advanced_settings_expanded
+                                && this.window_active,
+                            this.log_generation,
+                        )
                     })
-                    .ok()
-                    .flatten();
-                if let Some((supervisor, revision, local_busy)) = health_strategy {
-                    let (ext_busy, op_state, health) = cx
-                        .background_executor()
-                        .spawn(async move {
-                            let ext_busy = supervisor.is_busy();
-                            let health = if !local_busy && !ext_busy {
-                                Some(supervisor.observe())
-                            } else {
-                                None
-                            };
-                            let op_state = supervisor.operation_state();
-                            (ext_busy, op_state, health)
-                        })
-                        .await;
-                    if this
-                        .update(cx, |this, cx| {
-                            let mut changed =
-                                this.external_busy != ext_busy || this.operation != op_state;
-                            this.external_busy = ext_busy;
-                            this.operation = op_state;
-                            if let Some(health) = health {
-                                if !this.is_busy()
-                                    && this.live_revision == revision
-                                    && this.apply_health(health)
-                                {
-                                    changed = true;
+                    .ok();
+                let Some((
+                    supervisor,
+                    revision,
+                    local_busy,
+                    window_active,
+                    prev_strategy_stamp,
+                    prev_catalog_stamp,
+                    want_logs,
+                    prev_log_gen,
+                )) = tick_input
+                else {
+                    break;
+                };
+
+                // Offload all health observation, file metadata checks, FFI NE
+                // status reads, and log tailing onto a single background task
+                // at Utility QoS so the UI main thread never blocks on flock,
+                // stat, or Swift FFI.
+                let sp = strategy_path.clone();
+                let cp = catalog_path.clone();
+                let bg = cx
+                    .background_executor()
+                    .spawn(async move {
+                        myproxy::process::set_thread_utility_qos();
+                        let ext_busy = supervisor.is_busy();
+                        // When unfocused, let the event-driven tray scheduler own
+                        // health observation so background polling is not duplicated.
+                        let health = if window_active && !local_busy && !ext_busy {
+                            Some(supervisor.observe())
+                        } else if !local_busy && !ext_busy {
+                            Some(supervisor.last_health())
+                        } else {
+                            None
+                        };
+                        let op_state = supervisor.operation_state();
+                        let runtime = supervisor.runtime_identity();
+                        let extension_status = network_extension::status();
+                        let tailscale = myproxy::tailscale::state();
+                        let strategy_reload = if !local_busy && !ext_busy {
+                            sp.as_deref().and_then(|path| {
+                                let stamp = file_stamp(path);
+                                if stamp != prev_strategy_stamp && stamp.is_some() {
+                                    Some((stamp, Strategy::load().map_err(|e| format!("{e:#}"))))
+                                } else {
+                                    None
                                 }
-                            }
-                            if changed {
-                                cx.notify();
-                            }
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
+                            })
+                        } else {
+                            None
+                        };
+                        let catalog_reload = if !local_busy && !ext_busy {
+                            cp.as_deref().and_then(|path| {
+                                let stamp = file_stamp(path);
+                                if stamp != prev_catalog_stamp {
+                                    Some((stamp, Catalog::load().map_err(|e| format!("{e:#}"))))
+                                } else {
+                                    None
+                                }
+                            })
+                        } else {
+                            None
+                        };
+                        let fetched_logs = if want_logs {
+                            let stamp = log::stamp();
+                            (stamp != prev_log_gen).then(|| (stamp, log::recent(80)))
+                        } else {
+                            None
+                        };
+                        (
+                            ext_busy,
+                            op_state,
+                            health,
+                            runtime,
+                            extension_status,
+                            tailscale,
+                            strategy_reload,
+                            catalog_reload,
+                            fetched_logs,
+                        )
+                    })
+                    .await;
+                let (
+                    ext_busy,
+                    op_state,
+                    health,
+                    runtime,
+                    extension_status,
+                    tailscale,
+                    strategy_reload,
+                    catalog_reload,
+                    fetched_logs,
+                ) = bg;
+
+                if let Some((stamp, _)) = &catalog_reload {
+                    catalog_stamp = *stamp;
                 }
 
-                let live_job = this
-                    .update(cx, |this, cx| {
-                        if !this.connected {
-                            if this.clear_live() {
-                                cx.notify();
-                            }
-                            None
-                        } else {
-                            this.live_page_job()
+                let live_job = match this.update(cx, |this, cx| {
+                    let started = Instant::now();
+                    let mut dirty = this.external_busy != ext_busy
+                        || this.apply_runtime_snapshot(
+                            runtime,
+                            op_state,
+                            extension_status,
+                            tailscale,
+                        );
+                    this.external_busy = ext_busy;
+                    if let Some(health) = health {
+                        if !this.is_busy()
+                            && this.live_revision == revision
+                            && this.apply_health_without_sync(health)
+                        {
+                            dirty = true;
                         }
-                    })
-                    .ok()
-                    .flatten();
+                    }
+                    if !this.is_busy() && !this.wanted && this.connected {
+                        this.connected = false;
+                        this.clear_live();
+                        dirty = true;
+                    }
+                    let editing =
+                        this.group_modal_open || this.rule_modal_open || this.subscription_modal_open;
+                    if !this.is_busy() {
+                        if let Some((stamp, loaded)) = strategy_reload {
+                            this.strategy_stamp = stamp;
+                            match loaded {
+                                Err(err) => {
+                                    log::warn("ui", format!("reload strategy.json failed: {err}"));
+                                    this.status =
+                                        format!("外部策略文件无法读取，界面保留当前配置：{err}");
+                                    dirty = true;
+                                }
+                                Ok(strategy) => {
+                                    log::set_developer(strategy.developer_mode);
+                                    let local_inputs_dirty = this.port_input.read(cx).value().trim()
+                                        != this.strategy.mixed_port.to_string()
+                                        || this.filter_input.read(cx).value().to_string()
+                                            != this.strategy.exclude_filter;
+                                    if editing || this.strategy != this.saved || local_inputs_dirty {
+                                        this.external_change_pending = true;
+                                        this.status = if editing {
+                                            "编辑期间检测到外部策略变更。请取消编辑后再决定是否应用覆盖。"
+                                        } else {
+                                            "检测到外部策略变更。点击「覆盖并应用」保留本地配置，或重新打开窗口放弃本地修改。"
+                                        }
+                                        .into();
+                                    } else {
+                                        this.strategy = strategy.clone();
+                                        this.saved = strategy.clone();
+                                        this.applied.update_channel = strategy.update_channel;
+                                        crate::sparkle::set_channel(
+                                            strategy.update_channel.unwrap_or_default(),
+                                        );
+                                        this.pending_port_input =
+                                            Some(strategy.mixed_port.to_string());
+                                        this.pending_filter_input =
+                                            Some(strategy.exclude_filter.clone());
+                                        this.external_change_pending = false;
+                                    }
+                                    dirty = true;
+                                    log::debug("ui", "reload strategy.json");
+                                }
+                            }
+                        }
+                        if let Some((_, loaded)) = catalog_reload {
+                            match loaded {
+                                Err(err) => {
+                                    log::warn("ui", format!("reload catalog.json failed: {err}"));
+                                }
+                                Ok(catalog) => {
+                                    log::debug(
+                                        "ui",
+                                        format!(
+                                            "reload catalog.json nodes={}",
+                                            catalog.nodes.len()
+                                        ),
+                                    );
+                                    this.catalog = catalog;
+                                    dirty = true;
+                                }
+                            }
+                        }
+                    }
+                    if let Some((stamp, lines)) = fetched_logs {
+                        this.log_generation = stamp;
+                        this.log_lines = lines;
+                        dirty = true;
+                    }
+                    let job = if !this.connected {
+                        if this.clear_live() {
+                            dirty = true;
+                        }
+                        None
+                    } else {
+                        this.live_page_job()
+                    };
+                    if dirty {
+                        cx.notify();
+                    }
+                    let ms = started.elapsed().as_millis();
+                    if ms >= 8 {
+                        log::trace("ui", format!("poll {ms}ms dirty={dirty}"));
+                    }
+                    job
+                }) {
+                    Ok(job) => job,
+                    Err(_) => break,
+                };
+
                 match live_job {
                     Some(LivePageJob::Rows(identity, revision, join_activity)) => {
                         let result = cx
                             .background_executor()
                             .spawn(async move {
+                                myproxy::process::set_thread_utility_qos();
                                 controller::fetch(identity.mixed_port, join_activity)
                                     .map_err(|err| err.to_string())
                             })
@@ -1430,6 +1602,7 @@ impl AppView {
                         let result = cx
                             .background_executor()
                             .spawn(async move {
+                                myproxy::process::set_thread_utility_qos();
                                 controller::fetch_live(identity.mixed_port, need, system_extension)
                                     .map_err(|err| err.to_string())
                             })
@@ -1446,124 +1619,6 @@ impl AppView {
                         }
                     }
                     None => {}
-                }
-
-                let want_logs = this
-                    .update(cx, |this, _| {
-                        (this.page == Page::Settings
-                            && this.advanced_settings_expanded
-                            && this.window_active)
-                            .then_some(this.log_generation)
-                    })
-                    .ok()
-                    .flatten();
-                let fetched_logs = if let Some(prev_gen) = want_logs {
-                    cx.background_executor()
-                        .spawn(async move {
-                            let stamp = log::stamp();
-                            if stamp != prev_gen {
-                                Some((stamp, log::recent(80)))
-                            } else {
-                                None
-                            }
-                        })
-                        .await
-                } else {
-                    None
-                };
-
-                if this
-                    .update(cx, |this, cx| {
-                        let started = Instant::now();
-                        let mut dirty = this.sync_runtime();
-                        if !this.is_busy() && !this.wanted && this.connected {
-                            this.connected = false;
-                            this.clear_live();
-                            dirty = true;
-                        }
-                        let editing =
-                            this.group_modal_open || this.rule_modal_open || this.subscription_modal_open;
-                        if !this.is_busy() {
-                            if let Some(path) = strategy_path.as_deref() {
-                                let stamp = file_stamp(path);
-                                // A missing file is not reloaded: Strategy::load would
-                                // recreate defaults and replace the user's configuration.
-                                if stamp != this.strategy_stamp && stamp.is_some() {
-                                    let loaded = Strategy::load();
-                                    this.strategy_stamp = stamp;
-                                    if let Err(err) = &loaded {
-                                        log::warn("ui", format!("reload strategy.json failed: {err:#}"));
-                                        this.status = format!("外部策略文件无法读取，界面保留当前配置：{err:#}");
-                                        dirty = true;
-                                    }
-                                    if let Ok(strategy) = loaded {
-                                        log::set_developer(strategy.developer_mode);
-                                        let local_inputs_dirty = this.port_input.read(cx).value().trim()
-                                            != this.strategy.mixed_port.to_string()
-                                            || this.filter_input.read(cx).value().to_string()
-                                                != this.strategy.exclude_filter;
-                                        if editing || this.strategy != this.saved || local_inputs_dirty {
-                                            this.external_change_pending = true;
-                                            this.status = if editing {
-                                                "编辑期间检测到外部策略变更。请取消编辑后再决定是否应用覆盖。"
-                                            } else {
-                                                "检测到外部策略变更。点击「覆盖并应用」保留本地配置，或重新打开窗口放弃本地修改。"
-                                            }
-                                            .into();
-                                        } else {
-                                            this.strategy = strategy.clone();
-                                            this.saved = strategy.clone();
-                                            this.applied.update_channel = strategy.update_channel;
-                                            crate::sparkle::set_channel(strategy.update_channel.unwrap_or_default());
-                                            this.pending_port_input =
-                                                Some(strategy.mixed_port.to_string());
-                                            this.pending_filter_input =
-                                                Some(strategy.exclude_filter.clone());
-                                            this.external_change_pending = false;
-                                        }
-                                        dirty = true;
-                                        log::debug("ui", "reload strategy.json");
-                                    }
-                                }
-                            }
-                            if let Some(path) = catalog_path.as_deref() {
-                                let stamp = file_stamp(path);
-                                if stamp != catalog_stamp {
-                                    catalog_stamp = stamp;
-                                    let loaded = Catalog::load();
-                                    if let Err(err) = &loaded {
-                                        log::warn("ui", format!("reload catalog.json failed: {err:#}"));
-                                    }
-                                    if let Ok(catalog) = loaded {
-                                        log::debug(
-                                            "ui",
-                                            format!(
-                                                "reload catalog.json nodes={}",
-                                                catalog.nodes.len()
-                                            ),
-                                        );
-                                        this.catalog = catalog;
-                                        dirty = true;
-                                    }
-                                }
-                            }
-                        }
-                        if let Some((stamp, lines)) = fetched_logs {
-                            this.log_generation = stamp;
-                            this.log_lines = lines;
-                            dirty = true;
-                        }
-                        if dirty {
-                            cx.notify();
-                        }
-                        let ms = started.elapsed().as_millis();
-                        if ms >= 8 {
-                            log::trace("ui", format!("poll {ms}ms dirty={dirty}"));
-                        }
-                    })
-                    .is_err()
-                {
-                    break;
                 }
             }
         })
@@ -1604,7 +1659,9 @@ impl AppView {
                 return;
             }
             this.window_active = active;
+            Supervisor::set_ui_visible(active);
             if active {
+                this.sync_runtime();
                 if this.connected {
                     this.refresh_live(cx);
                 }
@@ -1612,6 +1669,19 @@ impl AppView {
                 this.live_revision = this.live_revision.wrapping_add(1);
                 this.traffic_has_rate = false;
                 this.traffic_prev = None;
+                // Release transient snapshot buffers while the window is unfocused
+                // so background memory stays minimal during long uptime.
+                this.traffic.connections.clear();
+                this.traffic.connections.shrink_to_fit();
+                this.cached_domestic_candidates.clear();
+                this.cached_domestic_candidates.shrink_to_fit();
+                this.cached_unresolved_ip_candidates.clear();
+                this.cached_unresolved_ip_candidates.shrink_to_fit();
+                if this.page != Page::Settings || !this.advanced_settings_expanded {
+                    this.log_lines.clear();
+                    this.log_lines.shrink_to_fit();
+                    this.log_generation = 0;
+                }
             }
             cx.notify();
         });
@@ -1675,6 +1745,8 @@ impl AppView {
             pending_port_input: None,
             pending_filter_input: None,
             connection_filters: ConnectionFilters::default(),
+            cached_domestic_candidates: Vec::new(),
+            cached_unresolved_ip_candidates: Vec::new(),
             ignored_domestic: HashSet::new(),
             runtime: None,
             operation: OperationState::Idle,
@@ -1782,6 +1854,16 @@ impl AppView {
         let operation = self.supervisor.operation_state();
         let extension_status = network_extension::status();
         let tailscale = myproxy::tailscale::state();
+        self.apply_runtime_snapshot(runtime, operation, extension_status, tailscale)
+    }
+
+    fn apply_runtime_snapshot(
+        &mut self,
+        runtime: Option<RuntimeIdentity>,
+        operation: OperationState,
+        extension_status: RuntimeStatus,
+        tailscale: TailscaleState,
+    ) -> bool {
         let changed = self.runtime != runtime
             || self.operation != operation
             || self.extension_status != extension_status
@@ -1967,6 +2049,10 @@ impl AppView {
             || self.traffic.upload_total != 0
             || self.traffic.download_total != 0;
         self.traffic = TrafficSnapshot::default();
+        self.cached_domestic_candidates.clear();
+        self.cached_domestic_candidates.shrink_to_fit();
+        self.cached_unresolved_ip_candidates.clear();
+        self.cached_unresolved_ip_candidates.shrink_to_fit();
         self.traffic_up = 0;
         self.traffic_down = 0;
         self.traffic_has_rate = false;
@@ -1976,7 +2062,12 @@ impl AppView {
     }
 
     fn apply_health(&mut self, health: CoreHealth) -> bool {
-        let mut dirty = self.sync_runtime();
+        let sync_dirty = self.sync_runtime();
+        self.apply_health_without_sync(health) || sync_dirty
+    }
+
+    fn apply_health_without_sync(&mut self, health: CoreHealth) -> bool {
+        let mut dirty = false;
         if self.wanted != health.wanted {
             self.wanted = health.wanted;
             dirty = true;
@@ -2028,13 +2119,28 @@ impl AppView {
 
     fn live_poll_ms(&self) -> u64 {
         if !self.window_active {
-            return 4000;
+            return 15_000;
         }
+        let active_traffic = self.traffic_up > 0 || self.traffic_down > 0;
         match self.page {
-            Page::Connections => 500,
-            Page::Overview | Page::Groups => 1500,
-            Page::Settings if self.strategy.uses_global() => 1500,
-            _ => 2500,
+            Page::Connections => {
+                if self.traffic.connection_count > 1_000 {
+                    1_000
+                } else if active_traffic || self.traffic.connection_count > 0 {
+                    500
+                } else {
+                    1_500
+                }
+            }
+            Page::Overview | Page::Groups => {
+                if active_traffic {
+                    1_500
+                } else {
+                    2_500
+                }
+            }
+            Page::Settings if self.strategy.uses_global() => 2_000,
+            _ => 3_000,
         }
     }
 
@@ -2101,6 +2207,12 @@ impl AppView {
         match result {
             Ok(groups) => {
                 let changed = self.proxy_groups != groups || self.proxy_error.is_some();
+                if !self.member_limits.is_empty() {
+                    let live_names: HashSet<&str> =
+                        groups.iter().map(|g| g.name.as_str()).collect();
+                    self.member_limits
+                        .retain(|name, _| live_names.contains(name.as_str()));
+                }
                 self.proxy_groups = groups;
                 self.proxy_error = None;
                 changed
@@ -2292,8 +2404,11 @@ impl AppView {
             if dt >= 0.2 {
                 let up = ((upload_total.saturating_sub(prev_up)) as f64 / dt) as u64;
                 let down = ((download_total.saturating_sub(prev_down)) as f64 / dt) as u64;
-                rate_changed =
-                    self.traffic_up != up || self.traffic_down != down || !self.traffic_has_rate;
+                // Only mark rate changed when the visible formatted rate label
+                // actually changes, avoiding full-tree repaints on sub-display noise.
+                rate_changed = !self.traffic_has_rate
+                    || controller::format_rate(self.traffic_up) != controller::format_rate(up)
+                    || controller::format_rate(self.traffic_down) != controller::format_rate(down);
                 self.traffic_up = up;
                 self.traffic_down = down;
                 self.traffic_has_rate = true;
@@ -2309,22 +2424,28 @@ impl AppView {
         match result {
             Ok(snap) => {
                 let rate_changed = self.note_totals(snap.upload_total, snap.download_total);
+                let new_domestic = controller::domestic_candidates(&snap.connections);
+                let new_unresolved = if self.page == Page::Connections {
+                    controller::unresolved_ip_candidates(&snap.connections)
+                } else {
+                    Vec::new()
+                };
                 let changed = if self.page == Page::Overview {
-                    // Overview displays totals, rate, and domestic-bypass notice,
-                    // not per-connection durations. Avoid full re-renders every
-                    // 1.5s when only `LiveConnection.duration` ticked.
+                    // Overview displays formatted totals, rate, and domestic-bypass
+                    // notice, not per-connection durations.
                     rate_changed
                         || self.traffic_error.is_some()
-                        || self.traffic.upload_total != snap.upload_total
-                        || self.traffic.download_total != snap.download_total
+                        || controller::format_bytes(self.traffic.upload_total)
+                            != controller::format_bytes(snap.upload_total)
+                        || controller::format_bytes(self.traffic.download_total)
+                            != controller::format_bytes(snap.download_total)
                         || self.traffic.connection_count != snap.connection_count
-                        || controller::domestic_candidates(&self.traffic.connections)
-                            != controller::domestic_candidates(&snap.connections)
-                        || controller::unresolved_ip_candidates(&self.traffic.connections)
-                            != controller::unresolved_ip_candidates(&snap.connections)
+                        || self.cached_domestic_candidates != new_domestic
                 } else {
                     self.traffic != snap || self.traffic_error.is_some() || rate_changed
                 };
+                self.cached_domestic_candidates = new_domestic;
+                self.cached_unresolved_ip_candidates = new_unresolved;
                 self.traffic = snap;
                 self.traffic_error = None;
                 changed
@@ -2345,11 +2466,18 @@ impl AppView {
         match result {
             Ok(totals) => {
                 let rate_changed = self.note_totals(totals.upload_total, totals.download_total);
-                let changed = self.traffic.upload_total != totals.upload_total
-                    || self.traffic.download_total != totals.download_total
-                    || self.traffic.connection_count != totals.connection_count
-                    || self.traffic_error.is_some()
-                    || rate_changed;
+                let changed = if matches!(self.page, Page::Groups | Page::Settings) {
+                    // Groups and Settings only display the title-bar rate, not raw totals.
+                    self.traffic_error.is_some() || rate_changed
+                } else {
+                    controller::format_bytes(self.traffic.upload_total)
+                        != controller::format_bytes(totals.upload_total)
+                        || controller::format_bytes(self.traffic.download_total)
+                            != controller::format_bytes(totals.download_total)
+                        || self.traffic.connection_count != totals.connection_count
+                        || self.traffic_error.is_some()
+                        || rate_changed
+                };
                 self.traffic.upload_total = totals.upload_total;
                 self.traffic.download_total = totals.download_total;
                 self.traffic.connection_count = totals.connection_count;
@@ -2380,6 +2508,24 @@ impl AppView {
                 this.live_revision = this.live_revision.wrapping_add(1);
                 this.traffic_has_rate = false;
                 this.traffic_prev = None;
+                // Release page-scoped buffers when navigating away.
+                if !matches!(page, Page::Connections | Page::Overview) {
+                    this.traffic.connections.clear();
+                    this.traffic.connections.shrink_to_fit();
+                    this.cached_domestic_candidates.clear();
+                    this.cached_domestic_candidates.shrink_to_fit();
+                    this.cached_unresolved_ip_candidates.clear();
+                    this.cached_unresolved_ip_candidates.shrink_to_fit();
+                }
+                if page != Page::Settings {
+                    this.log_lines.clear();
+                    this.log_lines.shrink_to_fit();
+                    this.log_generation = 0;
+                }
+                if page == Page::Connections && !this.traffic.connections.is_empty() {
+                    this.cached_unresolved_ip_candidates =
+                        controller::unresolved_ip_candidates(&this.traffic.connections);
+                }
                 if this.connected
                     && matches!(page, Page::Connections | Page::Overview | Page::Groups)
                 {
@@ -4090,9 +4236,11 @@ impl AppView {
         cx: &mut Context<Self>,
         theme: &Theme,
     ) -> impl IntoElement {
-        let candidates = controller::domestic_candidates(&self.traffic.connections)
-            .into_iter()
+        let candidates = self
+            .cached_domestic_candidates
+            .iter()
             .filter(|candidate| !self.ignored_domestic.contains(&candidate.key))
+            .cloned()
             .collect::<Vec<_>>();
         if candidates.is_empty() {
             return div().into_any_element();
@@ -4161,6 +4309,9 @@ impl AppView {
                                     .label("忽略")
                                     .on_click(move |_, _, app| {
                                         entity.update(app, |this, cx| {
+                                            if this.ignored_domestic.len() >= 512 {
+                                                this.ignored_domestic.clear();
+                                            }
                                             this.ignored_domestic.insert(key.clone());
                                             cx.notify();
                                         });
@@ -4198,9 +4349,39 @@ impl AppView {
             total_count.to_string()
         };
         let loaded_count = self.traffic.connections.len();
-        let filtered =
-            controller::filter_connections(&self.traffic.connections, &self.connection_filters);
-        let filtered_count = filtered.len();
+        let filtered_indices: Arc<Vec<usize>> = Arc::new(
+            self.traffic
+                .connections
+                .iter()
+                .enumerate()
+                .filter(|(_, conn)| {
+                    (self.connection_filters.show_direct
+                        || !controller::chain_has_direct(&conn.chain))
+                        && self
+                            .connection_filters
+                            .process
+                            .as_deref()
+                            .is_none_or(|v| conn.process == v)
+                        && self
+                            .connection_filters
+                            .destination
+                            .as_deref()
+                            .is_none_or(|v| conn.destination == v)
+                        && self
+                            .connection_filters
+                            .network
+                            .as_deref()
+                            .is_none_or(|v| conn.network == v)
+                        && self
+                            .connection_filters
+                            .chain
+                            .as_deref()
+                            .is_none_or(|v| conn.chain == v)
+                })
+                .map(|(ix, _)| ix)
+                .collect(),
+        );
+        let filtered_count = filtered_indices.len();
         let connection_scope = "仅列出进入 myproxy 代理核心的连接";
         let summary = if !connected {
             "连接代理后，这里会显示进入 myproxy 的流量。".into()
@@ -4408,25 +4589,32 @@ impl AppView {
                                     )
                                 })
                                 .when(filtered_count > 0, |this| {
+                                    let indices = Arc::clone(&filtered_indices);
                                     this.child(
                                         uniform_list(
                                             "connection-rows",
                                             filtered_count,
-                                            cx.processor(|this, range: Range<usize>, _window, cx| {
-                                                let filtered = controller::filter_connections(
-                                                    &this.traffic.connections,
-                                                    &this.connection_filters,
-                                                );
+                                            cx.processor(move |this, range: Range<usize>, _window, cx| {
                                                 let theme = cx.theme().clone();
                                                 let busy = this.is_busy();
                                                 let entity = cx.entity();
-                                                range.filter_map(|ix| {
-                                                    filtered.get(ix).map(|conn| {
-                                                        render_connection_row(
-                                                            entity.clone(), &theme, conn, busy,
-                                                        )
+                                                range
+                                                    .filter_map(|ix| {
+                                                        indices
+                                                            .get(ix)
+                                                            .and_then(|&row_ix| {
+                                                                this.traffic.connections.get(row_ix)
+                                                            })
+                                                            .map(|conn| {
+                                                                render_connection_row(
+                                                                    entity.clone(),
+                                                                    &theme,
+                                                                    conn,
+                                                                    busy,
+                                                                )
+                                                            })
                                                     })
-                                                }).collect::<Vec<_>>()
+                                                    .collect::<Vec<_>>()
                                             }),
                                         )
                                         .flex_1()
@@ -4454,8 +4642,8 @@ impl AppView {
         entity: Entity<AppView>,
         theme: &Theme,
     ) -> impl IntoElement {
-        let candidates = controller::domestic_candidates(&self.traffic.connections);
-        let ip_candidates = controller::unresolved_ip_candidates(&self.traffic.connections);
+        let candidates = &self.cached_domestic_candidates;
+        let ip_candidates = &self.cached_unresolved_ip_candidates;
         let current = self.strategy.routing_profile;
         surface(theme)
             .id("domestic-traffic-diagnostics")
@@ -4561,7 +4749,7 @@ impl AppView {
                             h_flex()
                                 .items_center()
                                 .justify_between()
-                                .child(div().text_xs().child(candidate.destination))
+                                .child(div().text_xs().child(candidate.destination.clone()))
                                 .child(
                                     div()
                                         .text_xs()
