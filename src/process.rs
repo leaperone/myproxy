@@ -381,6 +381,164 @@ pub fn set_thread_utility_qos() {
 #[cfg(not(target_os = "macos"))]
 pub fn set_thread_utility_qos() {}
 
+/// Event-driven child/peer process exit monitor. On macOS it blocks inside a
+/// single `kqueue(EVFILT_PROC | NOTE_EXIT)` thread with zero timer polling and
+/// notifies listeners in milliseconds when a watched PID exits.
+#[cfg(target_os = "macos")]
+mod exit_monitor {
+    use std::collections::HashMap;
+    use std::os::fd::RawFd;
+    use std::sync::{Mutex, OnceLock};
+
+    type Callback = Box<dyn FnOnce(i32) + Send + 'static>;
+
+    struct Monitor {
+        kq: RawFd,
+        callbacks: Mutex<HashMap<i32, Vec<Callback>>>,
+    }
+
+    static MONITOR: OnceLock<Option<Monitor>> = OnceLock::new();
+
+    fn init() -> Option<Monitor> {
+        let kq = unsafe { libc::kqueue() };
+        if kq < 0 {
+            crate::log::warn("process", "kqueue unavailable for exit monitor");
+            return None;
+        }
+        unsafe {
+            libc::fcntl(kq, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+        let spawn = std::thread::Builder::new()
+            .name("kqueue-proc-watch".into())
+            .spawn(move || run_loop(kq));
+        if let Err(err) = spawn {
+            crate::log::warn("process", format!("spawn kqueue watcher failed: {err}"));
+            unsafe {
+                libc::close(kq);
+            }
+            return None;
+        }
+        Some(Monitor {
+            kq,
+            callbacks: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn run_loop(kq: RawFd) {
+        super::set_thread_utility_qos();
+        let mut events: [libc::kevent; 16] = unsafe { std::mem::zeroed() };
+        loop {
+            let count = unsafe {
+                libc::kevent(
+                    kq,
+                    std::ptr::null(),
+                    0,
+                    events.as_mut_ptr(),
+                    events.len() as libc::c_int,
+                    std::ptr::null(),
+                )
+            };
+            if count < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                continue;
+            }
+            for event in &events[..count as usize] {
+                if event.filter == libc::EVFILT_PROC {
+                    let pid = event.ident as i32;
+                    fire_callbacks(pid);
+                }
+            }
+        }
+    }
+
+    fn fire_callbacks(pid: i32) {
+        let Some(monitor) = MONITOR.get().and_then(Option::as_ref) else {
+            return;
+        };
+        let callbacks = {
+            let mut guard = monitor.callbacks.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&pid)
+        };
+        if let Some(callbacks) = callbacks {
+            for cb in callbacks {
+                cb(pid);
+            }
+        }
+    }
+
+    pub fn watch_pid_exit(pid: i32, on_exit: Callback) -> bool {
+        if pid <= 1 {
+            return false;
+        }
+        let Some(monitor) = MONITOR.get_or_init(init).as_ref() else {
+            return false;
+        };
+        let should_register = {
+            let mut guard = monitor.callbacks.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = guard.entry(pid).or_default();
+            let first = entry.is_empty();
+            entry.push(on_exit);
+            first
+        };
+        if !should_register {
+            return true;
+        }
+        let change = libc::kevent {
+            ident: pid as libc::uintptr_t,
+            filter: libc::EVFILT_PROC,
+            flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_ONESHOT,
+            fflags: libc::NOTE_EXIT,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        let result = unsafe {
+            libc::kevent(
+                monitor.kq,
+                &change,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        if result < 0 {
+            let err = std::io::Error::last_os_error();
+            let callbacks = {
+                let mut guard = monitor.callbacks.lock().unwrap_or_else(|e| e.into_inner());
+                guard.remove(&pid)
+            };
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                if let Some(callbacks) = callbacks {
+                    for cb in callbacks {
+                        cb(pid);
+                    }
+                }
+            }
+            return false;
+        }
+        true
+    }
+}
+
+/// Registers a one-shot callback invoked when `pid` exits.
+/// On macOS this uses `kqueue(EVFILT_PROC | NOTE_EXIT)` with zero polling.
+/// If `pid` already exited (`ESRCH`), the callback runs immediately and returns `false`.
+pub fn watch_pid_exit(pid: i32, on_exit: impl FnOnce(i32) + Send + 'static) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        exit_monitor::watch_pid_exit(pid, Box::new(on_exit))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (pid, on_exit);
+        false
+    }
+}
+
 #[cfg(any(test, not(target_os = "macos")))]
 fn parse_resource_samples(
     ps: &str,
@@ -460,5 +618,50 @@ mod tests {
         let started = Instant::now();
         assert!(terminate_pid(child.id() as i32));
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn kqueue_exit_monitor_notifies_immediately_on_child_exit_and_esrch() {
+        use std::sync::{Arc, Condvar, Mutex};
+
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id() as i32;
+        let state = Arc::new((Mutex::new(None::<i32>), Condvar::new()));
+        let signal = Arc::clone(&state);
+        assert!(watch_pid_exit(pid, move |exited| {
+            let mut slot = signal.0.lock().unwrap();
+            *slot = Some(exited);
+            signal.1.notify_all();
+        }));
+
+        let killed_at = Instant::now();
+        let _ = child.kill();
+        let _ = child.wait();
+
+        let (lock, cvar) = &*state;
+        let guard = lock.lock().unwrap();
+        let (guard, _) = cvar
+            .wait_timeout_while(guard, Duration::from_secs(2), |slot| slot.is_none())
+            .unwrap();
+        assert_eq!(*guard, Some(pid));
+        assert!(
+            killed_at.elapsed() < Duration::from_millis(500),
+            "kqueue exit took {:?}",
+            killed_at.elapsed()
+        );
+
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fired_clone = Arc::clone(&fired);
+        assert!(!watch_pid_exit(pid, move |_| {
+            fired_clone.store(true, std::sync::atomic::Ordering::Release);
+        }));
+        assert!(fired.load(std::sync::atomic::Ordering::Acquire));
     }
 }

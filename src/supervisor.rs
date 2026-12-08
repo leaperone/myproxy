@@ -25,6 +25,7 @@ use crate::strategy::{InboundMode, Strategy, GLOBAL_GROUP};
 const HEALTH_INTERVAL: Duration = Duration::from_secs(2);
 const HEALTH_VISIBLE_STEADY_INTERVAL: Duration = Duration::from_secs(3);
 const HEALTH_BG_MAX_INTERVAL: Duration = Duration::from_secs(10);
+const HEALTH_LITE_STEADY_INTERVAL: Duration = Duration::from_secs(30);
 const HEALTH_DISCONNECTED_INTERVAL: Duration = Duration::from_secs(60);
 const FAIL_BEFORE_RETRY: u32 = 3;
 const RECOVER_INTERVAL: Duration = Duration::from_secs(8);
@@ -40,6 +41,54 @@ const DEFAULT_MIHOMO_GOMEMLIMIT: &str = "384MiB";
 static UI_VISIBLE: AtomicBool = AtomicBool::new(false);
 static STATE_CHANGE_SEQ: AtomicU64 = AtomicU64::new(0);
 static STATE_WAKE_HOOK: OnceLock<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> = OnceLock::new();
+static WATCHED_CORE_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+fn watch_core_pid(pid: i32) {
+    if pid <= 1 {
+        return;
+    }
+    if WATCHED_CORE_PID.swap(pid, Ordering::AcqRel) == pid {
+        return;
+    }
+    process::watch_pid_exit(pid, move |exited| {
+        let _ = WATCHED_CORE_PID.compare_exchange(exited, 0, Ordering::AcqRel, Ordering::Acquire);
+        Supervisor::notify_state_changed();
+    });
+}
+
+/// Computes the adaptive health-check delay for the pure event-driven Lite Host.
+/// Returns `None` when disconnected and idle so the Lite Host sleeps with zero
+/// periodic wakeups until a state transition or IPC request arrives. When steady
+/// and healthy in background, backs off to `30s` because `kqueue(EVFILT_PROC)`
+/// detects actual `mihomo` exits in milliseconds.
+pub fn compute_lite_health_delay(
+    wanted: bool,
+    busy: bool,
+    ready: bool,
+    consecutive_failures: u32,
+    steady_ok_count: u32,
+    ui_visible: bool,
+) -> Option<Duration> {
+    if busy {
+        return Some(HEALTH_INTERVAL);
+    }
+    if !wanted {
+        return None;
+    }
+    if !ready || consecutive_failures > 0 {
+        return Some(HEALTH_INTERVAL);
+    }
+    if ui_visible {
+        return Some(HEALTH_VISIBLE_STEADY_INTERVAL);
+    }
+    let secs = match steady_ok_count {
+        0..=1 => 3,
+        2..=3 => 6,
+        4..=5 => HEALTH_BG_MAX_INTERVAL.as_secs(),
+        _ => HEALTH_LITE_STEADY_INTERVAL.as_secs(),
+    };
+    Some(Duration::from_secs(secs))
+}
 
 /// Computes the adaptive health-check delay from current runtime stability and
 /// window visibility. Transitions, pending startup, failures, and recoveries
@@ -698,6 +747,22 @@ impl Supervisor {
         )
     }
 
+    /// Adaptive delay for the pure event-driven Lite Host (`None` = sleep until woken).
+    pub fn next_lite_health_delay(&self) -> Option<Duration> {
+        let busy = Self::local_operation_in_progress() || self.is_busy();
+        let wanted = is_wanted();
+        let ui_visible = Self::is_ui_visible();
+        let watch = self.health.lock().expect("supervisor health lock");
+        compute_lite_health_delay(
+            wanted,
+            busy,
+            watch.last.ready,
+            watch.fails,
+            watch.steady_ok_count,
+            ui_visible,
+        )
+    }
+
     /// Lock-free check of *this* process's active operation state, if any.
     /// Does not touch `operation.lock` on disk.
     pub fn local_operation_state() -> Option<OperationState> {
@@ -742,6 +807,9 @@ impl Supervisor {
             return;
         };
         if pid_file_alive(Some(runtime.strategy.mixed_port)) {
+            if let Some(pid) = read_pid_file() {
+                watch_core_pid(pid);
+            }
             *self.running_tun.lock().expect("supervisor lock") = runtime.strategy.tun;
             *self.running_se.lock().expect("supervisor lock") = runtime.strategy.system_extension;
             self.remember_mixed_port(Some(runtime.strategy.mixed_port));
@@ -1045,6 +1113,7 @@ impl Supervisor {
             return Err(error);
         }
         *self.child.lock().expect("supervisor lock") = Some(child);
+        watch_core_pid(child_pid);
         *self.running_tun.lock().expect("supervisor lock") = strategy.tun;
         *self.running_se.lock().expect("supervisor lock") = strategy.system_extension;
         self.remember_mixed_port(Some(strategy.mixed_port));
@@ -2804,6 +2873,38 @@ mod tests {
         assert_eq!(
             compute_health_delay(true, false, true, 0, 4, false),
             HEALTH_BG_MAX_INTERVAL
+        );
+    }
+
+    #[test]
+    fn lite_health_delay_sleeps_indefinitely_when_disconnected_and_backs_off_to_30s() {
+        assert_eq!(
+            compute_lite_health_delay(false, false, false, 0, 0, false),
+            None
+        );
+        assert_eq!(
+            compute_lite_health_delay(true, true, true, 0, 10, false),
+            Some(HEALTH_INTERVAL)
+        );
+        assert_eq!(
+            compute_lite_health_delay(true, false, false, 0, 10, false),
+            Some(HEALTH_INTERVAL)
+        );
+        assert_eq!(
+            compute_lite_health_delay(true, false, true, 1, 10, false),
+            Some(HEALTH_INTERVAL)
+        );
+        assert_eq!(
+            compute_lite_health_delay(true, false, true, 0, 10, true),
+            Some(HEALTH_VISIBLE_STEADY_INTERVAL)
+        );
+        assert_eq!(
+            compute_lite_health_delay(true, false, true, 0, 4, false),
+            Some(HEALTH_BG_MAX_INTERVAL)
+        );
+        assert_eq!(
+            compute_lite_health_delay(true, false, true, 0, 6, false),
+            Some(HEALTH_LITE_STEADY_INTERVAL)
         );
     }
 }
