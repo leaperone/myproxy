@@ -861,6 +861,18 @@ fn auth_header() -> &'static str {
 }
 
 pub fn fetch(mixed_port: u16, system_extension: bool) -> Result<TrafficSnapshot> {
+    fetch_with_activity(
+        mixed_port,
+        system_extension,
+        crate::network_extension::lookup_activity_processes,
+    )
+}
+
+pub fn fetch_with_activity(
+    mixed_port: u16,
+    system_extension: bool,
+    lookup_activity: impl FnOnce(bool, &[u16]) -> HashMap<u16, crate::network_extension::ActivityProcess>,
+) -> Result<TrafficSnapshot> {
     let url = format!(
         "http://127.0.0.1:{}/connections",
         controller_port(mixed_port)
@@ -887,8 +899,7 @@ pub fn fetch(mixed_port: u16, system_extension: bool) -> Result<TrafficSnapshot>
     } else {
         Vec::new()
     };
-    let by_port =
-        crate::network_extension::lookup_activity_processes(system_extension, &source_ports);
+    let by_port = lookup_activity(system_extension, &source_ports);
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()

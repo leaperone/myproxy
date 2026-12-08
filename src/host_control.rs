@@ -1,5 +1,7 @@
 //! Runtime commands run in the signed, long-lived application. A bundled CLI
 //! has neither the app's Network Extension entitlements nor its live session.
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -8,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use crate::catalog::Catalog;
 use crate::network_extension::{self, DnsPhase, Phase, RuntimeStatus};
 use crate::strategy::Strategy;
-use crate::supervisor::{OperationState, RuntimeIdentity, Supervisor};
+use crate::supervisor::{CoreHealth, OperationState, RuntimeIdentity, Supervisor};
+use crate::tailscale::TailscaleState;
+use crate::updates::UpdateChannel;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum Request {
@@ -235,11 +239,236 @@ pub fn check_outcome(snapshot: &Snapshot) -> Result<()> {
     Ok(())
 }
 
-/// Called once by the GUI after acquiring its instance lock and starting its
+/// Host-level hooks registered by the long-lived app process so `--ui-window`
+/// and duplicate launches can delegate window, Sparkle, and termination actions
+/// to the single Host without owning a second runtime or updater.
+#[derive(Clone)]
+pub struct HostActions {
+    pub open_window: Arc<dyn Fn() + Send + Sync>,
+    pub check_updates: Arc<dyn Fn() + Send + Sync>,
+    pub set_update_channel: Arc<dyn Fn(UpdateChannel) + Send + Sync>,
+    pub on_shutdown_succeeded: Arc<dyn Fn() + Send + Sync>,
+}
+
+static HOST_ACTIONS: OnceLock<Mutex<Option<HostActions>>> = OnceLock::new();
+
+pub fn set_host_actions(actions: HostActions) {
+    if let Ok(mut slot) = HOST_ACTIONS.get_or_init(|| Mutex::new(None)).lock() {
+        *slot = Some(actions);
+    }
+}
+
+fn host_actions() -> Option<HostActions> {
+    HOST_ACTIONS
+        .get()
+        .and_then(|lock| lock.lock().ok())
+        .and_then(|slot| slot.clone())
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum UiRequest {
+    Snapshot {
+        observe: bool,
+    },
+    Apply {
+        strategy: Box<Strategy>,
+        refresh: bool,
+    },
+    Connect {
+        strategy: Box<Strategy>,
+    },
+    Disconnect,
+    SelectProxy {
+        identity: RuntimeIdentity,
+        group: String,
+        node: String,
+    },
+    CloseConnection {
+        identity: RuntimeIdentity,
+        id: Option<String>,
+    },
+    ActivityPorts {
+        system_extension: bool,
+        ports: Vec<u16>,
+    },
+    SetUiVisible {
+        visible: bool,
+    },
+    OpenWindow,
+    SetUpdateChannel {
+        channel: UpdateChannel,
+    },
+    CheckForUpdates,
+    SyncLoginItem {
+        enabled: bool,
+    },
+    OpenLoginItemsSettings,
+    Shutdown,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UiStateSnapshot {
+    pub busy: bool,
+    pub local_operation: Option<OperationState>,
+    pub operation: OperationState,
+    pub runtime: Option<RuntimeIdentity>,
+    pub health: CoreHealth,
+    pub wanted: bool,
+    pub applied: Option<Strategy>,
+    pub extension: RuntimeStatus,
+    pub tailscale: TailscaleState,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum UiResponse {
+    Ack,
+    Snapshot(Box<UiStateSnapshot>),
+    ActivityPorts(HashMap<u16, network_extension::ActivityProcess>),
+}
+
+pub fn capture_ui_snapshot(observe: bool) -> UiStateSnapshot {
+    let supervisor = Supervisor::shared();
+    let local_operation = Supervisor::local_operation_state();
+    let ext_busy = supervisor.is_busy();
+    let health = if observe && local_operation.is_none() && !ext_busy {
+        supervisor.observe()
+    } else {
+        supervisor.last_health()
+    };
+    UiStateSnapshot {
+        busy: local_operation.is_some() || ext_busy,
+        local_operation,
+        operation: supervisor.operation_state(),
+        runtime: supervisor.runtime_identity(),
+        health,
+        wanted: supervisor.wanted(),
+        applied: supervisor.applied_strategy(),
+        extension: network_extension::status(),
+        tailscale: crate::tailscale::state(),
+    }
+}
+
+fn execute_ui(request: UiRequest) -> Result<(UiResponse, Option<Arc<dyn Fn() + Send + Sync>>)> {
+    let supervisor = Supervisor::shared();
+    match request {
+        UiRequest::Snapshot { observe } => {
+            Ok((UiResponse::Snapshot(Box::new(capture_ui_snapshot(observe))), None))
+        }
+        UiRequest::Apply { strategy, refresh } => {
+            if refresh {
+                supervisor.apply(&strategy)?;
+            } else {
+                supervisor.apply_cached(&strategy)?;
+            }
+            Ok((UiResponse::Ack, None))
+        }
+        UiRequest::Connect { strategy } => {
+            supervisor.connect(&strategy)?;
+            Ok((UiResponse::Ack, None))
+        }
+        UiRequest::Disconnect => {
+            supervisor.disconnect()?;
+            Ok((UiResponse::Ack, None))
+        }
+        UiRequest::SelectProxy {
+            identity,
+            group,
+            node,
+        } => {
+            supervisor.select_proxy(identity, &group, &node)?;
+            Ok((UiResponse::Ack, None))
+        }
+        UiRequest::CloseConnection { identity, id } => {
+            match id {
+                Some(id) => supervisor.close_one(identity, &id)?,
+                None => supervisor.close_all(identity)?,
+            }
+            Ok((UiResponse::Ack, None))
+        }
+        UiRequest::ActivityPorts {
+            system_extension,
+            ports,
+        } => Ok((
+            UiResponse::ActivityPorts(network_extension::lookup_activity_processes(
+                system_extension,
+                &ports,
+            )),
+            None,
+        )),
+        UiRequest::SetUiVisible { visible } => {
+            Supervisor::set_ui_visible(visible);
+            if !visible {
+                network_extension::clear_activity_port_cache();
+            }
+            Ok((UiResponse::Ack, None))
+        }
+        UiRequest::OpenWindow => {
+            if let Some(actions) = host_actions() {
+                (actions.open_window)();
+            }
+            Ok((UiResponse::Ack, None))
+        }
+        UiRequest::SetUpdateChannel { channel } => {
+            if let Some(actions) = host_actions() {
+                (actions.set_update_channel)(channel);
+            }
+            Ok((UiResponse::Ack, None))
+        }
+        UiRequest::CheckForUpdates => {
+            if let Some(actions) = host_actions() {
+                (actions.check_updates)();
+            }
+            Ok((UiResponse::Ack, None))
+        }
+        UiRequest::SyncLoginItem { enabled } => {
+            crate::login_item::sync(enabled)?;
+            Ok((UiResponse::Ack, None))
+        }
+        UiRequest::OpenLoginItemsSettings => {
+            network_extension::open_login_items_settings()?;
+            Ok((UiResponse::Ack, None))
+        }
+        UiRequest::Shutdown => {
+            supervisor.shutdown()?;
+            let post_reply = host_actions().map(|actions| actions.on_shutdown_succeeded);
+            Ok((UiResponse::Ack, post_reply))
+        }
+    }
+}
+
+/// Sends a v2 UI RPC request to the running macOS Host over the private control socket.
+pub fn ui_request(request: UiRequest) -> Result<UiResponse> {
+    #[cfg(target_os = "macos")]
+    {
+        transport::ui_request(request)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let (response, post_reply) = execute_ui(request)?;
+        if let Some(cb) = post_reply {
+            cb();
+        }
+        Ok(response)
+    }
+}
+
+/// Best-effort signal to an already-running Host to open or focus its UI window.
+pub fn request_open_window() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        matches!(transport::ui_request(UiRequest::OpenWindow), Ok(UiResponse::Ack))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// Called once by the Host after acquiring its instance lock and starting its
 /// event loop. Runtime work stays off the GUI thread.
 pub fn start() -> Result<()> {
     #[cfg(target_os = "macos")]
-    if crate::login_item::is_bundled() {
+    {
         transport::start()?;
     }
     Ok(())
@@ -309,7 +538,9 @@ mod transport {
     use std::path::PathBuf;
 
     const PROTOCOL: u32 = 1;
+    const PROTOCOL_UI: u32 = 2;
     const MAX_FRAME: usize = 256 * 1024;
+    const MAX_UI_FRAME: usize = 4 * 1024 * 1024;
 
     #[derive(Debug, Serialize, Deserialize)]
     struct Envelope {
@@ -318,11 +549,38 @@ mod transport {
         request: Request,
     }
 
+    #[derive(Debug, Serialize, Deserialize)]
+    struct UiEnvelope {
+        protocol: u32,
+        bundle: PathBuf,
+        request: UiRequest,
+    }
+
+    #[derive(Deserialize)]
+    struct ProtocolPeek {
+        protocol: u32,
+    }
+
     fn bundle() -> Result<PathBuf> {
         crate::login_item::app_bundle_path()
             .context("Runtime control requires the installed myproxy app")?
             .canonicalize()
             .context("locate installed myproxy app")
+    }
+
+    /// Canonical app identity for the control socket: the `.app` bundle when
+    /// running bundled (matching `myproxyctl` v1), or `current_exe` when
+    /// running unbundled during local development/testing.
+    fn host_identity() -> Result<PathBuf> {
+        if let Some(app_bundle) = crate::login_item::app_bundle_path() {
+            return app_bundle
+                .canonicalize()
+                .context("locate installed myproxy app");
+        }
+        std::env::current_exe()
+            .context("locate current myproxy binary")?
+            .canonicalize()
+            .context("canonicalize current myproxy binary")
     }
 
     fn socket_path() -> Result<PathBuf> {
@@ -352,26 +610,75 @@ mod transport {
         Ok(())
     }
 
-    fn read_frame<T: serde::de::DeserializeOwned>(stream: &mut UnixStream) -> Result<T> {
+    fn read_raw_frame(stream: &mut UnixStream, max_bytes: usize) -> Result<Vec<u8>> {
         let mut header = [0; 4];
         stream.read_exact(&mut header)?;
         let length = u32::from_be_bytes(header) as usize;
-        if length > MAX_FRAME {
+        if length > max_bytes {
             bail!("Runtime control message is too large");
         }
         let mut bytes = vec![0; length];
         stream.read_exact(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn read_frame<T: serde::de::DeserializeOwned>(stream: &mut UnixStream) -> Result<T> {
+        let bytes = read_raw_frame(stream, MAX_FRAME)?;
         Ok(serde_json::from_slice(&bytes)?)
     }
 
-    fn write_frame<T: Serialize>(stream: &mut UnixStream, value: &T) -> Result<()> {
+    fn read_ui_frame<T: serde::de::DeserializeOwned>(stream: &mut UnixStream) -> Result<T> {
+        let bytes = read_raw_frame(stream, MAX_UI_FRAME)?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    fn write_frame_limit<T: Serialize>(
+        stream: &mut UnixStream,
+        value: &T,
+        max_bytes: usize,
+    ) -> Result<()> {
         let bytes = serde_json::to_vec(value)?;
-        if bytes.len() > MAX_FRAME {
+        if bytes.len() > max_bytes {
             bail!("Runtime control message is too large");
         }
         stream.write_all(&(bytes.len() as u32).to_be_bytes())?;
         stream.write_all(&bytes)?;
+        stream.flush()?;
         Ok(())
+    }
+
+    fn write_frame<T: Serialize>(stream: &mut UnixStream, value: &T) -> Result<()> {
+        write_frame_limit(stream, value, MAX_FRAME)
+    }
+
+    fn write_ui_frame<T: Serialize>(stream: &mut UnixStream, value: &T) -> Result<()> {
+        write_frame_limit(stream, value, MAX_UI_FRAME)
+    }
+
+    pub(super) fn ui_request(request: UiRequest) -> Result<UiResponse> {
+        let path = socket_path()?;
+        let mut stream = UnixStream::connect(&path)
+            .context("myproxy Host is unavailable; reopen myproxy and retry")?;
+        peer_is_current_user(&stream)?;
+        let read_timeout = match request {
+            UiRequest::Apply { .. } | UiRequest::Connect { .. } | UiRequest::Disconnect | UiRequest::Shutdown => {
+                Duration::from_secs(120)
+            }
+            _ => Duration::from_secs(15),
+        };
+        stream.set_read_timeout(Some(read_timeout))?;
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        write_ui_frame(
+            &mut stream,
+            &UiEnvelope {
+                protocol: PROTOCOL_UI,
+                bundle: host_identity()?,
+                request,
+            },
+        )?;
+        let response: std::result::Result<UiResponse, String> = read_ui_frame(&mut stream)
+            .context("Host reply was not received; check status before retrying")?;
+        response.map_err(anyhow::Error::msg)
     }
 
     pub(super) fn request(request: Request) -> Result<Snapshot> {
@@ -437,18 +744,26 @@ mod transport {
         }
         let listener = UnixListener::bind(&path)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-        let bundle = bundle()?;
+        let identity = host_identity()?;
+        let bundled = crate::login_item::is_bundled();
         std::thread::Builder::new()
             .name("host-control".into())
             .spawn(move || {
+                crate::process::set_thread_utility_qos();
                 for connection in listener.incoming() {
                     let Ok(stream) = connection else { continue };
-                    let bundle = bundle.clone();
+                    let identity = identity.clone();
                     // Status and cancellation must remain available during connect.
                     if let Err(error) = std::thread::Builder::new()
                         .name("host-command".into())
                         .spawn(move || {
-                            if let Err(error) = serve(stream, &bundle, execute) {
+                            if let Err(error) = serve_dispatch(
+                                stream,
+                                &identity,
+                                bundled,
+                                execute,
+                                execute_ui,
+                            ) {
                                 crate::log::warn("host-control", format!("{error:#}"));
                             }
                         })
@@ -460,22 +775,75 @@ mod transport {
         Ok(())
     }
 
+    #[cfg(test)]
     fn serve(
-        mut stream: UnixStream,
+        stream: UnixStream,
         bundle: &std::path::Path,
         handler: impl FnOnce(Request) -> Result<Snapshot>,
+    ) -> Result<()> {
+        serve_dispatch(stream, bundle, true, handler, |_| {
+            bail!("unexpected UI request in v1 test")
+        })
+    }
+
+    fn serve_dispatch(
+        mut stream: UnixStream,
+        identity: &std::path::Path,
+        allow_v1: bool,
+        v1_handler: impl FnOnce(Request) -> Result<Snapshot>,
+        v2_handler: impl FnOnce(UiRequest) -> Result<(UiResponse, Option<Arc<dyn Fn() + Send + Sync>>)>,
     ) -> Result<()> {
         peer_is_current_user(&stream)?;
         stream.set_read_timeout(Some(Duration::from_secs(5)))?;
         stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        let bytes = match read_raw_frame(&mut stream, MAX_UI_FRAME) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let err: std::result::Result<(), String> = Err(format!("{error:#}"));
+                let _ = write_frame(&mut stream, &err);
+                return Err(error);
+            }
+        };
+        let protocol = serde_json::from_slice::<ProtocolPeek>(&bytes)
+            .map(|peek| peek.protocol)
+            .unwrap_or(0);
+        if protocol == PROTOCOL_UI {
+            let mut post_reply = None;
+            let response = (|| {
+                let envelope: UiEnvelope = serde_json::from_slice(&bytes)?;
+                if envelope.bundle != identity {
+                    bail!("Runtime control app differs; reopen myproxy");
+                }
+                let (reply, hook) = v2_handler(envelope.request)?;
+                post_reply = hook;
+                Ok(reply)
+            })()
+            .map_err(|error: anyhow::Error| format!("{error:#}"));
+            let write_result = write_ui_frame(&mut stream, &response);
+            if write_result.is_ok() && response.is_ok() {
+                if let Some(cb) = post_reply {
+                    cb();
+                }
+            }
+            return write_result;
+        }
+
         let response = (|| {
-            let envelope: Envelope = read_frame(&mut stream)?;
-            if envelope.protocol != PROTOCOL || envelope.bundle != bundle {
+            if bytes.len() > MAX_FRAME {
+                bail!("Runtime control message is too large");
+            }
+            if !allow_v1 || protocol != PROTOCOL {
                 bail!(
                     "Runtime control version or app differs; reopen the app that supplied this CLI"
                 );
             }
-            handler(envelope.request)
+            let envelope: Envelope = serde_json::from_slice(&bytes)?;
+            if envelope.bundle != identity {
+                bail!(
+                    "Runtime control version or app differs; reopen the app that supplied this CLI"
+                );
+            }
+            v1_handler(envelope.request)
         })()
         .map_err(|error| format!("{error:#}"));
         write_frame(&mut stream, &response)
@@ -543,6 +911,104 @@ mod transport {
                 .unwrap_err()
                 .to_string()
                 .contains("too large"));
+        }
+
+        #[test]
+        fn ui_v2_rejects_wrong_identity() {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let worker = std::thread::spawn(move || {
+                serve_dispatch(
+                    server,
+                    std::path::Path::new("/right/myproxy"),
+                    false,
+                    |_| panic!("must not hit v1"),
+                    |_| panic!("must not execute v2"),
+                )
+            });
+            write_ui_frame(
+                &mut client,
+                &UiEnvelope {
+                    protocol: PROTOCOL_UI,
+                    bundle: "/wrong/myproxy".into(),
+                    request: UiRequest::OpenWindow,
+                },
+            )
+            .unwrap();
+            let response: std::result::Result<UiResponse, String> =
+                read_ui_frame(&mut client).unwrap();
+            assert!(response.unwrap_err().contains("app differs"));
+            worker.join().unwrap().unwrap();
+        }
+
+        #[test]
+        fn ui_v2_shutdown_runs_post_reply_hook_only_on_success() {
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            // Failure case: hook must NOT run.
+            let called = Arc::new(AtomicBool::new(false));
+            let called_fail = Arc::clone(&called);
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let worker = std::thread::spawn(move || {
+                serve_dispatch(
+                    server,
+                    std::path::Path::new("/myproxy.app"),
+                    true,
+                    |_| panic!("must not hit v1"),
+                    move |req| {
+                        assert!(matches!(req, UiRequest::Shutdown));
+                        let _ = &called_fail;
+                        bail!("DNS disable unconfirmed")
+                    },
+                )
+            });
+            write_ui_frame(
+                &mut client,
+                &UiEnvelope {
+                    protocol: PROTOCOL_UI,
+                    bundle: "/myproxy.app".into(),
+                    request: UiRequest::Shutdown,
+                },
+            )
+            .unwrap();
+            let response: std::result::Result<UiResponse, String> =
+                read_ui_frame(&mut client).unwrap();
+            assert_eq!(response.unwrap_err(), "DNS disable unconfirmed");
+            worker.join().unwrap().unwrap();
+            assert!(!called.load(Ordering::Acquire));
+
+            // Success case: client receives Ack and post-reply hook fires.
+            let called_ok = Arc::clone(&called);
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let worker = std::thread::spawn(move || {
+                serve_dispatch(
+                    server,
+                    std::path::Path::new("/myproxy.app"),
+                    true,
+                    |_| panic!("must not hit v1"),
+                    move |req| {
+                        assert!(matches!(req, UiRequest::Shutdown));
+                        let flag = Arc::clone(&called_ok);
+                        Ok((
+                            UiResponse::Ack,
+                            Some(Arc::new(move || flag.store(true, Ordering::Release))),
+                        ))
+                    },
+                )
+            });
+            write_ui_frame(
+                &mut client,
+                &UiEnvelope {
+                    protocol: PROTOCOL_UI,
+                    bundle: "/myproxy.app".into(),
+                    request: UiRequest::Shutdown,
+                },
+            )
+            .unwrap();
+            let response: std::result::Result<UiResponse, String> =
+                read_ui_frame(&mut client).unwrap();
+            assert!(matches!(response, Ok(UiResponse::Ack)));
+            worker.join().unwrap().unwrap();
+            assert!(called.load(Ordering::Acquire));
         }
     }
 }
