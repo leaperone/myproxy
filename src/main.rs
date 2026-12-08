@@ -1,6 +1,9 @@
 mod appearance;
 mod file_dialog;
+#[cfg(target_os = "macos")]
+mod lite_host;
 mod onboard;
+mod runtime_client;
 mod runtime_labels;
 mod sparkle;
 #[cfg(target_os = "macos")]
@@ -10,21 +13,48 @@ mod ui;
 use gpui_kit::component::{Root, TitleBar};
 use gpui_kit::*;
 
+use myproxy::host_control;
 use myproxy::login_item;
 use myproxy::strategy::Strategy;
 use myproxy::supervisor::Supervisor;
 
+use runtime_client::RuntimeClient;
 use ui::AppView;
 
 gpui_kit::actions!(app, [About, CheckForUpdates, CloseWindow, Quit]);
 
+struct AppRuntimeBackend(RuntimeClient);
+
+impl Global for AppRuntimeBackend {}
+
+fn parse_host_pid(args: &[String]) -> Option<i32> {
+    args.windows(2)
+        .find(|pair| pair[0] == "--host-pid")
+        .and_then(|pair| pair[1].parse::<i32>().ok())
+        .filter(|&pid| pid > 1)
+}
+
 fn main() {
-    let host_control_launch = std::env::args().any(|arg| arg == "--host-control");
+    let args: Vec<String> = std::env::args().collect();
+    let host_control_launch = args.iter().any(|arg| arg == "--host-control");
+    #[cfg(target_os = "macos")]
+    let ui_window_launch = args.iter().any(|arg| arg == "--ui-window");
+
     myproxy::log::init();
+
+    #[cfg(target_os = "macos")]
+    if ui_window_launch {
+        run_ephemeral_ui_window(parse_host_pid(&args));
+        return;
+    }
+
     let _instance_guard = match myproxy::instance::InstanceGuard::acquire() {
         Ok(Some(guard)) => guard,
         Ok(None) => {
             myproxy::log::info("main", "another myproxy instance is already running");
+            if !host_control_launch {
+                let _ = host_control::request_open_window();
+            }
             return;
         }
         Err(err) => {
@@ -58,10 +88,18 @@ fn main() {
         strategy.mixed_port,
     );
     Supervisor::shared().sync_wanted_on_launch();
+
+    #[cfg(target_os = "macos")]
+    if lite {
+        lite_host::run(strategy, host_control_launch);
+        return;
+    }
+
     let show_window = !host_control_launch && !lite && !strategy.silent_launch;
     let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
     app.on_reopen(show_main_window);
     app.run(move |cx| {
+        cx.set_global(AppRuntimeBackend(RuntimeClient::local()));
         gpui_kit::init(cx);
         install_app_menu(cx);
         appearance::apply_saved(None, cx);
@@ -71,10 +109,16 @@ fn main() {
                 set_accessory(true);
             }
             tray::install(cx);
+            host_control::set_host_actions(host_control::HostActions {
+                open_window: std::sync::Arc::new(tray::request_open_window),
+                check_updates: std::sync::Arc::new(sparkle::check),
+                set_update_channel: std::sync::Arc::new(sparkle::set_channel),
+                on_shutdown_succeeded: std::sync::Arc::new(|| std::process::exit(0)),
+            });
         }
         sparkle::set_channel(strategy.update_channel.unwrap_or_default());
         sparkle::init();
-        if let Err(err) = myproxy::host_control::start() {
+        if let Err(err) = host_control::start() {
             myproxy::log::error("host-control", format!("start failed: {err:#}"));
         }
         cx.on_window_closed(move |cx, _| {
@@ -112,6 +156,54 @@ fn main() {
     });
 }
 
+#[cfg(target_os = "macos")]
+fn run_ephemeral_ui_window(host_pid: Option<i32>) {
+    let strategy = Strategy::load().unwrap_or_default();
+    myproxy::log::set_developer(strategy.developer_mode);
+    myproxy::log::info("ui-window", format!("start host_pid={host_pid:?}"));
+
+    if let Some(pid) = host_pid {
+        // Exit immediately if the parent Lite Host is already gone or exits later.
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            myproxy::log::info("ui-window", format!("host pid={pid} already exited"));
+            return;
+        }
+        myproxy::process::watch_pid_exit(pid, move |exited| {
+            myproxy::log::info("ui-window", format!("host pid={exited} exited; closing UI"));
+            std::process::exit(0);
+        });
+    }
+
+    let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
+    app.on_reopen(show_main_window);
+    app.run(move |cx| {
+        cx.set_global(AppRuntimeBackend(RuntimeClient::remote()));
+        gpui_kit::init(cx);
+        install_app_menu(cx);
+        appearance::apply_saved(None, cx);
+        set_accessory(false);
+        cx.on_window_closed(move |cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        cx.spawn(async move |cx| {
+            cx.update(|cx| {
+                cx.activate(true);
+                open_main_window(cx);
+            });
+        })
+        .detach();
+    });
+}
+
+fn runtime_client_from(cx: &App) -> RuntimeClient {
+    cx.try_global::<AppRuntimeBackend>()
+        .map(|backend| backend.0.clone())
+        .unwrap_or_else(RuntimeClient::local)
+}
+
 fn window_options() -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds {
@@ -124,10 +216,11 @@ fn window_options() -> WindowOptions {
 }
 
 fn open_main_window(cx: &mut App) {
-    Supervisor::set_ui_visible(true);
+    let client = runtime_client_from(cx);
+    client.set_ui_visible(true);
     cx.open_window(window_options(), |window, cx| {
         window.set_window_title("MyProxy");
-        let view = cx.new(|cx| AppView::new(window, cx));
+        let view = cx.new(|cx| AppView::new(window, cx, client));
         cx.new(|cx| Root::new(view, window, cx))
     })
     .expect("failed to open window");
@@ -135,21 +228,22 @@ fn open_main_window(cx: &mut App) {
 
 fn install_app_menu(cx: &mut App) {
     cx.on_action(|_: &About, _cx| show_about());
-    cx.on_action(|_: &CheckForUpdates, _cx| sparkle::check());
+    cx.on_action(|_: &CheckForUpdates, cx| runtime_client_from(cx).check_for_updates());
     cx.on_action(|_: &CloseWindow, cx| close_window(cx));
     cx.on_action(|_: &Quit, cx| quit_app(cx));
     cx.bind_keys([
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-q", Quit, None),
     ]);
-    cx.set_menus([Menu::new("MyProxy").items([
-        MenuItem::action("About MyProxy", About),
-        MenuItem::action("Check for Updates…", CheckForUpdates).disabled(!sparkle::available()),
-        MenuItem::separator(),
-        MenuItem::action("Quit MyProxy", Quit),
-    ]), Menu::new("Window").items([
-        MenuItem::action("Close Window", CloseWindow),
-    ])]);
+    cx.set_menus([
+        Menu::new("MyProxy").items([
+            MenuItem::action("About MyProxy", About),
+            MenuItem::action("Check for Updates…", CheckForUpdates).disabled(!sparkle::available()),
+            MenuItem::separator(),
+            MenuItem::action("Quit MyProxy", Quit),
+        ]),
+        Menu::new("Window").items([MenuItem::action("Close Window", CloseWindow)]),
+    ]);
 }
 
 pub(crate) fn show_about() {
@@ -175,10 +269,11 @@ pub(crate) fn quit_app(cx: &mut App) {
     if QUITTING.swap(true, Ordering::SeqCst) {
         return;
     }
+    let client = runtime_client_from(cx);
     cx.spawn(async move |cx| {
         let result = cx
             .background_executor()
-            .spawn(async move { Supervisor::shared().shutdown() })
+            .spawn(async move { client.shutdown() })
             .await;
         cx.update(|cx| match result {
             Ok(()) => cx.quit(),

@@ -17,6 +17,13 @@ use myproxy::strategy::Strategy;
 use myproxy::supervisor::{OperationState, Supervisor};
 
 static DISPATCHING: AtomicBool = AtomicBool::new(false);
+static TRAY_UI_QUEUE: std::sync::OnceLock<Arc<WakeQueue<TraySignal>>> = std::sync::OnceLock::new();
+
+pub fn request_open_window() {
+    if let Some(queue) = TRAY_UI_QUEUE.get() {
+        queue.push(TraySignal::OpenWindow);
+    }
+}
 
 struct TrayKeepAlive {
     tray: TrayIcon,
@@ -40,6 +47,7 @@ enum TraySignal {
     Menu(MenuEvent),
     Face(MenuFace),
     StateChanged,
+    OpenWindow,
 }
 
 /// Zero-dependency event-driven async queue that wakes GPUI tasks immediately
@@ -171,6 +179,7 @@ pub fn install(cx: &mut App) {
     }
 
     let ui_queue = WakeQueue::<TraySignal>::new();
+    let _ = TRAY_UI_QUEUE.set(Arc::clone(&ui_queue));
     let health_wake = WakeSignal::new();
 
     // Push OS tray/menu events directly into the async queue (0 idle wakeups/sec).
@@ -237,12 +246,14 @@ pub fn install(cx: &mut App) {
         let mut menus = Vec::new();
         let mut latest_face: Option<MenuFace> = None;
         let mut state_changed = false;
+        let mut open_window = false;
         for signal in signals {
             match signal {
                 TraySignal::Icon(ev) => clicks.push(ev),
                 TraySignal::Menu(ev) => menus.push(ev),
                 TraySignal::Face(face) => latest_face = Some(face),
                 TraySignal::StateChanged => state_changed = true,
+                TraySignal::OpenWindow => open_window = true,
             }
         }
 
@@ -260,11 +271,14 @@ pub fn install(cx: &mut App) {
             }
         }
 
-        if clicks.is_empty() && menus.is_empty() && latest_face.is_none() {
+        if clicks.is_empty() && menus.is_empty() && latest_face.is_none() && !open_window {
             continue;
         }
 
         cx.update(|cx| {
+            if open_window {
+                crate::show_main_window(cx);
+            }
             for event in clicks {
                 handle_tray_event(event, cx);
             }
