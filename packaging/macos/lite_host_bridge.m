@@ -26,11 +26,14 @@ enum {
 
 typedef void (*MyproxyLiteActionCallback)(int32_t action, int32_t arg);
 typedef void (*MyproxyLitePopulateCallback)(void);
+typedef void (*MyproxyLiteReadyCallback)(void);
 typedef void (*MyproxyLiteMainCallback)(void *ctx);
 
 static MyproxyLiteActionCallback gActionCallback = NULL;
 static MyproxyLitePopulateCallback gPopulateCallback = NULL;
+static MyproxyLiteReadyCallback gReadyCallback = NULL;
 static BOOL gAllowTerminate = NO;
+static BOOL gTerminateReplyPending = NO;
 
 static NSImage *MyproxyCreateTemplateIcon(void) {
     NSSize size = NSMakeSize(18.0, 18.0);
@@ -195,9 +198,7 @@ static MyproxyLiteHostController *gController = nil;
                         (event.type == NSEventTypeRightMouseUp ||
                          (event.modifierFlags & NSEventModifierFlagControl) != 0);
     if (isRightClick) {
-        if (gPopulateCallback != NULL) {
-            gPopulateCallback();
-        }
+        // menuWillOpen: invokes gPopulateCallback once right before display.
         self.statusItem.menu = self.menu;
         [self.statusItem.button performClick:nil];
         self.statusItem.menu = nil;
@@ -296,6 +297,13 @@ static MyproxyLiteHostController *gController = nil;
     }
 }
 
+- (void)applicationDidFinishLaunching:(NSNotification *)notification {
+    (void)notification;
+    if (gReadyCallback != NULL) {
+        gReadyCallback();
+    }
+}
+
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
     (void)sender;
     (void)flag;
@@ -310,28 +318,29 @@ static MyproxyLiteHostController *gController = nil;
     if (gAllowTerminate) {
         return NSTerminateNow;
     }
+    gTerminateReplyPending = YES;
     if (gActionCallback != NULL) {
         gActionCallback(MYPROXY_LITE_ACTION_QUIT, 0);
     }
-    return NSTerminateCancel;
+    return NSTerminateLater;
 }
 
 @end
 
 void myproxy_lite_host_run(MyproxyLiteActionCallback action_cb,
-                           MyproxyLitePopulateCallback populate_cb) {
+                           MyproxyLitePopulateCallback populate_cb,
+                           MyproxyLiteReadyCallback ready_cb) {
     @autoreleasepool {
         gActionCallback = action_cb;
         gPopulateCallback = populate_cb;
+        gReadyCallback = ready_cb;
         gAllowTerminate = NO;
+        gTerminateReplyPending = NO;
 
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
         gController = [[MyproxyLiteHostController alloc] init];
         app.delegate = gController;
-        if (gPopulateCallback != NULL) {
-            gPopulateCallback();
-        }
         [app run];
     }
 }
@@ -399,7 +408,23 @@ void myproxy_lite_host_terminate(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         @autoreleasepool {
             gAllowTerminate = YES;
-            [NSApp terminate:nil];
+            if (gTerminateReplyPending) {
+                gTerminateReplyPending = NO;
+                [NSApp replyToApplicationShouldTerminate:YES];
+            } else {
+                [NSApp terminate:nil];
+            }
+        }
+    });
+}
+
+void myproxy_lite_host_cancel_terminate(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            if (gTerminateReplyPending) {
+                gTerminateReplyPending = NO;
+                [NSApp replyToApplicationShouldTerminate:NO];
+            }
         }
     });
 }

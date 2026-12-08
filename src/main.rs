@@ -27,6 +27,7 @@ struct AppRuntimeBackend(RuntimeClient);
 
 impl Global for AppRuntimeBackend {}
 
+#[cfg(target_os = "macos")]
 fn parse_host_pid(args: &[String]) -> Option<i32> {
     args.windows(2)
         .find(|pair| pair[0] == "--host-pid")
@@ -113,7 +114,7 @@ fn main() {
                 open_window: std::sync::Arc::new(tray::request_open_window),
                 check_updates: std::sync::Arc::new(sparkle::check),
                 set_update_channel: std::sync::Arc::new(sparkle::set_channel),
-                on_shutdown_succeeded: std::sync::Arc::new(|| std::process::exit(0)),
+                on_shutdown_succeeded: std::sync::Arc::new(tray::request_quit),
             });
         }
         sparkle::set_channel(strategy.update_channel.unwrap_or_default());
@@ -163,15 +164,20 @@ fn run_ephemeral_ui_window(host_pid: Option<i32>) {
     myproxy::log::info("ui-window", format!("start host_pid={host_pid:?}"));
 
     if let Some(pid) = host_pid {
-        // Exit immediately if the parent Lite Host is already gone or exits later.
-        if unsafe { libc::kill(pid, 0) } != 0 {
+        // `--ui-window` is spawned as a direct child of Lite Host, so checking
+        // `getppid()` avoids PID-reuse false positives when the Host already exited.
+        if unsafe { libc::getppid() } != pid {
             myproxy::log::info("ui-window", format!("host pid={pid} already exited"));
             return;
         }
-        myproxy::process::watch_pid_exit(pid, move |exited| {
+        let armed = myproxy::process::watch_pid_exit(pid, move |exited| {
             myproxy::log::info("ui-window", format!("host pid={exited} exited; closing UI"));
             std::process::exit(0);
         });
+        if !armed && unsafe { libc::getppid() } != pid {
+            myproxy::log::info("ui-window", format!("host pid={pid} exited before watch armed"));
+            return;
+        }
     }
 
     let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
@@ -217,7 +223,6 @@ fn window_options() -> WindowOptions {
 
 fn open_main_window(cx: &mut App) {
     let client = runtime_client_from(cx);
-    client.set_ui_visible(true);
     cx.open_window(window_options(), |window, cx| {
         window.set_window_title("MyProxy");
         let view = cx.new(|cx| AppView::new(window, cx, client));

@@ -25,6 +25,12 @@ pub fn request_open_window() {
     }
 }
 
+pub fn request_quit() {
+    if let Some(queue) = TRAY_UI_QUEUE.get() {
+        queue.push(TraySignal::Quit);
+    }
+}
+
 struct TrayKeepAlive {
     tray: TrayIcon,
     status: MenuItem,
@@ -48,6 +54,7 @@ enum TraySignal {
     Face(MenuFace),
     StateChanged,
     OpenWindow,
+    Quit,
 }
 
 /// Zero-dependency event-driven async queue that wakes GPUI tasks immediately
@@ -247,6 +254,7 @@ pub fn install(cx: &mut App) {
         let mut latest_face: Option<MenuFace> = None;
         let mut state_changed = false;
         let mut open_window = false;
+        let mut quit_now = false;
         for signal in signals {
             match signal {
                 TraySignal::Icon(ev) => clicks.push(ev),
@@ -254,6 +262,7 @@ pub fn install(cx: &mut App) {
                 TraySignal::Face(face) => latest_face = Some(face),
                 TraySignal::StateChanged => state_changed = true,
                 TraySignal::OpenWindow => open_window = true,
+                TraySignal::Quit => quit_now = true,
             }
         }
 
@@ -271,11 +280,20 @@ pub fn install(cx: &mut App) {
             }
         }
 
-        if clicks.is_empty() && menus.is_empty() && latest_face.is_none() && !open_window {
+        if clicks.is_empty()
+            && menus.is_empty()
+            && latest_face.is_none()
+            && !open_window
+            && !quit_now
+        {
             continue;
         }
 
         cx.update(|cx| {
+            if quit_now {
+                cx.quit();
+                return;
+            }
             if open_window {
                 crate::show_main_window(cx);
             }

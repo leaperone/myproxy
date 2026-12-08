@@ -42,6 +42,7 @@ extern "C" {
     fn myproxy_lite_host_run(
         action_cb: extern "C" fn(i32, i32),
         populate_cb: extern "C" fn(),
+        ready_cb: extern "C" fn(),
     );
     fn myproxy_lite_host_update_menu(state: *const MyproxyLiteMenuState);
     fn myproxy_lite_host_show_about();
@@ -50,17 +51,29 @@ extern "C" {
         message: *const std::os::raw::c_char,
     );
     fn myproxy_lite_host_terminate();
+    fn myproxy_lite_host_cancel_terminate();
     fn myproxy_lite_host_activate_pid(pid: i32) -> i32;
     #[allow(dead_code)]
     fn myproxy_lite_host_dispatch_main(callback: extern "C" fn(*mut c_void), ctx: *mut c_void);
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct CachedMenuSnapshot {
+    status: String,
+    toggle: String,
+    tooltip: String,
+    busy: bool,
+    mixed_mode: i32,
+    extension_mode: i32,
+    extension_enabled: bool,
 }
 
 static DISPATCHING: AtomicBool = AtomicBool::new(false);
 static QUITTING: AtomicBool = AtomicBool::new(false);
 static HEALTH_SIGNAL: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
 static UI_CHILD: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
-static LAST_MENU_KEY: OnceLock<Mutex<Option<(String, String, bool, i32, i32, bool)>>> =
-    OnceLock::new();
+static CACHED_MENU: OnceLock<Mutex<Option<CachedMenuSnapshot>>> = OnceLock::new();
+static STARTUP_CHANNEL: OnceLock<myproxy::updates::UpdateChannel> = OnceLock::new();
 
 fn health_signal() -> &'static (Mutex<u64>, Condvar) {
     HEALTH_SIGNAL.get_or_init(|| (Mutex::new(0), Condvar::new()))
@@ -101,7 +114,7 @@ fn sanitize_c_string(text: &str) -> CString {
     CString::new(text.replace('\0', " ")).unwrap_or_else(|_| CString::new("").expect("empty"))
 }
 
-fn push_menu_state(include_extension_ffi: bool) {
+fn compute_menu_snapshot() -> CachedMenuSnapshot {
     let supervisor = Supervisor::shared();
     let operation = supervisor.operation_state();
     let busy = operation.is_busy() || DISPATCHING.load(Ordering::Acquire);
@@ -117,12 +130,8 @@ fn push_menu_state(include_extension_ffi: bool) {
         _ if health.ready && runtime.is_some() => {
             let automatic_enabled = supervisor.applied_system_extension();
             let automatic = if automatic_enabled {
-                if include_extension_ffi {
-                    let extension = network_extension::status();
-                    crate::runtime_labels::automatic_proxy_status(&extension, true)
-                } else {
-                    "已开启"
-                }
+                let extension = network_extension::status();
+                crate::runtime_labels::automatic_proxy_status(&extension, true)
             } else {
                 "未开启"
             };
@@ -152,48 +161,76 @@ fn push_menu_state(include_extension_ffi: bool) {
         "断开"
     } else {
         "连接"
-    };
-    let tooltip = format!("MyProxy · {status}");
-
-    let strategy = Strategy::load().unwrap_or_default();
-    let mixed_mode = mode_to_tag(strategy.mixed_mode);
-    let extension_mode = mode_to_tag(strategy.extension_mode);
-    let extension_enabled = strategy.system_extension;
-    let key = (
-        status.clone(),
-        toggle.to_string(),
-        busy,
-        mixed_mode,
-        extension_mode,
-        extension_enabled,
-    );
-    {
-        let mut last = LAST_MENU_KEY
-            .get_or_init(|| Mutex::new(None))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if !include_extension_ffi && last.as_ref() == Some(&key) {
-            return;
-        }
-        *last = Some(key);
     }
+    .to_string();
+    let tooltip = format!("MyProxy · {status}");
+    let strategy = Strategy::load().unwrap_or_default();
+    CachedMenuSnapshot {
+        status,
+        toggle,
+        tooltip,
+        busy,
+        mixed_mode: mode_to_tag(strategy.mixed_mode),
+        extension_mode: mode_to_tag(strategy.extension_mode),
+        extension_enabled: strategy.system_extension,
+    }
+}
 
-    let c_status = sanitize_c_string(&status);
-    let c_toggle = sanitize_c_string(toggle);
-    let c_tooltip = sanitize_c_string(&tooltip);
+fn apply_menu_snapshot(snap: &CachedMenuSnapshot) {
+    let c_status = sanitize_c_string(&snap.status);
+    let c_toggle = sanitize_c_string(&snap.toggle);
+    let c_tooltip = sanitize_c_string(&snap.tooltip);
     let state = MyproxyLiteMenuState {
         status_text: c_status.as_ptr(),
         toggle_text: c_toggle.as_ptr(),
         tooltip: c_tooltip.as_ptr(),
-        busy: i32::from(busy),
+        busy: i32::from(snap.busy),
         updates_available: i32::from(crate::sparkle::available()),
-        mixed_mode,
-        extension_mode,
-        extension_enabled: i32::from(extension_enabled),
+        mixed_mode: snap.mixed_mode,
+        extension_mode: snap.extension_mode,
+        extension_enabled: i32::from(snap.extension_enabled),
     };
     unsafe {
         myproxy_lite_host_update_menu(&state);
     }
+}
+
+/// Computes menu state off the main thread and pushes to AppKit only when changed
+/// (or when `force` is set).
+fn refresh_menu_state_bg(force: bool) {
+    let snap = compute_menu_snapshot();
+    {
+        let mut cache = CACHED_MENU
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !force && cache.as_ref() == Some(&snap) {
+            return;
+        }
+        *cache = Some(snap.clone());
+    }
+    apply_menu_snapshot(&snap);
+}
+
+/// Fast non-blocking menu population called on the AppKit main thread inside
+/// `menuWillOpen:`. Reads the cached snapshot immediately (zero disk/FFI stall)
+/// and triggers an asynchronous background refresh so any external changes
+/// appear without blocking menu display.
+fn populate_menu_from_cache() {
+    let cached = CACHED_MENU
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(snap) = cached {
+        apply_menu_snapshot(&snap);
+    }
+    let _ = std::thread::Builder::new()
+        .name("lite-menu-refresh".into())
+        .spawn(|| {
+            process::set_thread_utility_qos();
+            refresh_menu_state_bg(true);
+        });
 }
 
 pub fn open_or_focus_ui_window() {
@@ -201,10 +238,23 @@ pub fn open_or_focus_ui_window() {
     if let Some(child) = slot.as_mut() {
         match child.try_wait() {
             Ok(None) => {
+                // Child is already alive (possibly still finishing AppKit startup);
+                // never spawn a duplicate or leak this Child handle.
                 let pid = child.id() as i32;
-                if unsafe { myproxy_lite_host_activate_pid(pid) } != 0 {
-                    return;
+                drop(slot);
+                if unsafe { myproxy_lite_host_activate_pid(pid) } == 0 {
+                    let _ = std::thread::Builder::new()
+                        .name("lite-activate-retry".into())
+                        .spawn(move || {
+                            for _ in 0..8 {
+                                std::thread::sleep(std::time::Duration::from_millis(120));
+                                if unsafe { myproxy_lite_host_activate_pid(pid) } != 0 {
+                                    return;
+                                }
+                            }
+                        });
                 }
+                return;
             }
             Ok(Some(_)) | Err(_) => {
                 *slot = None;
@@ -278,11 +328,11 @@ fn spawn_toggle_or_apply(apply: bool) {
         return;
     }
     let disconnect = !apply && Supervisor::shared().wanted();
-    push_menu_state(false);
     let _ = std::thread::Builder::new()
         .name("lite-action".into())
         .spawn(move || {
             process::set_thread_utility_qos();
+            refresh_menu_state_bg(false);
             let supervisor = Supervisor::shared();
             let result = if disconnect {
                 supervisor.disconnect()
@@ -317,11 +367,11 @@ fn spawn_set_mode(is_extension: bool, tag: i32) {
     if Supervisor::shared().is_busy() || DISPATCHING.swap(true, Ordering::AcqRel) {
         return;
     }
-    push_menu_state(false);
     let _ = std::thread::Builder::new()
         .name("lite-mode-switch".into())
         .spawn(move || {
             process::set_thread_utility_qos();
+            refresh_menu_state_bg(false);
             let result: anyhow::Result<()> = (|| {
                 let mut strategy = Strategy::load()?;
                 let changed = if is_extension {
@@ -377,6 +427,7 @@ fn spawn_safe_quit() {
                     "{err:#}\n请检查设置中的接管状态，再重试退出。"
                 ));
                 unsafe {
+                    myproxy_lite_host_cancel_terminate();
                     myproxy_lite_host_show_error_alert(title.as_ptr(), msg.as_ptr());
                 }
             }
@@ -384,7 +435,14 @@ fn spawn_safe_quit() {
 }
 
 extern "C" fn on_menu_populate() {
-    push_menu_state(true);
+    populate_menu_from_cache();
+}
+
+extern "C" fn on_app_did_finish_launching() {
+    if let Some(&channel) = STARTUP_CHANNEL.get() {
+        crate::sparkle::set_channel(channel);
+    }
+    crate::sparkle::init();
 }
 
 extern "C" fn on_menu_action(action: i32, arg: i32) {
@@ -416,7 +474,7 @@ fn start_event_driven_health_loop() {
                 if wanted && !supervisor.is_busy() {
                     supervisor.observe();
                 }
-                push_menu_state(false);
+                refresh_menu_state_bg(false);
 
                 let delay = supervisor.next_lite_health_delay();
                 let (lock, cvar) = health_signal();
@@ -456,8 +514,7 @@ pub fn run(strategy: Strategy, host_control_launch: bool) {
         }),
     });
 
-    crate::sparkle::set_channel(strategy.update_channel.unwrap_or_default());
-    crate::sparkle::init();
+    let _ = STARTUP_CHANNEL.set(strategy.update_channel.unwrap_or_default());
 
     if let Err(err) = host_control::start() {
         myproxy::log::error("host-control", format!("start failed: {err:#}"));
@@ -478,6 +535,10 @@ pub fn run(strategy: Strategy, host_control_launch: bool) {
     }
 
     unsafe {
-        myproxy_lite_host_run(on_menu_action, on_menu_populate);
+        myproxy_lite_host_run(
+            on_menu_action,
+            on_menu_populate,
+            on_app_did_finish_launching,
+        );
     }
 }

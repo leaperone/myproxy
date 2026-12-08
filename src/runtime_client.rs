@@ -2,15 +2,24 @@
 //! in classic single-process mode (`Local`) and as an ephemeral `--ui-window`
 //! child process talking to the signed Lite Host over `host_control` (`Remote`).
 
+#[cfg(target_os = "macos")]
 use std::collections::HashMap;
 use std::sync::Arc;
+#[cfg(target_os = "macos")]
+use std::sync::{Condvar, Mutex, OnceLock};
 
-use anyhow::{bail, Result};
+#[cfg(target_os = "macos")]
+use anyhow::bail;
+use anyhow::Result;
 
 use myproxy::catalog::Catalog;
 use myproxy::controller::{self, LiveNeed, LiveSnapshot, TrafficSnapshot};
-use myproxy::host_control::{self, UiRequest, UiResponse, UiStateSnapshot};
-use myproxy::network_extension::{self, ActivityProcess, DnsPhase, Phase, RuntimeStatus};
+#[cfg(target_os = "macos")]
+use myproxy::host_control::{UiRequest, UiResponse};
+use myproxy::host_control::{self, UiStateSnapshot};
+#[cfg(target_os = "macos")]
+use myproxy::network_extension::{ActivityProcess, DnsPhase, Phase};
+use myproxy::network_extension::{self, RuntimeStatus};
 use myproxy::strategy::Strategy;
 use myproxy::supervisor::{OperationState, RuntimeIdentity, Supervisor};
 use myproxy::updates::UpdateChannel;
@@ -194,13 +203,7 @@ impl RuntimeClient {
         match self {
             Self::Local(_) => Supervisor::set_ui_visible(visible),
             #[cfg(target_os = "macos")]
-            Self::Remote => {
-                let _ = std::thread::Builder::new()
-                    .name("ui-visibility".into())
-                    .spawn(move || {
-                        let _ = host_control::ui_request(UiRequest::SetUiVisible { visible });
-                    });
-            }
+            Self::Remote => enqueue_remote_ui_visibility(visible),
         }
     }
 
@@ -264,6 +267,41 @@ impl RuntimeClient {
             }
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn enqueue_remote_ui_visibility(visible: bool) {
+    static VISIBILITY_QUEUE: OnceLock<(Mutex<(u64, bool)>, Condvar)> = OnceLock::new();
+    let (lock, cvar) = VISIBILITY_QUEUE.get_or_init(|| {
+        let pair = (Mutex::new((0u64, false)), Condvar::new());
+        let _ = std::thread::Builder::new()
+            .name("ui-visibility-worker".into())
+            .spawn(|| {
+                myproxy::process::set_thread_utility_qos();
+                let mut sent_seq = 0u64;
+                loop {
+                    let Some((lock, cvar)) = VISIBILITY_QUEUE.get() else {
+                        return;
+                    };
+                    let (next_seq, next_visible) = {
+                        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let guard = cvar
+                            .wait_while(guard, |(seq, _)| *seq == sent_seq)
+                            .unwrap_or_else(|e| e.into_inner());
+                        *guard
+                    };
+                    sent_seq = next_seq;
+                    let _ = host_control::ui_request(UiRequest::SetUiVisible {
+                        visible: next_visible,
+                    });
+                }
+            });
+        pair
+    });
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    guard.0 = guard.0.wrapping_add(1);
+    guard.1 = visible;
+    cvar.notify_one();
 }
 
 #[cfg(target_os = "macos")]

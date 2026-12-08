@@ -477,50 +477,53 @@ mod exit_monitor {
         let Some(monitor) = MONITOR.get_or_init(init).as_ref() else {
             return false;
         };
-        let should_register = {
+        let immediate_callbacks = {
             let mut guard = monitor.callbacks.lock().unwrap_or_else(|e| e.into_inner());
             let entry = guard.entry(pid).or_default();
             let first = entry.is_empty();
             entry.push(on_exit);
-            first
-        };
-        if !should_register {
-            return true;
-        }
-        let change = libc::kevent {
-            ident: pid as libc::uintptr_t,
-            filter: libc::EVFILT_PROC,
-            flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_ONESHOT,
-            fflags: libc::NOTE_EXIT,
-            data: 0,
-            udata: std::ptr::null_mut(),
-        };
-        let result = unsafe {
-            libc::kevent(
-                monitor.kq,
-                &change,
-                1,
-                std::ptr::null_mut(),
-                0,
-                std::ptr::null(),
-            )
-        };
-        if result < 0 {
-            let err = std::io::Error::last_os_error();
-            let callbacks = {
-                let mut guard = monitor.callbacks.lock().unwrap_or_else(|e| e.into_inner());
-                guard.remove(&pid)
-            };
-            if err.raw_os_error() == Some(libc::ESRCH) {
-                if let Some(callbacks) = callbacks {
-                    for cb in callbacks {
-                        cb(pid);
-                    }
-                }
+            if !first {
+                return true;
             }
-            return false;
+            let change = libc::kevent {
+                ident: pid as libc::uintptr_t,
+                filter: libc::EVFILT_PROC,
+                flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_ONESHOT,
+                fflags: libc::NOTE_EXIT,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
+            let result = unsafe {
+                libc::kevent(
+                    monitor.kq,
+                    &change,
+                    1,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            if result == 0 {
+                return true;
+            }
+            let err = std::io::Error::last_os_error();
+            let callbacks = guard.remove(&pid);
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                callbacks
+            } else {
+                crate::log::warn(
+                    "process",
+                    format!("kqueue EVFILT_PROC watch pid={pid} failed: {err}"),
+                );
+                None
+            }
+        };
+        if let Some(callbacks) = immediate_callbacks {
+            for cb in callbacks {
+                cb(pid);
+            }
         }
-        true
+        false
     }
 }
 

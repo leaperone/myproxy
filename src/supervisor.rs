@@ -50,10 +50,12 @@ fn watch_core_pid(pid: i32) {
     if WATCHED_CORE_PID.swap(pid, Ordering::AcqRel) == pid {
         return;
     }
-    process::watch_pid_exit(pid, move |exited| {
+    if !process::watch_pid_exit(pid, move |exited| {
         let _ = WATCHED_CORE_PID.compare_exchange(exited, 0, Ordering::AcqRel, Ordering::Acquire);
         Supervisor::notify_state_changed();
-    });
+    }) {
+        let _ = WATCHED_CORE_PID.compare_exchange(pid, 0, Ordering::AcqRel, Ordering::Acquire);
+    }
 }
 
 /// Computes the adaptive health-check delay for the pure event-driven Lite Host.
