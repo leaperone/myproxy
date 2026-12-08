@@ -59,7 +59,9 @@ private final class FDCloseGate: @unchecked Sendable {
 ///
 /// Reusing a bounded set of serial queues avoids creating thousands of
 /// per-connection DispatchQueues under high concurrency while providing each
-/// queue with a dedicated, lock-free reusable 64 KiB read scratch buffer.
+/// queue with a dedicated, lock-free reusable 64 KiB read scratch buffer,
+/// least-loaded stripe selection, and a single coalesced idle-sweep timer per
+/// active stripe (replacing thousands of per-flow DispatchSourceTimers).
 public final class LoopbackRelayQueuePool: @unchecked Sendable {
     public static let shared = LoopbackRelayQueuePool()
 
@@ -80,28 +82,262 @@ public final class LoopbackRelayQueuePool: @unchecked Sendable {
         }
     }
 
+    public struct IdleRegistration: Sendable {
+        public let id: UUID
+        let stripeIndex: Int
+    }
+
+    /// Holds an active relay's slot on one pool stripe so new relays prefer
+    /// least-loaded stripes. Automatically releases on `release()` or `deinit`.
+    public final class StripeLease: @unchecked Sendable {
+        public let queue: DispatchQueue
+        public let stripeIndex: Int
+        private weak var pool: LoopbackRelayQueuePool?
+        private let lock = NSLock()
+        private var released = false
+
+        init(pool: LoopbackRelayQueuePool, stripeIndex: Int, queue: DispatchQueue) {
+            self.pool = pool
+            self.stripeIndex = stripeIndex
+            self.queue = queue
+        }
+
+        public func release() {
+            lock.lock()
+            guard !released else {
+                lock.unlock()
+                return
+            }
+            released = true
+            lock.unlock()
+            pool?.decrementLoad(stripeIndex: stripeIndex)
+        }
+
+        deinit {
+            release()
+        }
+    }
+
+    private struct IdleEntry {
+        let lastActivity: () -> UInt64
+        let timeoutNanoseconds: () -> UInt64
+        let onTimeout: () -> Void
+    }
+
+    private final class StripeTimerState: @unchecked Sendable {
+        let queue: DispatchQueue
+        var entries: [UUID: IdleEntry] = [:]
+        var timer: DispatchSourceTimer?
+        var currentIntervalNanoseconds: UInt64 = 0
+
+        init(queue: DispatchQueue) {
+            self.queue = queue
+        }
+
+        func register(
+            id: UUID,
+            lastActivity: @escaping () -> UInt64,
+            timeoutNanoseconds: @escaping () -> UInt64,
+            onTimeout: @escaping () -> Void,
+            sweepIntervalNanoseconds: UInt64
+        ) {
+            entries[id] = IdleEntry(
+                lastActivity: lastActivity,
+                timeoutNanoseconds: timeoutNanoseconds,
+                onTimeout: onTimeout
+            )
+            ensureTimer(intervalNanoseconds: sweepIntervalNanoseconds)
+        }
+
+        func unregister(id: UUID) {
+            entries.removeValue(forKey: id)
+            if entries.isEmpty {
+                timer?.cancel()
+                timer = nil
+                currentIntervalNanoseconds = 0
+                if entries.capacity > 64 {
+                    entries.removeAll(keepingCapacity: false)
+                }
+            }
+        }
+
+        private func ensureTimer(intervalNanoseconds: UInt64) {
+            let interval = max(50_000_000, intervalNanoseconds)
+            if timer != nil, interval >= currentIntervalNanoseconds {
+                return
+            }
+            timer?.cancel()
+            let source = DispatchSource.makeTimerSource(queue: queue)
+            let clamped = Int(min(interval, UInt64(Int.max)))
+            let leeway = Int(min(interval / 4, 1_000_000_000))
+            source.schedule(
+                deadline: .now() + .nanoseconds(clamped),
+                repeating: .nanoseconds(clamped),
+                leeway: .nanoseconds(leeway)
+            )
+            source.setEventHandler { [weak self] in
+                self?.sweep()
+            }
+            timer = source
+            currentIntervalNanoseconds = interval
+            source.resume()
+        }
+
+        func sweep() {
+            guard !entries.isEmpty else {
+                timer?.cancel()
+                timer = nil
+                currentIntervalNanoseconds = 0
+                return
+            }
+            let now = DispatchTime.now().uptimeNanoseconds
+            var expired: [(UUID, () -> Void)] = []
+            for (id, entry) in entries {
+                let last = entry.lastActivity()
+                if last == 0 { continue }
+                let elapsed = now >= last ? now - last : 0
+                if elapsed >= entry.timeoutNanoseconds() {
+                    expired.append((id, entry.onTimeout))
+                }
+            }
+            for (id, callback) in expired {
+                entries.removeValue(forKey: id)
+                callback()
+            }
+            if entries.isEmpty {
+                timer?.cancel()
+                timer = nil
+                currentIntervalNanoseconds = 0
+                if entries.capacity > 64 {
+                    entries.removeAll(keepingCapacity: false)
+                }
+            }
+        }
+    }
+
     private let queues: [DispatchQueue]
+    private let stripeTimers: [StripeTimerState]
     private let lock = NSLock()
+    private var stripeLoads: [Int]
     private var nextIndex = 0
 
     public init(stripeCount: Int? = nil, labelPrefix: String = "com.leaperone.myproxy.relay-pool") {
         let count = max(1, stripeCount ?? max(4, min(16, ProcessInfo.processInfo.activeProcessorCount * 2)))
         var created: [DispatchQueue] = []
+        var timers: [StripeTimerState] = []
         created.reserveCapacity(count)
+        timers.reserveCapacity(count)
         for index in 0 ..< count {
             let queue = DispatchQueue(label: "\(labelPrefix).\(index)", qos: .userInitiated)
             queue.setSpecific(key: Self.scratchKey, value: ScratchBufferBox(capacity: Self.scratchBufferCapacity))
             created.append(queue)
+            timers.append(StripeTimerState(queue: queue))
         }
         queues = created
+        stripeTimers = timers
+        stripeLoads = Array(repeating: 0, count: count)
+    }
+
+    public var stripeCount: Int { queues.count }
+
+    /// Acquires a lease on the currently least-loaded stripe, breaking ties by
+    /// rotating index so concurrent short-lived relays still spread evenly.
+    public func acquireLeastLoadedStripe() -> StripeLease {
+        lock.lock()
+        let count = queues.count
+        var bestIndex = nextIndex
+        var bestLoad = stripeLoads[bestIndex]
+        if count > 1 {
+            for offset in 1 ..< count {
+                let candidate = (nextIndex + offset) % count
+                let load = stripeLoads[candidate]
+                if load < bestLoad {
+                    bestLoad = load
+                    bestIndex = candidate
+                    if bestLoad == 0 { break }
+                }
+            }
+        }
+        stripeLoads[bestIndex] += 1
+        nextIndex = (bestIndex + 1) % count
+        let queue = queues[bestIndex]
+        lock.unlock()
+        return StripeLease(pool: self, stripeIndex: bestIndex, queue: queue)
     }
 
     public func nextQueue() -> DispatchQueue {
         lock.lock()
-        let index = nextIndex
-        nextIndex = (index + 1) % queues.count
+        let count = queues.count
+        var bestIndex = nextIndex
+        var bestLoad = stripeLoads[bestIndex]
+        if count > 1 {
+            for offset in 1 ..< count {
+                let candidate = (nextIndex + offset) % count
+                let load = stripeLoads[candidate]
+                if load < bestLoad {
+                    bestLoad = load
+                    bestIndex = candidate
+                    if bestLoad == 0 { break }
+                }
+            }
+        }
+        nextIndex = (bestIndex + 1) % count
+        let queue = queues[bestIndex]
         lock.unlock()
-        return queues[index]
+        return queue
+    }
+
+    /// Registers an idle-timeout check on the stripe's coalesced sweeper.
+    /// Must be called on the stripe's queue.
+    public func registerIdleCheck(
+        stripeIndex: Int,
+        id: UUID,
+        sweepIntervalNanoseconds: UInt64 = 2_000_000_000,
+        lastActivity: @escaping () -> UInt64,
+        timeoutNanoseconds: @escaping () -> UInt64,
+        onTimeout: @escaping () -> Void
+    ) {
+        guard stripeIndex >= 0, stripeIndex < stripeTimers.count else { return }
+        stripeTimers[stripeIndex].register(
+            id: id,
+            lastActivity: lastActivity,
+            timeoutNanoseconds: timeoutNanoseconds,
+            onTimeout: onTimeout,
+            sweepIntervalNanoseconds: sweepIntervalNanoseconds
+        )
+    }
+
+    /// Unregisters an idle-timeout check on the stripe's coalesced sweeper.
+    /// Must be called on the stripe's queue.
+    public func unregisterIdleCheck(stripeIndex: Int, id: UUID) {
+        guard stripeIndex >= 0, stripeIndex < stripeTimers.count else { return }
+        stripeTimers[stripeIndex].unregister(id: id)
+    }
+
+    /// Returns the number of stripes currently running a coalesced sweep timer.
+    public func activeTimerStripeCount() -> Int {
+        var active = 0
+        for state in stripeTimers {
+            state.queue.sync {
+                if state.timer != nil {
+                    active += 1
+                }
+            }
+        }
+        return active
+    }
+
+    /// Releases cached non-stripe scratch buffers immediately (e.g. under memory pressure).
+    public static func drainScratchBuffers() {
+        LoopbackScratchBufferPool.shared.drain()
+    }
+
+    private func decrementLoad(stripeIndex: Int) {
+        lock.lock()
+        if stripeIndex >= 0, stripeIndex < stripeLoads.count, stripeLoads[stripeIndex] > 0 {
+            stripeLoads[stripeIndex] -= 1
+        }
+        lock.unlock()
     }
 }
 
@@ -112,6 +348,16 @@ private final class LoopbackScratchBufferPool: @unchecked Sendable {
 
     private let lock = NSLock()
     private var available: [UnsafeMutableRawPointer] = []
+
+    func drain() {
+        lock.lock()
+        let buffers = available
+        available.removeAll(keepingCapacity: false)
+        lock.unlock()
+        for ptr in buffers {
+            ptr.deallocate()
+        }
+    }
 
     func withBuffer<R>(byteCount: Int, _ body: (UnsafeMutableRawPointer) -> R) -> R {
         if byteCount <= Self.standardCapacity {
