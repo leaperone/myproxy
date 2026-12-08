@@ -458,7 +458,7 @@ private actor HostController {
 
     func activityBatch(cursor: UInt64, limit: Int) async throws -> HostActivityProcessBatch {
         let response = try await transparentProxy.fetchActivityPorts(cursor: cursor, limit: limit)
-        if response.accepted, let portBatch = response.activityPortBatch {
+        if let portBatch = response.activityPortBatch {
             return HostActivityProcessBatch(portBatch)
         }
         // Backward-compatibility fallback when the running System Extension

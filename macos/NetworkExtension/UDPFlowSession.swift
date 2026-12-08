@@ -640,25 +640,35 @@ final class UDPFlowSession: @unchecked Sendable {
         case .globalFull:
             // Global budget exhaustion from other busy sessions drops only this
             // datagram instead of tearing down an unrelated UDP or DNS flow.
-            if let record = record(forConversation: response.conversationIdentifier) {
-                record.conversation?.recordDropped()
-            } else {
-                recordSessionDrop()
-            }
+            dropOverflowResponse(for: response.conversationIdentifier)
         case .sessionFull:
             if profile == .dns {
                 // Never tear down a shared mDNSResponder flow on a transient burst.
-                if let record = record(forConversation: response.conversationIdentifier) {
-                    record.conversation?.recordDropped()
-                } else {
-                    recordSessionDrop()
-                }
+                dropOverflowResponse(for: response.conversationIdentifier)
             } else {
                 finish(error: UDPFlowSessionError.responseQueueFull(
                     maximumDatagrams: responseBudget.maximumDatagrams,
                     maximumBytes: responseBudget.maximumBytes
                 ))
             }
+        }
+    }
+
+    private func dropOverflowResponse(for conversationIdentifier: UUID) {
+        if let record = record(forConversation: conversationIdentifier) {
+            record.conversation?.recordDropped()
+            // Both DirectUDPConversation and MihomoUDPConversation pause
+            // upstream reads after delivering each response until resumed.
+            // Resuming asynchronously avoids both permanent conversation stalls
+            // and deep synchronous recursion during a burst.
+            queue.async { [weak self] in
+                guard let self, !self.finished,
+                      let current = self.record(forConversation: conversationIdentifier)
+                else { return }
+                current.conversation?.resumeReceiving()
+            }
+        } else {
+            recordSessionDrop()
         }
     }
 
