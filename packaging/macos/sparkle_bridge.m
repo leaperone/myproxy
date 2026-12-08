@@ -51,11 +51,18 @@ void myproxy_sparkle_init(void) {
 }
 
 void myproxy_sparkle_check(void) {
-    @autoreleasepool {
-        myproxy_sparkle_init();
-        if (gController == nil) {
-            return;
+    void (^runCheck)(void) = ^{
+        @autoreleasepool {
+            myproxy_sparkle_init();
+            if (gController == nil) {
+                return;
+            }
+            [gController checkForUpdates:nil];
         }
-        [gController checkForUpdates:nil];
+    };
+    if ([NSThread isMainThread]) {
+        runCheck();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), runCheck);
     }
 }

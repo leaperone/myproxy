@@ -22,6 +22,7 @@ fn main() {
     println!("cargo:rustc-env=MYPROXY_VERSION={version}");
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     println!("cargo:rerun-if-changed=packaging/macos/sparkle_bridge.m");
+    println!("cargo:rerun-if-changed=packaging/macos/lite_host_bridge.m");
     println!("cargo:rerun-if-changed=macos/NetworkShared");
     println!("cargo:rerun-if-changed=macos/NetworkHost");
     println!("cargo:rerun-if-changed=scripts/build-network-host.sh");
@@ -29,6 +30,7 @@ fn main() {
 
     if std::env::var("CARGO_CFG_TARGET_OS").ok().as_deref() == Some("macos") {
         compile_network_host(&manifest);
+        compile_lite_host_bridge();
     }
 
     if std::env::var("CARGO_FEATURE_SPARKLE").is_err() {
@@ -62,6 +64,19 @@ fn main() {
     println!("cargo:rustc-link-lib=framework=AppKit");
     println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/../Frameworks");
     println!("cargo:rustc-link-arg=-Wl,-rpath,{}", sparkle_dir.display());
+}
+
+fn compile_lite_host_bridge() {
+    cc::Build::new()
+        .file("packaging/macos/lite_host_bridge.m")
+        .flag("-fobjc-arc")
+        .flag("-Wall")
+        .flag("-Wextra")
+        .flag("-Werror")
+        .flag("-Wno-deprecated-declarations")
+        .compile("lite_host_bridge");
+    println!("cargo:rustc-link-lib=framework=AppKit");
+    println!("cargo:rustc-link-lib=framework=Foundation");
 }
 
 fn compile_network_host(manifest: &PathBuf) {

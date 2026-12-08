@@ -1087,8 +1087,25 @@ fn record_group_selection_changes(groups: &[LiveGroup]) {
 }
 
 pub fn fetch_live(mixed_port: u16, need: LiveNeed, system_extension: bool) -> Result<LiveSnapshot> {
+    fetch_live_with_activity(
+        mixed_port,
+        need,
+        system_extension,
+        crate::network_extension::lookup_activity_processes,
+    )
+}
+
+pub fn fetch_live_with_activity(
+    mixed_port: u16,
+    need: LiveNeed,
+    system_extension: bool,
+    lookup_activity: impl FnOnce(
+        bool,
+        &[u16],
+    ) -> HashMap<u16, crate::network_extension::ActivityProcess>,
+) -> Result<LiveSnapshot> {
     let (traffic, fetched_rows, traffic_error) = match need {
-        LiveNeed::Rows => match fetch(mixed_port, system_extension) {
+        LiveNeed::Rows => match fetch_with_activity(mixed_port, system_extension, lookup_activity) {
             Ok(traffic) => (traffic, true, None),
             Err(error) => (TrafficSnapshot::default(), false, Some(error.to_string())),
         },
