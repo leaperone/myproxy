@@ -14,6 +14,7 @@ public enum ProviderControlCommand: String, Codable, Sendable {
     case applyConfiguration
     case quiesce
     case activity
+    case activityPorts
     case clearActivity
 }
 

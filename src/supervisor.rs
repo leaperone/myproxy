@@ -6,7 +6,7 @@ use std::net::TcpStream;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -23,13 +23,57 @@ use crate::process;
 use crate::strategy::{InboundMode, Strategy, GLOBAL_GROUP};
 
 const HEALTH_INTERVAL: Duration = Duration::from_secs(2);
+const HEALTH_VISIBLE_STEADY_INTERVAL: Duration = Duration::from_secs(3);
+const HEALTH_BG_MAX_INTERVAL: Duration = Duration::from_secs(10);
+const HEALTH_DISCONNECTED_INTERVAL: Duration = Duration::from_secs(60);
 const FAIL_BEFORE_RETRY: u32 = 3;
 const RECOVER_INTERVAL: Duration = Duration::from_secs(8);
 const MAX_RECOVERIES: u32 = 5;
 const MIHOMO_LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
 const EGRESS_PROBE_INTERVAL: Duration = Duration::from_secs(30);
+const EGRESS_PROBE_BG_INTERVAL: Duration = Duration::from_secs(120);
 const RESOURCE_SAMPLE_INTERVAL: Duration = Duration::from_secs(60);
+const RESOURCE_SAMPLE_BG_INTERVAL: Duration = Duration::from_secs(300);
 const EXTENSION_STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
+const DEFAULT_MIHOMO_GOMEMLIMIT: &str = "384MiB";
+
+static UI_VISIBLE: AtomicBool = AtomicBool::new(false);
+static STATE_CHANGE_SEQ: AtomicU64 = AtomicU64::new(0);
+static STATE_WAKE_HOOK: OnceLock<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> = OnceLock::new();
+
+/// Computes the adaptive health-check delay from current runtime stability and
+/// window visibility. Transitions, pending startup, failures, and recoveries
+/// always stay on the fast `HEALTH_INTERVAL` (2s) so recovery timing invariants
+/// are preserved; steady healthy background operation backs off exponentially
+/// to `15s`, and disconnected idle backs off to `60s` (woken immediately by
+/// state changes).
+pub fn compute_health_delay(
+    wanted: bool,
+    busy: bool,
+    ready: bool,
+    consecutive_failures: u32,
+    steady_ok_count: u32,
+    ui_visible: bool,
+) -> Duration {
+    if busy {
+        return HEALTH_INTERVAL;
+    }
+    if !wanted {
+        return HEALTH_DISCONNECTED_INTERVAL;
+    }
+    if !ready || consecutive_failures > 0 {
+        return HEALTH_INTERVAL;
+    }
+    if ui_visible {
+        return HEALTH_VISIBLE_STEADY_INTERVAL;
+    }
+    let secs = match steady_ok_count {
+        0..=1 => 3,
+        2..=3 => 6,
+        _ => HEALTH_BG_MAX_INTERVAL.as_secs(),
+    };
+    Duration::from_secs(secs)
+}
 
 #[derive(Debug)]
 struct CaptureStopUnconfirmed;
@@ -141,6 +185,7 @@ struct HealthWatch {
     last_recover: Option<Instant>,
     last: CoreHealth,
     fails: u32,
+    steady_ok_count: u32,
     recoveries: u32,
     recovery_generation: Option<u64>,
     recovery_committed: bool,
@@ -164,6 +209,7 @@ impl Default for HealthWatch {
             last_recover: None,
             last: CoreHealth::idle(),
             fails: 0,
+            steady_ok_count: 0,
             recoveries: 0,
             recovery_generation: None,
             recovery_committed: false,
@@ -210,6 +256,7 @@ impl HealthWatch {
         }
         if health.ready {
             self.fails = 0;
+            self.steady_ok_count = self.steady_ok_count.saturating_add(1);
             self.recoveries = 0;
             self.recovery_generation = None;
             self.recovery_committed = false;
@@ -223,8 +270,10 @@ impl HealthWatch {
                 )
         }) {
             self.fails = 0;
+            self.steady_ok_count = 0;
             self.pending_since = None;
         } else {
+            self.steady_ok_count = 0;
             let since = *self.pending_since.get_or_insert(now);
             if now.duration_since(since) >= EXTENSION_STARTUP_TIMEOUT {
                 bail!(
@@ -416,6 +465,7 @@ impl OperationGuard {
         self.file.seek(SeekFrom::Start(0))?;
         self.file.write_all(&serde_json::to_vec(&state)?)?;
         OPERATION_STATE.store(state as u8, Ordering::Release);
+        Supervisor::notify_state_changed();
         Ok(())
     }
 }
@@ -428,6 +478,7 @@ impl Drop for OperationGuard {
         unsafe {
             libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
         }
+        Supervisor::notify_state_changed();
     }
 }
 
@@ -584,6 +635,67 @@ impl Supervisor {
             .ok()
             .flatten()
             .map(|runtime| runtime.strategy.clone())
+    }
+
+    /// Reads only the applied `system_extension` flag without cloning `Strategy`.
+    pub fn applied_system_extension(&self) -> bool {
+        RuntimeConfig::load_shared()
+            .ok()
+            .flatten()
+            .is_some_and(|runtime| runtime.strategy.system_extension)
+    }
+
+    /// Updates whether the desktop window is currently visible/active and wakes
+    /// the background scheduler when visibility resumes.
+    pub fn set_ui_visible(visible: bool) {
+        let prev = UI_VISIBLE.swap(visible, Ordering::AcqRel);
+        if visible && !prev {
+            Self::notify_state_changed();
+        }
+    }
+
+    pub fn is_ui_visible() -> bool {
+        UI_VISIBLE.load(Ordering::Acquire)
+    }
+
+    pub fn state_change_seq() -> u64 {
+        STATE_CHANGE_SEQ.load(Ordering::Acquire)
+    }
+
+    /// Registers a host-level callback (used by the event-driven tray loop)
+    /// to wake immediately whenever core state or visibility changes.
+    pub fn set_state_wake_hook(hook: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut slot) = STATE_WAKE_HOOK.get_or_init(|| Mutex::new(None)).lock() {
+            *slot = Some(hook);
+        }
+    }
+
+    pub fn notify_state_changed() {
+        STATE_CHANGE_SEQ.fetch_add(1, Ordering::Release);
+        let hook = STATE_WAKE_HOOK
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// Adaptive delay until the next background health observation.
+    pub fn next_health_delay(&self) -> Duration {
+        let busy = Self::local_operation_in_progress();
+        let wanted = is_wanted();
+        let ui_visible = Self::is_ui_visible();
+        let watch = self.health.lock().expect("supervisor health lock");
+        compute_health_delay(
+            wanted,
+            busy,
+            watch.last.ready,
+            watch.fails,
+            watch.steady_ok_count,
+            ui_visible,
+        )
     }
 
     /// Lock-free check of *this* process's active operation state, if any.
@@ -1108,9 +1220,17 @@ impl Supervisor {
         *self.running_tun.lock().expect("supervisor lock") = false;
         *self.running_se.lock().expect("supervisor lock") = false;
         self.remember_mixed_port(None);
+        crate::network_extension::clear_activity_port_cache();
+        if let Ok(mut guard) = RUNTIME_CONFIG_CACHE
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+        {
+            *guard = None;
+        }
         if let Some(note) = proxy_note {
             self.health.lock().expect("supervisor health lock").released = Some(note);
         }
+        Self::notify_state_changed();
         let stopped = reclaimed?;
         if stopped || child_pid.is_some() {
             log::info("supervisor", "disconnect");
@@ -1250,9 +1370,18 @@ impl Supervisor {
         let now = Instant::now();
         {
             let mut watch = self.health.lock().expect("supervisor health lock");
+            let ui_visible = Self::is_ui_visible();
+            let min_interval = compute_health_delay(
+                true,
+                false,
+                watch.last.ready,
+                watch.fails,
+                watch.steady_ok_count,
+                ui_visible,
+            );
             if watch
                 .last_check
-                .map(|last| now.duration_since(last) < HEALTH_INTERVAL)
+                .map(|last| now.duration_since(last) < min_interval)
                 .unwrap_or(false)
             {
                 return watch.last.clone();
@@ -1302,13 +1431,19 @@ impl Supervisor {
         }
     }
 
-    /// One `metrics` line a minute keeps a history that outlives the UI.
+    /// One `metrics` line keeps a history that outlives the UI, backing off
+    /// when steady in the background and reusing fresh UI connection counts.
     fn sample_resources(&self, mixed_port: u16, now: Instant) {
+        let interval = if Self::is_ui_visible() {
+            RESOURCE_SAMPLE_INTERVAL
+        } else {
+            RESOURCE_SAMPLE_BG_INTERVAL
+        };
         {
             let mut watch = self.health.lock().expect("supervisor health lock");
             if watch
                 .last_resource_sample
-                .is_some_and(|last| now.duration_since(last) < RESOURCE_SAMPLE_INTERVAL)
+                .is_some_and(|last| now.duration_since(last) < interval)
             {
                 return;
             }
@@ -1318,10 +1453,15 @@ impl Supervisor {
         // overwrite the backup it just made.
         if !self.is_busy() {
             rotate_running_mihomo_log();
+            crate::tailscale::rotate_log_if_large();
         }
-        let connections = controller::fetch_totals(mixed_port)
-            .map(|totals| totals.connection_count.to_string())
-            .unwrap_or_else(|_| "unknown".into());
+        let connections = controller::recent_connection_count(Duration::from_secs(90))
+            .map(|count| count.to_string())
+            .unwrap_or_else(|| {
+                controller::fetch_totals(mixed_port)
+                    .map(|totals| totals.connection_count.to_string())
+                    .unwrap_or_else(|_| "unknown".into())
+            });
         let processes: Vec<String> = crate::process::resource_samples()
             .iter()
             .map(|sample| {
@@ -1344,9 +1484,14 @@ impl Supervisor {
         let now = Instant::now();
         {
             let mut watch = self.health.lock().expect("supervisor health lock");
+            let interval = if Self::is_ui_visible() || watch.egress_ok != Some(true) {
+                EGRESS_PROBE_INTERVAL
+            } else {
+                EGRESS_PROBE_BG_INTERVAL
+            };
             if watch
                 .last_egress_check
-                .is_some_and(|last| now.duration_since(last) < EGRESS_PROBE_INTERVAL)
+                .is_some_and(|last| now.duration_since(last) < interval)
             {
                 return;
             }
@@ -1406,6 +1551,7 @@ impl Supervisor {
             let mut watch = self.health.lock().expect("supervisor health lock");
             watch.last_check = Some(now);
             watch.fails = watch.fails.saturating_add(1);
+            watch.steady_ok_count = 0;
             watch.last_failure = Some(reason.to_string());
             (watch.fails, watch.recoveries, watch.last_recover)
         };
@@ -2624,6 +2770,42 @@ mod tests {
         assert!(!pid_owns_tcp_listen(1, 7891));
         assert!(!pid_owns_dns(1));
     }
+
+    #[test]
+    fn adaptive_health_delay_backs_off_when_steady_and_snaps_back_on_error() {
+        assert_eq!(
+            compute_health_delay(false, false, false, 0, 0, false),
+            HEALTH_DISCONNECTED_INTERVAL
+        );
+        assert_eq!(
+            compute_health_delay(true, true, true, 0, 10, false),
+            HEALTH_INTERVAL
+        );
+        assert_eq!(
+            compute_health_delay(true, false, false, 0, 10, false),
+            HEALTH_INTERVAL
+        );
+        assert_eq!(
+            compute_health_delay(true, false, true, 1, 10, false),
+            HEALTH_INTERVAL
+        );
+        assert_eq!(
+            compute_health_delay(true, false, true, 0, 10, true),
+            HEALTH_VISIBLE_STEADY_INTERVAL
+        );
+        assert_eq!(
+            compute_health_delay(true, false, true, 0, 0, false),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            compute_health_delay(true, false, true, 0, 2, false),
+            Duration::from_secs(6)
+        );
+        assert_eq!(
+            compute_health_delay(true, false, true, 0, 4, false),
+            HEALTH_BG_MAX_INTERVAL
+        );
+    }
 }
 
 fn ensure_tun_privileges(bin: &Path) -> Result<()> {
@@ -2663,6 +2845,9 @@ fn ensure_tun_privileges(bin: &Path) -> Result<()> {
 fn mihomo_command(bin: &Path) -> Result<Command> {
     let mut command = Command::new(bin);
     command.arg("-d").arg(paths::data_dir()?);
+    if std::env::var_os("GOMEMLIMIT").is_none() {
+        command.env("GOMEMLIMIT", DEFAULT_MIHOMO_GOMEMLIMIT);
+    }
     Ok(command)
 }
 

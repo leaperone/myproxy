@@ -122,7 +122,17 @@ fn try_compile_root(
     root.insert("allow-lan".into(), strategy.mixed_lan.into());
     root.insert("bind-address".into(), "127.0.0.1".into());
     root.insert("mode".into(), "rule".into());
-    root.insert("log-level".into(), "info".into());
+    root.insert(
+        "log-level".into(),
+        if strategy.developer_mode {
+            "info"
+        } else {
+            "warning"
+        }
+        .into(),
+    );
+    root.insert("keep-alive-idle".into(), 15.into());
+    root.insert("keep-alive-interval".into(), 15.into());
     // Under System Extension, Mihomo's loopback connections belong to the
     // provider process and the real app identity comes from the NE overlay.
     // Using `strict` avoids kernel-wide `sysctl` PCB-table dumps on every SE

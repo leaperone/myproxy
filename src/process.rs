@@ -107,23 +107,281 @@ pub struct ResourceSample {
 /// Memory and CPU of the app, the bundled core, the Tailscale node, and the
 /// System Extension, so a leak or a spin shows up in the log over time.
 pub fn resource_samples() -> Vec<ResourceSample> {
-    let Ok(output) = Command::new("/bin/ps")
-        .args(["-axww", "-o", "pid=,rss=,pcpu=,comm="])
-        .output()
-    else {
-        return Vec::new();
-    };
-    let own = [
-        ("mihomo", crate::paths::bundled_mihomo()),
-        ("tailscaled", crate::paths::bundled_tailscaled()),
-    ];
-    parse_resource_samples(
-        &String::from_utf8_lossy(&output.stdout),
-        std::process::id(),
-        &own,
-    )
+    #[cfg(target_os = "macos")]
+    {
+        return macos_resource_samples();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let Ok(output) = Command::new("/bin/ps")
+            .args(["-axww", "-o", "pid=,rss=,pcpu=,comm="])
+            .output()
+        else {
+            return Vec::new();
+        };
+        let own = [
+            ("mihomo", crate::paths::bundled_mihomo()),
+            ("tailscaled", crate::paths::bundled_tailscaled()),
+        ];
+        parse_resource_samples(
+            &String::from_utf8_lossy(&output.stdout),
+            std::process::id(),
+            &own,
+        )
+    }
 }
 
+#[cfg(target_os = "macos")]
+fn macos_resource_samples() -> Vec<ResourceSample> {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::{LazyLock, Mutex};
+
+    static PREV_CPU: LazyLock<Mutex<HashMap<i32, (u64, Instant)>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    static EXTENSION_PID: AtomicI32 = AtomicI32::new(0);
+    static EXTENSION_LAST_SCAN: LazyLock<Mutex<Option<Instant>>> =
+        LazyLock::new(|| Mutex::new(None));
+
+    let now = Instant::now();
+    let mut targets: Vec<(&'static str, i32)> = Vec::with_capacity(4);
+    targets.push(("myproxy", std::process::id() as i32));
+
+    let mihomo_path = crate::paths::bundled_mihomo();
+    if let Some(pid) = crate::paths::pid_path()
+        .ok()
+        .and_then(|p| read_pid_file(&p))
+        .filter(|&pid| pid_matches_path(pid, &mihomo_path))
+    {
+        targets.push(("mihomo", pid));
+    }
+
+    let tailscaled_path = crate::paths::bundled_tailscaled();
+    if let Some(pid) = crate::paths::data_dir()
+        .ok()
+        .map(|d| d.join("tailscale").join("tailscaled.pid"))
+        .and_then(|p| read_pid_file(&p))
+        .filter(|&pid| pid_matches_path(pid, &tailscaled_path))
+    {
+        targets.push(("tailscaled", pid));
+    }
+
+    let cached_ext = EXTENSION_PID.load(Ordering::Relaxed);
+    let ext_pid = if cached_ext > 1 && pid_path_ends_with(cached_ext, "/MyproxyNetworkExtension") {
+        Some(cached_ext)
+    } else {
+        let should_scan = EXTENSION_LAST_SCAN
+            .lock()
+            .ok()
+            .map(|mut last| {
+                let due = last.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(30));
+                if due {
+                    *last = Some(now);
+                }
+                due
+            })
+            .unwrap_or(false);
+        if should_scan {
+            let found = find_pid_ending_with("/MyproxyNetworkExtension");
+            EXTENSION_PID.store(found.unwrap_or(0), Ordering::Relaxed);
+            found
+        } else {
+            None
+        }
+    };
+    if let Some(pid) = ext_pid {
+        targets.push(("extension", pid));
+    }
+
+    let mut prev_map = PREV_CPU
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut live_pids = Vec::with_capacity(targets.len());
+    let mut samples = Vec::with_capacity(targets.len());
+    let mut ps_fallback: Vec<(&'static str, i32)> = Vec::new();
+
+    for (name, pid) in targets {
+        let Some((rss_kb, cpu_ns)) = macos_pid_task_stats(pid) else {
+            // Root-owned processes (System Extension, setuid TUN mihomo) reject
+            // non-root `proc_pidinfo(PROC_PIDTASKINFO)`; fall back to a targeted
+            // `ps -p` for just those PIDs so metrics still record them.
+            ps_fallback.push((name, pid));
+            continue;
+        };
+        live_pids.push(pid);
+        let pct = match prev_map.insert(pid, (cpu_ns, now)) {
+            Some((prev_ns, prev_at)) => {
+                let wall_ns = now.duration_since(prev_at).as_nanos() as u64;
+                if wall_ns > 0 && cpu_ns >= prev_ns {
+                    ((cpu_ns - prev_ns) as f64 / wall_ns as f64) * 100.0
+                } else {
+                    0.0
+                }
+            }
+            None => 0.0,
+        };
+        samples.push(ResourceSample {
+            name,
+            rss_kb,
+            cpu_percent: format!("{pct:.1}"),
+        });
+    }
+    prev_map.retain(|pid, _| live_pids.contains(pid));
+    drop(prev_map);
+
+    if !ps_fallback.is_empty() {
+        let pid_arg = ps_fallback
+            .iter()
+            .map(|(_, pid)| pid.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        if let Ok(output) = Command::new("/bin/ps")
+            .args(["-o", "pid=,rss=,pcpu=", "-p", &pid_arg])
+            .output()
+        {
+            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                let mut fields = line.split_whitespace();
+                let (Some(pid_s), Some(rss_s), Some(cpu_s)) =
+                    (fields.next(), fields.next(), fields.next())
+                else {
+                    continue;
+                };
+                if let Ok(pid) = pid_s.parse::<i32>() {
+                    if let Some((name, _)) = ps_fallback.iter().find(|(_, p)| *p == pid) {
+                        samples.push(ResourceSample {
+                            name,
+                            rss_kb: rss_s.parse().unwrap_or(0),
+                            cpu_percent: cpu_s.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    samples.sort_by_key(|sample| sample.name);
+    samples
+}
+
+#[cfg(target_os = "macos")]
+fn read_pid_file(path: &Path) -> Option<i32> {
+    std::fs::read_to_string(path)
+        .ok()?
+        .trim()
+        .parse::<i32>()
+        .ok()
+        .filter(|&pid| pid > 1)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_pid_path(pid: i32) -> Option<String> {
+    let mut buf = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let len = unsafe {
+        libc::proc_pidpath(
+            pid,
+            buf.as_mut_ptr() as *mut libc::c_void,
+            buf.len() as u32,
+        )
+    };
+    if len <= 0 {
+        return None;
+    }
+    std::str::from_utf8(&buf[..len as usize])
+        .ok()
+        .map(str::to_owned)
+}
+
+#[cfg(target_os = "macos")]
+fn pid_matches_path(pid: i32, expected: &Path) -> bool {
+    macos_pid_path(pid).is_some_and(|actual| Path::new(&actual) == expected)
+}
+
+#[cfg(target_os = "macos")]
+fn pid_path_ends_with(pid: i32, suffix: &str) -> bool {
+    macos_pid_path(pid).is_some_and(|actual| actual.ends_with(suffix))
+}
+
+#[cfg(target_os = "macos")]
+fn find_pid_ending_with(suffix: &str) -> Option<i32> {
+    let bytes = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    if bytes <= 0 {
+        return None;
+    }
+    let count = (bytes as usize) + 64;
+    let mut pids = vec![0i32; count];
+    let filled = unsafe {
+        libc::proc_listallpids(
+            pids.as_mut_ptr() as *mut libc::c_void,
+            (pids.len() * std::mem::size_of::<i32>()) as libc::c_int,
+        )
+    };
+    if filled <= 0 {
+        return None;
+    }
+    let n = (filled as usize).min(pids.len());
+    for &pid in &pids[..n] {
+        if pid > 1 && pid_path_ends_with(pid, suffix) {
+            return Some(pid);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn mach_ticks_to_ns(ticks: u64) -> u64 {
+    use std::sync::OnceLock;
+    #[repr(C)]
+    struct MachTimebaseInfo {
+        numer: u32,
+        denom: u32,
+    }
+    unsafe extern "C" {
+        fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
+    }
+    static TIMEBASE: OnceLock<(u64, u64)> = OnceLock::new();
+    let &(numer, denom) = TIMEBASE.get_or_init(|| {
+        let mut info = MachTimebaseInfo { numer: 1, denom: 1 };
+        unsafe {
+            mach_timebase_info(&mut info);
+        }
+        (u64::from(info.numer.max(1)), u64::from(info.denom.max(1)))
+    });
+    ((u128::from(ticks) * u128::from(numer)) / u128::from(denom)) as u64
+}
+
+#[cfg(target_os = "macos")]
+fn macos_pid_task_stats(pid: i32) -> Option<(u64, u64)> {
+    let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+    let ret = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTASKINFO,
+            0,
+            (&mut info as *mut libc::proc_taskinfo) as *mut libc::c_void,
+            size,
+        )
+    };
+    if ret != size {
+        return None;
+    }
+    let rss_kb = info.pti_resident_size / 1024;
+    let cpu_ticks = info.pti_total_user.saturating_add(info.pti_total_system);
+    Some((rss_kb, mach_ticks_to_ns(cpu_ticks)))
+}
+
+/// Lowers the calling background thread's macOS scheduling QoS to Utility so
+/// background polling prefers Apple Silicon efficiency cores.
+#[cfg(target_os = "macos")]
+pub fn set_thread_utility_qos() {
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn set_thread_utility_qos() {}
+
+#[cfg(any(test, not(target_os = "macos")))]
 fn parse_resource_samples(
     ps: &str,
     own_pid: u32,

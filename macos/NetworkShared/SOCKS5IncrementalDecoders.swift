@@ -41,6 +41,18 @@ public struct SOCKS5MethodSelectionDecoder: Sendable {
         isComplete = true
         return result
     }
+
+    public mutating func takeRemainingData() -> Data {
+        let data = remainingData
+        remainingData = Data()
+        return data
+    }
+
+    public mutating func reset() {
+        buffer = SOCKS5BoundedStreamBuffer()
+        remainingData = Data()
+        isComplete = false
+    }
 }
 
 /// Incrementally parses the two-byte RFC 1929 username/password response.
@@ -62,6 +74,18 @@ public struct SOCKS5UsernamePasswordResponseDecoder: Sendable {
         remainingData = buffer.consume(2)
         isComplete = true
         return result
+    }
+
+    public mutating func takeRemainingData() -> Data {
+        let data = remainingData
+        remainingData = Data()
+        return data
+    }
+
+    public mutating func reset() {
+        buffer = SOCKS5BoundedStreamBuffer()
+        remainingData = Data()
+        isComplete = false
     }
 }
 
@@ -85,5 +109,17 @@ public struct SOCKS5CommandReplyDecoder: Sendable {
         remainingData = buffer.consume(frameLength)
         isComplete = true
         return result
+    }
+
+    public mutating func takeRemainingData() -> Data {
+        let data = remainingData
+        remainingData = Data()
+        return data
+    }
+
+    public mutating func reset() {
+        buffer = SOCKS5BoundedStreamBuffer()
+        remainingData = Data()
+        isComplete = false
     }
 }

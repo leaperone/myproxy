@@ -78,18 +78,15 @@ final class TCPFlowRelay: @unchecked Sendable {
     private let flow: NEAppProxyTCPFlow
     private let proxy: ProviderSOCKSConfiguration
     private let destination: SOCKS5Endpoint
-    private let queue: DispatchQueue
+    private let stripeLease: LoopbackRelayQueuePool.StripeLease
+    private var queue: DispatchQueue { stripeLease.queue }
     private let completion: @Sendable (UUID, TCPFlowRelayExit) -> Void
     private let activityReporter: AppRoutingRelayActivityReporter
 
     private var connection: LoopbackTCPSocket?
     private var handshakeTimeout: DispatchWorkItem?
-    private lazy var idleTimer = RelayIdleTimer(
-        queue: queue,
-        timeoutSeconds: NetworkRelayLimits.tcpIdleTimeoutSeconds
-    ) { [weak self] in
-        self?.finish(error: TCPFlowRelayError.idleTimedOut)
-    }
+    private var lastActivityNanoseconds: UInt64 = 0
+    private var idleCheckRegistered = false
     private var methodDecoder = SOCKS5MethodSelectionDecoder()
     private var authenticationDecoder = SOCKS5UsernamePasswordResponseDecoder()
     private var commandDecoder = SOCKS5CommandReplyDecoder()
@@ -117,12 +114,13 @@ final class TCPFlowRelay: @unchecked Sendable {
             unavailableFallback: unavailableFallback
         )
         self.completion = completion
-        let queue = LoopbackRelayQueuePool.shared.nextQueue()
-        self.queue = queue
+        let lease = LoopbackRelayQueuePool.shared.acquireLeastLoadedStripe()
+        stripeLease = lease
         activityReporter = AppRoutingRelayActivityReporter(
-            queue: queue,
+            queue: lease.queue,
             observer: activityObserver
         )
+        RelayDynamicScheduler.shared.tcpRelayStarted()
     }
 
     func start() {
@@ -251,7 +249,11 @@ final class TCPFlowRelay: @unchecked Sendable {
                 failoverState.markSOCKSHandshakeSucceeded()
                 handshakeTimeout?.cancel()
                 handshakeTimeout = nil
-                openFlow(initialUpstreamPayload: commandDecoder.remainingData)
+                let initialPayload = commandDecoder.takeRemainingData()
+                methodDecoder.reset()
+                authenticationDecoder.reset()
+                commandDecoder.reset()
+                openFlow(initialUpstreamPayload: initialPayload)
             } catch {
                 finish(error: error)
             }
@@ -281,7 +283,7 @@ final class TCPFlowRelay: @unchecked Sendable {
             finish(error: TCPFlowRelayError.upstreamClosedDuringHandshake)
             return
         }
-        connection.receive(maximumLength: 64 * 1_024) { [weak self] data, isComplete, error in
+        connection.receive(maximumLength: RelayDynamicScheduler.shared.tcpReadChunkBytes) { [weak self] data, isComplete, error in
             guard let self else { return }
             if let error {
                 self.finish(error: TCPFlowRelayError.upstreamFailed(
@@ -403,7 +405,7 @@ final class TCPFlowRelay: @unchecked Sendable {
               let connection,
               backpressureState.begin(.upstreamToApp)
         else { return }
-        connection.receive(maximumLength: 64 * 1_024) { [weak self] data, isComplete, error in
+        connection.receive(maximumLength: RelayDynamicScheduler.shared.tcpReadChunkBytes) { [weak self] data, isComplete, error in
             guard let self else { return }
             if let error {
                 self.finish(error: TCPFlowRelayError.upstreamFailed(
@@ -478,9 +480,14 @@ final class TCPFlowRelay: @unchecked Sendable {
         finished = true
         handshakeTimeout?.cancel()
         handshakeTimeout = nil
-        idleTimer.cancel()
+        unregisterIdleTimeout()
+        methodDecoder.reset()
+        authenticationDecoder.reset()
+        commandDecoder.reset()
         connection?.cancel()
         connection = nil
+        stripeLease.release()
+        RelayDynamicScheduler.shared.tcpRelayFinished()
 
         if let error {
             flow.closeReadWithError(error)
@@ -500,14 +507,40 @@ final class TCPFlowRelay: @unchecked Sendable {
         finished = true
         handshakeTimeout?.cancel()
         handshakeTimeout = nil
-        idleTimer.cancel()
+        unregisterIdleTimeout()
+        methodDecoder.reset()
+        authenticationDecoder.reset()
+        commandDecoder.reset()
         connection?.cancel()
         connection = nil
+        stripeLease.release()
+        RelayDynamicScheduler.shared.tcpRelayFinished()
         completion(id, .directFallback(error.localizedDescription))
     }
 
     private func resetIdleTimeout() {
-        idleTimer.touch()
+        lastActivityNanoseconds = DispatchTime.now().uptimeNanoseconds
+        guard !finished, !idleCheckRegistered else { return }
+        idleCheckRegistered = true
+        LoopbackRelayQueuePool.shared.registerIdleCheck(
+            stripeIndex: stripeLease.stripeIndex,
+            id: id,
+            sweepIntervalNanoseconds: 5_000_000_000,
+            lastActivity: { [weak self] in self?.lastActivityNanoseconds ?? 0 },
+            timeoutNanoseconds: { RelayDynamicScheduler.shared.tcpIdleTimeoutNanoseconds },
+            onTimeout: { [weak self] in
+                self?.finish(error: TCPFlowRelayError.idleTimedOut)
+            }
+        )
+    }
+
+    private func unregisterIdleTimeout() {
+        guard idleCheckRegistered else { return }
+        idleCheckRegistered = false
+        LoopbackRelayQueuePool.shared.unregisterIdleCheck(
+            stripeIndex: stripeLease.stripeIndex,
+            id: id
+        )
     }
 
     private func report(_ state: AppRoutingRelayState, error: String? = nil) {
@@ -631,6 +664,9 @@ final class TCPFlowRelayRegistry: @unchecked Sendable {
         case .finished:
             lock.lock()
             mihomoRelays.removeValue(forKey: identifier)
+            if mihomoRelays.isEmpty && mihomoRelays.capacity > 64 {
+                mihomoRelays.removeAll(keepingCapacity: false)
+            }
             lock.unlock()
         case let .directFallback(reason):
             startDirect(

@@ -54,6 +54,7 @@ final class AppRoutingRelayActivityReporter: @unchecked Sendable {
     private var limiter = AppRoutingRelayReportLimiter()
     private var latestSnapshot: AppRoutingRelaySnapshot?
     private var scheduledReport: DispatchWorkItem?
+    private var hasEmittedRelaying = false
 
     init(
         queue: DispatchQueue,
@@ -65,12 +66,25 @@ final class AppRoutingRelayActivityReporter: @unchecked Sendable {
 
     func report(_ snapshot: AppRoutingRelaySnapshot) {
         latestSnapshot = snapshot
+        // Always emit lifecycle/terminal transitions immediately. For periodic
+        // relaying byte updates, scale the interval dynamically with active
+        // load and skip trailing updates when no Host consumer has polled
+        // recently (the first `.relaying` sample and terminal totals still emit).
+        if snapshot.state == .relaying && hasEmittedRelaying && !RelayDynamicScheduler.shared.hasRecentActivityConsumer {
+            cancelScheduledReport()
+            return
+        }
         let now = DispatchTime.now().uptimeNanoseconds
+        let interval = RelayDynamicScheduler.shared.activityReportIntervalNanoseconds
         switch limiter.decision(
             for: snapshot.state,
-            nowNanoseconds: now
+            nowNanoseconds: now,
+            minimumIntervalNanoseconds: interval
         ) {
         case .emit:
+            if snapshot.state == .relaying {
+                hasEmittedRelaying = true
+            }
             cancelScheduledReport()
             observer(snapshot)
         case let .schedule(afterNanoseconds):

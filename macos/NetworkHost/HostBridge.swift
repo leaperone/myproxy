@@ -457,8 +457,14 @@ private actor HostController {
     }
 
     func activityBatch(cursor: UInt64, limit: Int) async throws -> HostActivityProcessBatch {
-        let response = try await transparentProxy.fetchActivity(cursor: cursor, limit: limit)
-        return HostActivityProcessBatch(response.activityBatch)
+        let response = try await transparentProxy.fetchActivityPorts(cursor: cursor, limit: limit)
+        if let portBatch = response.activityPortBatch {
+            return HostActivityProcessBatch(portBatch)
+        }
+        // Backward-compatibility fallback when the running System Extension
+        // predates `.activityPorts` (e.g. after app update before SE reload).
+        let legacy = try await transparentProxy.fetchActivity(cursor: cursor, limit: limit)
+        return HostActivityProcessBatch(legacy.activityBatch)
     }
 
     /// The most recently updated flows as formatted lines. The provider pages
@@ -1022,6 +1028,29 @@ private struct HostActivityProcessBatch: Encodable, Sendable {
     let nextCursor: UInt64
     let hasMore: Bool
     let ok: Bool
+
+    init(_ portBatch: AppRoutingActivityPortBatch, ok: Bool = true) {
+        let joinable: Set<AppRoutingRelayState> = [
+            .connecting, .ready, .relaying, .completed
+        ]
+        var entries: [Entry] = []
+        entries.reserveCapacity(portBatch.entries.count)
+        for item in portBatch.entries {
+            guard item.relayLocalPort > 0 else { continue }
+            guard joinable.contains(item.relayState) else { continue }
+            guard !item.process.isEmpty, item.process != "—" else { continue }
+            entries.append(Entry(
+                relayLocalPort: item.relayLocalPort,
+                process: item.process,
+                matcher: item.matcher.isEmpty ? item.process : item.matcher,
+                relayState: item.relayState.rawValue
+            ))
+        }
+        self.entries = entries
+        self.nextCursor = portBatch.nextCursor
+        self.hasMore = portBatch.hasMore
+        self.ok = ok
+    }
 
     init(_ batch: AppRoutingActivityBatch?, ok: Bool = true) {
         let joinable: Set<AppRoutingRelayState> = [

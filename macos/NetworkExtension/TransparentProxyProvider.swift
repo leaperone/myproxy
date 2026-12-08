@@ -62,6 +62,26 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
     private let tcpRelays = TCPFlowRelayRegistry()
     private let udpSessions = UDPFlowSessionRegistry()
     private let activities = AppRoutingActivityRing(capacity: 2_000)
+    private var pressureReclaimerID: UUID?
+
+    override init() {
+        super.init()
+        let activities = self.activities
+        let coordinator = self.flowDecisionCoordinator
+        pressureReclaimerID = RelayDynamicScheduler.shared.registerReclaimer { schedule in
+            activities.trimHistory(
+                maximumEntries: schedule.activityHistoryCap,
+                compactBacking: true
+            )
+            coordinator.trimForMemoryPressure(level: schedule.effectivePressure)
+        }
+    }
+
+    deinit {
+        if let pressureReclaimerID {
+            RelayDynamicScheduler.shared.unregisterReclaimer(pressureReclaimerID)
+        }
+    }
 
     override func startProxy(
         options: [String: Any]? = nil,
@@ -435,6 +455,7 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
                     dnsRuntimeReport: DNSProxyRuntimeRegistry.shared.snapshot()
                 )
             case .activity:
+                RelayDynamicScheduler.shared.noteActivityConsumerPolled()
                 let snapshot = runtime.apply(request)
                 let batch = activities.batch(
                     after: request.activityCursor ?? 0,
@@ -450,6 +471,26 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
                     failOpen: snapshot.failOpen,
                     message: snapshot.message,
                     activityBatch: batch,
+                    dnsRuntimeReport: nil
+                )
+            case .activityPorts:
+                RelayDynamicScheduler.shared.noteActivityConsumerPolled()
+                let snapshot = runtime.apply(request)
+                let portBatch = activities.portBatch(
+                    after: request.activityCursor ?? 0,
+                    limit: min(max(request.activityLimit ?? 200, 1), 500)
+                )
+                response = ProviderControlResponse(
+                    protocolVersion: snapshot.protocolVersion,
+                    accepted: snapshot.accepted,
+                    provider: snapshot.provider,
+                    revision: snapshot.revision,
+                    running: snapshot.running,
+                    captureEnabled: snapshot.captureEnabled,
+                    failOpen: snapshot.failOpen,
+                    message: snapshot.message,
+                    activityBatch: nil,
+                    activityPortBatch: portBatch,
                     dnsRuntimeReport: nil
                 )
             case .clearActivity:
@@ -585,19 +626,19 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
     }
 
     private func markRelayConnecting(_ flowIdentifier: UUID) {
-        guard var activity = activities.activity(for: flowIdentifier) else { return }
-        activity.relayState = .connecting
-        activity.payloadBytesAreMeasured = true
-        activity.endedAt = nil
-        activities.upsert(activity)
+        _ = activities.update(flowIdentifier: flowIdentifier) { activity in
+            activity.relayState = .connecting
+            activity.payloadBytesAreMeasured = true
+            activity.endedAt = nil
+        }
     }
 
     private func recordUDPDirectRelayUnavailable(_ original: AppRoutingActivity) {
-        guard var activity = activities.activity(for: original.flowIdentifier) else { return }
-        activity.relayState = .failed
-        activity.relayError = "The original UDP destination could not be converted for direct relay; traffic was left to macOS."
-        activity.endedAt = Date()
-        activities.upsert(activity)
+        _ = activities.update(flowIdentifier: original.flowIdentifier) { activity in
+            activity.relayState = .failed
+            activity.relayError = "The original UDP destination could not be converted for direct relay; traffic was left to macOS."
+            activity.endedAt = Date()
+        }
     }
 
     private func recordUDPAdmissionFailure(

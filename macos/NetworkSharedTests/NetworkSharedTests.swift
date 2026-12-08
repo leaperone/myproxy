@@ -1572,6 +1572,166 @@ struct NetworkSharedTests {
             try expectEqual(box.received, 8, "all 8 scatter-gather datagrams echoed intact")
         }
 
+        run.test("socks5_decoder_take_remaining_data_releases_retained_payload") {
+            var payload = Data([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x1F, 0x90])
+            let tail = Data(repeating: 0x5A, count: 4_096)
+            payload.append(tail)
+            var decoder = SOCKS5CommandReplyDecoder()
+            let reply = try decoder.append(payload)
+            try expect(reply != nil, "reply parsed")
+            try expectEqual(decoder.remainingData, tail, "coalesced tail present")
+            let taken = decoder.takeRemainingData()
+            try expectEqual(taken, tail, "taken tail matches")
+            try expect(decoder.remainingData.isEmpty, "decoder released retained payload")
+        }
+
+        run.test("dynamic_relay_schedule_adapts_to_pressure_load_and_dns_profile") {
+            let normal = DynamicRelaySchedule.resolve(
+                memoryPressure: .normal,
+                activeRelays: 10,
+                maximumActiveRelays: 4_096,
+                activeUDPSessions: 4,
+                udpProfile: .general
+            )
+            try expectEqual(normal.effectivePressure, .normal, "normal pressure")
+            try expectEqual(normal.tcpIdleTimeoutSeconds, NetworkRelayLimits.tcpIdleTimeoutSeconds, "normal tcp idle")
+            try expectEqual(normal.tcpReadChunkBytes, 65_536, "normal chunk")
+            try expectEqual(normal.activityReportIntervalNanoseconds, 250_000_000, "low-load 250ms")
+
+            let highLoad = DynamicRelaySchedule.resolve(
+                memoryPressure: .normal,
+                activeRelays: 3_000,
+                maximumActiveRelays: 4_096,
+                activeUDPSessions: 64,
+                udpProfile: .general
+            )
+            try expectEqual(highLoad.effectivePressure, .elevated, "70%+ load elevates pressure")
+            try expectEqual(highLoad.tcpIdleTimeoutSeconds, NetworkRelayLimits.tcpIdleTimeoutSeconds, "elevated keeps long-idle tcp connections alive")
+            try expectEqual(highLoad.tcpReadChunkBytes, 32_768, "elevated chunk")
+            try expect(highLoad.udpMaxOutboundBytes < 2 * 1_024 * 1_024, "udp per-session cap scales down")
+            try expectEqual(highLoad.activityReportIntervalNanoseconds, 2_000_000_000, "high-load report interval backs off")
+
+            let critical = DynamicRelaySchedule.resolve(
+                memoryPressure: .critical,
+                activeRelays: 10,
+                maximumActiveRelays: 4_096,
+                activeUDPSessions: 4,
+                udpProfile: .general
+            )
+            try expectEqual(critical.effectivePressure, .critical, "critical memory pressure")
+            try expectEqual(critical.tcpIdleTimeoutSeconds, 300, "critical tcp idle")
+            try expectEqual(critical.tcpReadChunkBytes, 16_384, "critical chunk")
+            try expectEqual(critical.activityHistoryCap, 64, "critical history cap")
+
+            let dns = DynamicRelaySchedule.resolve(
+                memoryPressure: .normal,
+                activeRelays: 10,
+                maximumActiveRelays: 4_096,
+                activeUDPSessions: 1,
+                udpProfile: .dns
+            )
+            try expectEqual(dns.udpMaxOutboundBytes, 128 * 1_024, "dns lightweight outbound budget")
+            try expectEqual(dns.udpMaxResponseBytes, 256 * 1_024, "dns burst-safe response budget")
+            try expectEqual(dns.udpIdleTimeoutSeconds, 15, "dns short idle timeout")
+            try expectEqual(dns.udpEmptyLingerSeconds, 5, "dns short empty linger")
+        }
+
+        run.test("global_udp_byte_budget_bounds_and_releases") {
+            let budget = GlobalUDPByteBudget(limitBytes: 128 * 1_024)
+            try expect(budget.reserve(bytes: 100 * 1_024), "first reserve ok")
+            try expect(!budget.reserve(bytes: 40 * 1_024), "exceeding global limit rejected")
+            try expectEqual(budget.currentUsedBytes, 100 * 1_024, "used bytes accurate")
+            budget.release(bytes: 100 * 1_024)
+            try expectEqual(budget.currentUsedBytes, 0, "released back to zero")
+            try expect(budget.reserve(bytes: 40 * 1_024), "reserve succeeds after release")
+        }
+
+        run.test("loopback_queue_pool_least_loaded_and_coalesced_idle_sweeper") {
+            let pool = LoopbackRelayQueuePool(stripeCount: 4, labelPrefix: "test.pool.dynamic")
+            let lease0 = pool.acquireLeastLoadedStripe()
+            let lease1 = pool.acquireLeastLoadedStripe()
+            let lease2 = pool.acquireLeastLoadedStripe()
+            let lease3 = pool.acquireLeastLoadedStripe()
+            try expectEqual(
+                Set([lease0.stripeIndex, lease1.stripeIndex, lease2.stripeIndex, lease3.stripeIndex]).count,
+                4,
+                "first 4 leases spread across all 4 stripes"
+            )
+            // Release stripe of lease1; next lease must pick that freed stripe (load 0 vs 1).
+            let freed = lease1.stripeIndex
+            lease1.release()
+            let lease4 = pool.acquireLeastLoadedStripe()
+            try expectEqual(lease4.stripeIndex, freed, "picks least-loaded stripe")
+
+            // Coalesced idle sweeper fires and suspends cleanly when empty.
+            let fired = DispatchSemaphore(value: 0)
+            let relayID = UUID()
+            let stripe = lease0.stripeIndex
+            let startNs = DispatchTime.now().uptimeNanoseconds
+            lease0.queue.async {
+                pool.registerIdleCheck(
+                    stripeIndex: stripe,
+                    id: relayID,
+                    sweepIntervalNanoseconds: 50_000_000,
+                    lastActivity: { startNs },
+                    timeoutNanoseconds: { 80_000_000 },
+                    onTimeout: { fired.signal() }
+                )
+            }
+            try expect(fired.wait(timeout: .now() + 2) == .success, "coalesced sweeper expired idle relay")
+            try expectEqual(pool.activeTimerStripeCount(), 0, "timer suspends when stripe empties")
+            lease0.release()
+            lease2.release()
+            lease3.release()
+            lease4.release()
+        }
+
+        run.test("activity_ring_port_batch_and_pressure_trim") {
+            let ring = BoundedAppRoutingActivityRing(capacity: 100)
+            let decision = FlowTrafficDecision(
+                disposition: .mihomo(.profileRules),
+                reason: .rule(.matchedRule("default-profile-rules"))
+            )
+            let source = AppRoutingActivitySource(
+                processIdentifier: 100,
+                userIdentifier: 501,
+                executablePath: "/Applications/Safari.app/Contents/MacOS/Safari",
+                bundleIdentifier: "com.apple.Safari"
+            )
+            let dest = AppRoutingActivityDestination(hostname: "example.com", ipAddress: "93.184.216.34", port: 443)
+            for idx in 0..<20 {
+                let state: AppRoutingRelayState = idx < 10 ? .completed : .relaying
+                let activity = AppRoutingActivity(
+                    configurationRevision: 1,
+                    startedAt: Date(),
+                    endedAt: state == .completed ? Date() : nil,
+                    source: source,
+                    destination: dest,
+                    transportProtocol: .tcp,
+                    decision: decision,
+                    configuredAction: .mihomo(.profileRules),
+                    effectiveAction: .mihomo(.profileRules),
+                    relayState: state,
+                    relayLocalPort: UInt16(30_000 + idx)
+                )
+                _ = ring.upsert(activity)
+            }
+            let page1 = ring.portBatch(after: 0, limit: 8)
+            try expectEqual(page1.entries.count, 8, "page1 limit")
+            try expect(page1.hasMore, "page1 hasMore")
+            try expectEqual(page1.entries[0].process, "Safari", "exec basename")
+            try expectEqual(page1.entries[0].matcher, "com.apple.Safari", "bundle matcher")
+            for pair in zip(page1.entries, page1.entries.dropFirst()) {
+                try expect(pair.0.sequence < pair.1.sequence, "ascending sequence")
+            }
+            let page2 = ring.portBatch(after: page1.nextCursor, limit: 20)
+            try expectEqual(page2.entries.count, 12, "page2 remaining entries")
+            try expect(!page2.hasMore, "page2 complete")
+
+            ring.trimHistory(maximumEntries: 3, compactBacking: true)
+            try expectEqual(ring.count, 13, "10 active preserved + 3 history retained")
+        }
+
         let total = run.passed + run.failed
         print("\(run.passed) passed, \(run.failed) failed, \(total) total")
         if run.failed > 0 {

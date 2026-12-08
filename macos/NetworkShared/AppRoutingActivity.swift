@@ -236,6 +236,49 @@ public struct AppRoutingActivityBatch: Codable, Hashable, Sendable {
     }
 }
 
+/// Compact wire projection used by HostBridge's relay-port → process overlay,
+/// avoiding serializing full `AppRoutingActivity` records on every poll tick.
+public struct AppRoutingActivityPortEntry: Codable, Hashable, Sendable {
+    public let sequence: UInt64
+    public let relayLocalPort: UInt16
+    public let process: String
+    public let matcher: String
+    public let relayState: AppRoutingRelayState
+
+    public init(
+        sequence: UInt64,
+        relayLocalPort: UInt16,
+        process: String,
+        matcher: String,
+        relayState: AppRoutingRelayState
+    ) {
+        self.sequence = sequence
+        self.relayLocalPort = relayLocalPort
+        self.process = process
+        self.matcher = matcher
+        self.relayState = relayState
+    }
+}
+
+public struct AppRoutingActivityPortBatch: Codable, Hashable, Sendable {
+    public let entries: [AppRoutingActivityPortEntry]
+    public let nextCursor: UInt64
+    public let droppedBeforeSequence: UInt64?
+    public let hasMore: Bool
+
+    public init(
+        entries: [AppRoutingActivityPortEntry],
+        nextCursor: UInt64,
+        droppedBeforeSequence: UInt64?,
+        hasMore: Bool
+    ) {
+        self.entries = entries
+        self.nextCursor = nextCursor
+        self.droppedBeforeSequence = droppedBeforeSequence
+        self.hasMore = hasMore
+    }
+}
+
 /// A lock-protected, active-flow-aware, last-update-ordered activity store.
 ///
 /// Active and terminal flows have separate O(1) indexes. Terminal history is
@@ -477,6 +520,176 @@ public final class BoundedAppRoutingActivityRing: @unchecked Sendable {
         )
     }
 
+    /// Returns a compact relay-port → process batch ordered ascending by
+    /// sequence, merging the two already-ordered doubly-linked lists in O(k)
+    /// without allocating or serializing full `AppRoutingActivity` structs.
+    public func portBatch(after cursor: UInt64 = 0, limit: Int) -> AppRoutingActivityPortBatch {
+        let snapshot: (
+            activeDesc: [AppRoutingActivityPortEntry],
+            historyDesc: [AppRoutingActivityPortEntry],
+            boundedLimit: Int,
+            droppedBefore: UInt64?,
+            clampedCursor: UInt64,
+            latest: UInt64
+        )? = withLock {
+            let boundedLimit = min(max(0, limit), capacity)
+            let latest = nextSequence - 1
+            guard cursor < latest else {
+                return nil
+            }
+            var activeDesc: [AppRoutingActivityPortEntry] = []
+            var activeId = newestActiveIdentifier
+            while let currentId = activeId, let record = active[currentId] {
+                if record.activity.sequence <= cursor {
+                    break
+                }
+                if let port = record.activity.relayLocalPort, port > 0 {
+                    activeDesc.append(Self.portEntry(from: record.activity, port: port))
+                }
+                activeId = record.previous
+            }
+            var historyDesc: [AppRoutingActivityPortEntry] = []
+            var historyId = newestHistoryIdentifier
+            while let currentId = historyId, let record = history[currentId] {
+                if record.activity.sequence <= cursor {
+                    break
+                }
+                if let port = record.activity.relayLocalPort, port > 0 {
+                    historyDesc.append(Self.portEntry(from: record.activity, port: port))
+                }
+                historyId = record.previous
+            }
+            return (activeDesc, historyDesc, boundedLimit, droppedBefore, cursor, latest)
+        }
+        guard let snapshot else {
+            let (dropped, latest) = withLock { (droppedBefore, nextSequence - 1) }
+            return AppRoutingActivityPortBatch(
+                entries: [],
+                nextCursor: min(cursor, latest),
+                droppedBeforeSequence: dropped,
+                hasMore: false
+            )
+        }
+        // Both arrays are descending by sequence; merge from their tails to
+        // emit ascending entries in O(active + history) with zero sort.
+        let totalEntries = snapshot.activeDesc.count + snapshot.historyDesc.count
+        if totalEntries == 0 {
+            return AppRoutingActivityPortBatch(
+                entries: [],
+                nextCursor: snapshot.latest,
+                droppedBeforeSequence: snapshot.droppedBefore,
+                hasMore: false
+            )
+        }
+        let targetCount = min(snapshot.boundedLimit, totalEntries)
+        var selected: [AppRoutingActivityPortEntry] = []
+        selected.reserveCapacity(targetCount)
+        var ai = snapshot.activeDesc.count - 1
+        var hi = snapshot.historyDesc.count - 1
+        while selected.count < targetCount {
+            if ai >= 0 && hi >= 0 {
+                let a = snapshot.activeDesc[ai]
+                let h = snapshot.historyDesc[hi]
+                if a.sequence <= h.sequence {
+                    selected.append(a)
+                    ai -= 1
+                } else {
+                    selected.append(h)
+                    hi -= 1
+                }
+            } else if ai >= 0 {
+                selected.append(snapshot.activeDesc[ai])
+                ai -= 1
+            } else if hi >= 0 {
+                selected.append(snapshot.historyDesc[hi])
+                hi -= 1
+            } else {
+                break
+            }
+        }
+        let hasMore = totalEntries > selected.count
+        let nextCur = hasMore ? (selected.last?.sequence ?? snapshot.latest) : snapshot.latest
+        return AppRoutingActivityPortBatch(
+            entries: selected,
+            nextCursor: nextCur,
+            droppedBeforeSequence: snapshot.droppedBefore,
+            hasMore: hasMore
+        )
+    }
+
+    /// Trims terminal history down to `maximumEntries` and optionally compacts
+    /// oversized dictionary backing storage after load spikes or memory pressure.
+    public func trimHistory(maximumEntries: Int, compactBacking: Bool = false) {
+        let cap = max(0, maximumEntries)
+        withLock {
+            while history.count > cap, let oldestHistoryIdentifier {
+                removeHistory(oldestHistoryIdentifier, markAsDropped: true)
+            }
+            if compactBacking {
+                if history.isEmpty {
+                    history.removeAll(keepingCapacity: false)
+                } else if history.capacity > max(64, history.count * 4) {
+                    var compacted: [UUID: LinkedRecord] = [:]
+                    compacted.reserveCapacity(history.count)
+                    for (k, v) in history {
+                        compacted[k] = v
+                    }
+                    history = compacted
+                }
+                if active.isEmpty {
+                    active.removeAll(keepingCapacity: false)
+                } else if active.capacity > max(64, active.count * 4) {
+                    var compacted: [UUID: LinkedRecord] = [:]
+                    compacted.reserveCapacity(active.count)
+                    for (k, v) in active {
+                        compacted[k] = v
+                    }
+                    active = compacted
+                }
+            }
+        }
+    }
+
+    private static func portEntry(
+        from activity: AppRoutingActivity,
+        port: UInt16
+    ) -> AppRoutingActivityPortEntry {
+        let source = activity.source
+        let execName: String
+        if let path = source.executablePath, !path.isEmpty {
+            execName = lastPathComponent(path)
+        } else {
+            execName = ""
+        }
+        let process: String
+        if !execName.isEmpty {
+            process = execName
+        } else if let bundle = source.bundleIdentifier, !bundle.isEmpty {
+            process = bundle
+        } else if let signing = source.signingIdentifier, !signing.isEmpty {
+            process = signing
+        } else {
+            process = ""
+        }
+        let matcher: String
+        if let bundle = source.bundleIdentifier, !bundle.isEmpty {
+            matcher = bundle
+        } else if !execName.isEmpty {
+            matcher = execName
+        } else if let signing = source.signingIdentifier, !signing.isEmpty {
+            matcher = signing
+        } else {
+            matcher = ""
+        }
+        return AppRoutingActivityPortEntry(
+            sequence: activity.sequence,
+            relayLocalPort: port,
+            process: process,
+            matcher: matcher,
+            relayState: activity.relayState
+        )
+    }
+
     /// Clears retained records without reusing sequences. Existing cursors can
     /// therefore detect that records were discarded.
     public func removeAll() {
@@ -632,15 +845,16 @@ public struct AppRoutingRelayReportLimiter: Sendable {
     private var lastRelayingReportAt: UInt64?
     private var scheduledDeadline: UInt64?
 
-    private static let minimumIntervalNanoseconds: UInt64 = 250_000_000
+    public static let defaultMinimumIntervalNanoseconds: UInt64 = 250_000_000
 
     public init() {}
 
     /// Lifecycle states always emit immediately. Relaying updates emit on the
-    /// first sample, then at most once per interval.
+    /// first sample, then at most once per `minimumIntervalNanoseconds`.
     public mutating func decision(
         for state: AppRoutingRelayState,
-        nowNanoseconds: UInt64
+        nowNanoseconds: UInt64,
+        minimumIntervalNanoseconds: UInt64 = defaultMinimumIntervalNanoseconds
     ) -> Decision {
         guard state == .relaying else {
             scheduledDeadline = nil
@@ -652,9 +866,8 @@ public struct AppRoutingRelayReportLimiter: Sendable {
             return .emit
         }
 
-        let nextReport = lastRelayingReportAt.addingReportingOverflow(
-            Self.minimumIntervalNanoseconds
-        )
+        let interval = max(Self.defaultMinimumIntervalNanoseconds, minimumIntervalNanoseconds)
+        let nextReport = lastRelayingReportAt.addingReportingOverflow(interval)
         let deadline = nextReport.overflow ? UInt64.max : nextReport.partialValue
         if nowNanoseconds >= deadline {
             recordRelayingReport(at: nowNanoseconds)
