@@ -1,11 +1,13 @@
-use std::collections::HashMap;
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
-use serde::de::{self, Deserializer, SeqAccess, Visitor};
+use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -326,6 +328,31 @@ pub struct LiveSnapshot {
 
 static LAST_GROUP_SELECTIONS: LazyLock<Mutex<HashMap<String, String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+static LAST_CONNECTION_COUNT: AtomicUsize = AtomicUsize::new(0);
+static LAST_CONNECTION_SEEN_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Returns a recently observed connection count when fresh within `max_age`,
+/// letting periodic resource sampling avoid triggering a multi-MB `/connections`
+/// serialization when the UI or another poll already measured it.
+pub fn recent_connection_count(max_age: Duration) -> Option<usize> {
+    let seen = LAST_CONNECTION_SEEN_MS.load(AtomicOrdering::Acquire);
+    if seen == 0 {
+        return None;
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_millis() as u64;
+    let age_ms = now.saturating_sub(seen);
+    (age_ms <= max_age.as_millis() as u64).then(|| LAST_CONNECTION_COUNT.load(AtomicOrdering::Relaxed))
+}
+
+fn record_connection_count(count: usize) {
+    LAST_CONNECTION_COUNT.store(count, AtomicOrdering::Relaxed);
+    if let Ok(d) = SystemTime::now().duration_since(UNIX_EPOCH) {
+        LAST_CONNECTION_SEEN_MS.store(d.as_millis() as u64, AtomicOrdering::Release);
+    }
+}
 
 #[derive(Deserialize)]
 struct TotalsResponse {
@@ -337,48 +364,457 @@ struct TotalsResponse {
     connections: usize,
 }
 
+#[derive(Default)]
+struct TopConnections {
+    total: usize,
+    top: Vec<RawConnection>,
+}
+
 #[derive(Deserialize)]
 struct ConnectionsResponse {
     #[serde(default, rename = "uploadTotal")]
     upload_total: u64,
     #[serde(default, rename = "downloadTotal")]
     download_total: u64,
-    #[serde(default)]
-    connections: Vec<RawConnection>,
+    #[serde(default, deserialize_with = "deserialize_top_connections")]
+    connections: TopConnections,
 }
 
-#[derive(Deserialize)]
+#[derive(Default)]
 struct RawConnection {
-    #[serde(default)]
     id: String,
-    #[serde(default)]
     metadata: RawMetadata,
-    #[serde(default)]
     upload: u64,
-    #[serde(default)]
     download: u64,
-    #[serde(default)]
     start: String,
-    #[serde(default)]
     chains: Vec<String>,
+    /// Reusable pool of cleared String buffers for `chains` so discarded
+    /// connections perform zero heap allocations while streaming.
+    chains_pool: Vec<String>,
 }
 
-#[derive(Deserialize, Default)]
+impl RawConnection {
+    fn total_bytes(&self) -> u64 {
+        self.upload.saturating_add(self.download)
+    }
+
+    fn reset(&mut self) {
+        self.id.clear();
+        self.metadata.reset();
+        self.upload = 0;
+        self.download = 0;
+        self.start.clear();
+        while let Some(mut s) = self.chains.pop() {
+            s.clear();
+            self.chains_pool.push(s);
+        }
+    }
+}
+
+#[derive(Default)]
+enum RawNetwork {
+    #[default]
+    Empty,
+    Tcp,
+    Udp,
+    Other(String),
+}
+
+impl RawNetwork {
+    fn to_display(&self) -> String {
+        match self {
+            Self::Empty => "—".into(),
+            Self::Tcp => "TCP".into(),
+            Self::Udp => "UDP".into(),
+            Self::Other(s) => s.to_ascii_uppercase(),
+        }
+    }
+}
+
+#[derive(Default)]
 struct RawMetadata {
-    #[serde(default)]
-    network: String,
-    #[serde(default)]
+    network: RawNetwork,
     host: String,
-    #[serde(default, rename = "destinationIP")]
     destination_ip: String,
-    #[serde(default, rename = "destinationPort")]
-    destination_port: Value,
-    #[serde(default, rename = "sourcePort")]
-    source_port: Value,
-    #[serde(default)]
+    destination_port: Option<u16>,
+    source_port: Option<u16>,
     process: String,
-    #[serde(default, rename = "processPath")]
     process_path: String,
+}
+
+impl RawMetadata {
+    fn reset(&mut self) {
+        self.network = RawNetwork::Empty;
+        self.host.clear();
+        self.destination_ip.clear();
+        self.destination_port = None;
+        self.source_port = None;
+        self.process.clear();
+        self.process_path.clear();
+    }
+}
+
+struct StrIntoSeed<'a>(&'a mut String);
+
+impl<'de> DeserializeSeed<'de> for StrIntoSeed<'_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        struct V<'a>(&'a mut String);
+        impl<'de> Visitor<'de> for V<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("string")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<(), E> {
+                self.0.clear();
+                self.0.push_str(v);
+                Ok(())
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+                self.0.clear();
+                Ok(())
+            }
+            fn visit_none<E: de::Error>(self) -> Result<(), E> {
+                self.0.clear();
+                Ok(())
+            }
+        }
+        deserializer.deserialize_any(V(self.0))
+    }
+}
+
+struct NetworkIntoSeed<'a>(&'a mut RawNetwork);
+
+impl<'de> DeserializeSeed<'de> for NetworkIntoSeed<'_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        struct V<'a>(&'a mut RawNetwork);
+        impl<'de> Visitor<'de> for V<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("network protocol string")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<(), E> {
+                *self.0 = if v.is_empty() {
+                    RawNetwork::Empty
+                } else if v.eq_ignore_ascii_case("tcp") {
+                    RawNetwork::Tcp
+                } else if v.eq_ignore_ascii_case("udp") {
+                    RawNetwork::Udp
+                } else {
+                    RawNetwork::Other(v.to_string())
+                };
+                Ok(())
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+                *self.0 = RawNetwork::Empty;
+                Ok(())
+            }
+            fn visit_none<E: de::Error>(self) -> Result<(), E> {
+                *self.0 = RawNetwork::Empty;
+                Ok(())
+            }
+        }
+        deserializer.deserialize_any(V(self.0))
+    }
+}
+
+struct ChainsIntoSeed<'a> {
+    chains: &'a mut Vec<String>,
+    pool: &'a mut Vec<String>,
+}
+
+impl<'de> DeserializeSeed<'de> for ChainsIntoSeed<'_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        struct V<'a> {
+            chains: &'a mut Vec<String>,
+            pool: &'a mut Vec<String>,
+        }
+        impl<'de> Visitor<'de> for V<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("chains array")
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+                Ok(())
+            }
+            fn visit_none<E: de::Error>(self) -> Result<(), E> {
+                Ok(())
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                loop {
+                    let mut buf = self.pool.pop().unwrap_or_default();
+                    if seq.next_element_seed(StrIntoSeed(&mut buf))?.is_some() {
+                        self.chains.push(buf);
+                    } else {
+                        self.pool.push(buf);
+                        break;
+                    }
+                }
+                Ok(())
+            }
+        }
+        deserializer.deserialize_any(V {
+            chains: self.chains,
+            pool: self.pool,
+        })
+    }
+}
+
+struct MetadataIntoSeed<'a>(&'a mut RawMetadata);
+
+impl<'de> DeserializeSeed<'de> for MetadataIntoSeed<'_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        struct V<'a>(&'a mut RawMetadata);
+        impl<'de> Visitor<'de> for V<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("connection metadata object")
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+                Ok(())
+            }
+            fn visit_none<E: de::Error>(self) -> Result<(), E> {
+                Ok(())
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                enum Field {
+                    Network,
+                    Host,
+                    DestinationIP,
+                    DestinationPort,
+                    SourcePort,
+                    Process,
+                    ProcessPath,
+                    Ignore,
+                }
+                impl<'de> Deserialize<'de> for Field {
+                    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                        struct F;
+                        impl<'de> Visitor<'de> for F {
+                            type Value = Field;
+                            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                                f.write_str("metadata field name")
+                            }
+                            fn visit_str<E: de::Error>(self, v: &str) -> Result<Field, E> {
+                                Ok(match v {
+                                    "network" => Field::Network,
+                                    "host" => Field::Host,
+                                    "destinationIP" => Field::DestinationIP,
+                                    "destinationPort" => Field::DestinationPort,
+                                    "sourcePort" => Field::SourcePort,
+                                    "process" => Field::Process,
+                                    "processPath" => Field::ProcessPath,
+                                    _ => Field::Ignore,
+                                })
+                            }
+                        }
+                        d.deserialize_identifier(F)
+                    }
+                }
+                while let Some(field) = map.next_key::<Field>()? {
+                    match field {
+                        Field::Network => map.next_value_seed(NetworkIntoSeed(&mut self.0.network))?,
+                        Field::Host => map.next_value_seed(StrIntoSeed(&mut self.0.host))?,
+                        Field::DestinationIP => {
+                            map.next_value_seed(StrIntoSeed(&mut self.0.destination_ip))?
+                        }
+                        Field::DestinationPort => {
+                            self.0.destination_port = map.next_value_seed(PortSeed)?;
+                        }
+                        Field::SourcePort => {
+                            self.0.source_port = map.next_value_seed(PortSeed)?;
+                        }
+                        Field::Process => map.next_value_seed(StrIntoSeed(&mut self.0.process))?,
+                        Field::ProcessPath => {
+                            map.next_value_seed(StrIntoSeed(&mut self.0.process_path))?
+                        }
+                        Field::Ignore => {
+                            let _: de::IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+        deserializer.deserialize_any(V(self.0))
+    }
+}
+
+struct PortSeed;
+
+impl<'de> DeserializeSeed<'de> for PortSeed {
+    type Value = Option<u16>;
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Option<u16>, D::Error> {
+        deserialize_port(deserializer)
+    }
+}
+
+struct RawConnectionIntoSeed<'a>(&'a mut RawConnection);
+
+impl<'de> DeserializeSeed<'de> for RawConnectionIntoSeed<'_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        struct V<'a>(&'a mut RawConnection);
+        impl<'de> Visitor<'de> for V<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("connection object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                enum Field {
+                    Id,
+                    Metadata,
+                    Upload,
+                    Download,
+                    Start,
+                    Chains,
+                    Ignore,
+                }
+                impl<'de> Deserialize<'de> for Field {
+                    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                        struct F;
+                        impl<'de> Visitor<'de> for F {
+                            type Value = Field;
+                            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                                f.write_str("connection field name")
+                            }
+                            fn visit_str<E: de::Error>(self, v: &str) -> Result<Field, E> {
+                                Ok(match v {
+                                    "id" => Field::Id,
+                                    "metadata" => Field::Metadata,
+                                    "upload" => Field::Upload,
+                                    "download" => Field::Download,
+                                    "start" => Field::Start,
+                                    "chains" => Field::Chains,
+                                    _ => Field::Ignore,
+                                })
+                            }
+                        }
+                        d.deserialize_identifier(F)
+                    }
+                }
+                while let Some(field) = map.next_key::<Field>()? {
+                    match field {
+                        Field::Id => map.next_value_seed(StrIntoSeed(&mut self.0.id))?,
+                        Field::Metadata => {
+                            map.next_value_seed(MetadataIntoSeed(&mut self.0.metadata))?
+                        }
+                        Field::Upload => self.0.upload = map.next_value()?,
+                        Field::Download => self.0.download = map.next_value()?,
+                        Field::Start => map.next_value_seed(StrIntoSeed(&mut self.0.start))?,
+                        Field::Chains => map.next_value_seed(ChainsIntoSeed {
+                            chains: &mut self.0.chains,
+                            pool: &mut self.0.chains_pool,
+                        })?,
+                        Field::Ignore => {
+                            let _: de::IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+        self.0.reset();
+        deserializer.deserialize_map(V(self.0))
+    }
+}
+
+fn deserialize_port<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u16>, D::Error> {
+    struct PortVisitor;
+    impl<'de> Visitor<'de> for PortVisitor {
+        type Value = Option<u16>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("port number or numeric string")
+        }
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<Option<u16>, E> {
+            Ok(u16::try_from(v).ok().filter(|n| *n > 0))
+        }
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<Option<u16>, E> {
+            Ok(u16::try_from(v).ok().filter(|n| *n > 0))
+        }
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Option<u16>, E> {
+            Ok(v.trim().parse::<u16>().ok().filter(|n| *n > 0))
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<Option<u16>, E> {
+            Ok(None)
+        }
+        fn visit_none<E: de::Error>(self) -> Result<Option<u16>, E> {
+            Ok(None)
+        }
+    }
+    deserializer.deserialize_any(PortVisitor)
+}
+
+struct HeapConn {
+    bytes: u64,
+    seq: usize,
+    raw: RawConnection,
+}
+
+impl PartialEq for HeapConn {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes && self.seq == other.seq
+    }
+}
+impl Eq for HeapConn {}
+impl PartialOrd for HeapConn {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for HeapConn {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.bytes.cmp(&other.bytes).then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
+fn deserialize_top_connections<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<TopConnections, D::Error> {
+    struct TopVisitor;
+    impl<'de> Visitor<'de> for TopVisitor {
+        type Value = TopConnections;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("connection array")
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<TopConnections, E> {
+            Ok(TopConnections::default())
+        }
+        fn visit_none<E: de::Error>(self) -> Result<TopConnections, E> {
+            Ok(TopConnections::default())
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<TopConnections, A::Error> {
+            let mut total = 0usize;
+            let mut heap: BinaryHeap<Reverse<HeapConn>> =
+                BinaryHeap::with_capacity(UI_CONNECTION_CAP + 1);
+            let mut scratch = RawConnection::default();
+            while seq
+                .next_element_seed(RawConnectionIntoSeed(&mut scratch))?
+                .is_some()
+            {
+                let idx = total;
+                total += 1;
+                let bytes = scratch.total_bytes();
+                if heap.len() < UI_CONNECTION_CAP {
+                    let raw = std::mem::take(&mut scratch);
+                    heap.push(Reverse(HeapConn { bytes, seq: idx, raw }));
+                } else if let Some(mut min_entry) = heap.peek_mut() {
+                    if bytes > min_entry.0.bytes {
+                        min_entry.0.bytes = bytes;
+                        min_entry.0.seq = idx;
+                        std::mem::swap(&mut min_entry.0.raw, &mut scratch);
+                    }
+                }
+            }
+            let mut top: Vec<RawConnection> = heap.into_iter().map(|r| r.0.raw).collect();
+            top.sort_unstable_by(|a, b| b.total_bytes().cmp(&a.total_bytes()));
+            Ok(TopConnections { total, top })
+        }
+    }
+    deserializer.deserialize_any(TopVisitor)
 }
 
 #[derive(Deserialize, Default)]
@@ -431,30 +867,31 @@ pub fn fetch(mixed_port: u16, system_extension: bool) -> Result<TrafficSnapshot>
         .set("Authorization", auth_header())
         .call()
         .with_context(|| format!("GET connections :{}", controller_port(mixed_port)))?;
-    let mut parsed: ConnectionsResponse =
-        serde_json::from_reader(std::io::BufReader::new(resp.into_reader()))
-            .context("parse connections json")?;
-    let connection_count = parsed.connections.len();
-    if connection_count > UI_CONNECTION_CAP {
-        parsed.connections.select_nth_unstable_by(UI_CONNECTION_CAP, |a, b| {
-            b.upload
-                .saturating_add(b.download)
-                .cmp(&a.upload.saturating_add(a.download))
-        });
-        parsed.connections.truncate(UI_CONNECTION_CAP);
-    }
-    parsed.connections.sort_unstable_by(|a, b| {
-        b.upload
-            .saturating_add(b.download)
-            .cmp(&a.upload.saturating_add(a.download))
-    });
-    let by_port = crate::network_extension::activity_process_by_port(system_extension);
+    let parsed: ConnectionsResponse = serde_json::from_reader(
+        std::io::BufReader::with_capacity(64 * 1024, resp.into_reader()),
+    )
+    .context("parse connections json")?;
+    let connection_count = parsed.connections.total;
+    record_connection_count(connection_count);
+    let source_ports: Vec<u16> = if system_extension {
+        parsed
+            .connections
+            .top
+            .iter()
+            .filter_map(|raw| raw.metadata.source_port)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let by_port =
+        crate::network_extension::lookup_activity_processes(system_extension, &source_ports);
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
         .map(|d| d.as_secs() as i64);
     let connections: Vec<LiveConnection> = parsed
         .connections
+        .top
         .into_iter()
         .map(|raw| LiveConnection::from_raw_at(raw, &by_port, now_unix))
         .collect();
@@ -477,9 +914,11 @@ pub fn fetch_totals(mixed_port: u16) -> Result<TrafficTotals> {
         .set("Authorization", auth_header())
         .call()
         .with_context(|| format!("GET connections totals :{}", controller_port(mixed_port)))?;
-    let parsed: TotalsResponse =
-        serde_json::from_reader(std::io::BufReader::new(resp.into_reader()))
-            .context("parse connections totals json")?;
+    let parsed: TotalsResponse = serde_json::from_reader(
+        std::io::BufReader::with_capacity(64 * 1024, resp.into_reader()),
+    )
+    .context("parse connections totals json")?;
+    record_connection_count(parsed.connections);
     Ok(TrafficTotals {
         upload_total: parsed.upload_total,
         download_total: parsed.download_total,
@@ -608,24 +1047,27 @@ fn record_group_selection_changes(groups: &[LiveGroup]) {
     let mut previous = LAST_GROUP_SELECTIONS
         .lock()
         .unwrap_or_else(|err| err.into_inner());
+    let live_names: HashSet<&str> = groups.iter().map(|g| g.name.as_str()).collect();
+    previous.retain(|name, _| live_names.contains(name.as_str()));
     for group in groups {
         let now = group.now.trim();
         if now.is_empty() {
             continue;
         }
-        let current = now.to_string();
-        if let Some(before) = previous.get(&group.name).cloned() {
-            if before != current {
+        if let Some(before) = previous.get(&group.name) {
+            if before != now {
                 log::info(
                     "proxy-group",
                     format!(
                         "group={} kind={} changed {} -> {}",
-                        group.name, group.kind, before, current
+                        group.name, group.kind, before, now
                     ),
                 );
+                previous.insert(group.name.clone(), now.to_string());
             }
+        } else {
+            previous.insert(group.name.clone(), now.to_string());
         }
-        previous.insert(group.name.clone(), current);
     }
 }
 
@@ -945,7 +1387,7 @@ impl LiveConnection {
     ) -> Self {
         let mut process = process_label(&raw.metadata.process, &raw.metadata.process_path);
         let mut app_matcher = process.clone();
-        if let Some(port) = parse_port(&raw.metadata.source_port) {
+        if let Some(port) = raw.metadata.source_port {
             if let Some(hit) = by_port.get(&port) {
                 if !hit.display.is_empty() && hit.display != "—" {
                     process = hit.display.clone();
@@ -960,7 +1402,7 @@ impl LiveConnection {
         let destination = destination_label(
             &raw.metadata.host,
             &raw.metadata.destination_ip,
-            &value_as_string(&raw.metadata.destination_port),
+            raw.metadata.destination_port,
         );
         let chain = if raw.chains.is_empty() {
             "—".into()
@@ -979,24 +1421,12 @@ impl LiveConnection {
             destination,
             destination_host: raw.metadata.host.trim().to_string(),
             destination_ip: raw.metadata.destination_ip.trim().to_string(),
-            network: if raw.metadata.network.is_empty() {
-                "—".into()
-            } else {
-                raw.metadata.network.to_ascii_uppercase()
-            },
+            network: raw.metadata.network.to_display(),
             chain,
             upload: raw.upload,
             download: raw.download,
             duration: format_age(secs_since_start_at(&raw.start, now_unix)),
         }
-    }
-}
-
-fn parse_port(value: &Value) -> Option<u16> {
-    match value {
-        Value::Number(n) => n.as_u64().and_then(|n| u16::try_from(n).ok()).filter(|n| *n > 0),
-        Value::String(s) => s.trim().parse::<u16>().ok().filter(|n| *n > 0),
-        _ => None,
     }
 }
 
@@ -1013,10 +1443,9 @@ fn process_label(process: &str, path: &str) -> String {
         .unwrap_or_else(|| "—".into())
 }
 
-fn destination_label(host: &str, ip: &str, port: &str) -> String {
+fn destination_label(host: &str, ip: &str, port: Option<u16>) -> String {
     let host = host.trim();
     let ip = ip.trim();
-    let port = port.trim();
     let base = if !host.is_empty() {
         host
     } else if !ip.is_empty() {
@@ -1024,18 +1453,9 @@ fn destination_label(host: &str, ip: &str, port: &str) -> String {
     } else {
         return "—".into();
     };
-    if port.is_empty() || port == "0" {
-        base.to_string()
-    } else {
-        format!("{base}:{port}")
-    }
-}
-
-fn value_as_string(value: &Value) -> String {
-    match value {
-        Value::String(s) => s.clone(),
-        Value::Number(n) => n.to_string(),
-        _ => String::new(),
+    match port {
+        Some(p) if p > 0 => format!("{base}:{p}"),
+        _ => base.to_string(),
     }
 }
 
@@ -1272,17 +1692,18 @@ mod tests {
         RawConnection {
             id: id.into(),
             metadata: RawMetadata {
-                source_port: Value::from(source_port),
+                source_port: (source_port > 0).then_some(source_port),
                 process: process.into(),
                 host: host.into(),
-                destination_port: Value::from(443),
-                network: "tcp".into(),
+                destination_port: Some(443),
+                network: RawNetwork::Tcp,
                 ..RawMetadata::default()
             },
             upload: 0,
             download: 0,
             start: String::new(),
             chains: vec!["PROXY".into()],
+            chains_pool: Vec::new(),
         }
     }
 
@@ -1318,5 +1739,33 @@ mod tests {
         assert_eq!(arc.app_matcher, "company.thebrowser.Browser");
         assert_eq!(untouched.process, "curl");
         assert_eq!(untouched.app_matcher, "curl");
+    }
+
+    #[test]
+    fn streaming_connections_keeps_exact_top_cap_and_mixed_port_types() {
+        let mut items = String::new();
+        for i in 0..350usize {
+            if i > 0 {
+                items.push(',');
+            }
+            let port_json = if i % 2 == 0 {
+                format!("\"{}\"", 20_000 + i)
+            } else {
+                format!("{}", 20_000 + i)
+            };
+            items.push_str(&format!(
+                r#"{{"id":"c{i}","metadata":{{"network":"tcp","host":"h{i}.test","destinationPort":443,"sourcePort":{port_json},"process":"app"}},"upload":{i},"download":{}}}"#,
+                i * 10
+            ));
+        }
+        let body = format!(r#"{{"uploadTotal":1,"downloadTotal":2,"connections":[{items}]}}"#);
+        let parsed: ConnectionsResponse = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed.connections.total, 350);
+        assert_eq!(parsed.connections.top.len(), UI_CONNECTION_CAP);
+        assert_eq!(parsed.connections.top[0].id, "c349");
+        assert_eq!(parsed.connections.top[0].metadata.source_port, Some(20_349));
+        assert_eq!(parsed.connections.top[1].id, "c348");
+        assert_eq!(parsed.connections.top[1].metadata.source_port, Some(20_348));
+        assert_eq!(parsed.connections.top[UI_CONNECTION_CAP - 1].id, "c150");
     }
 }

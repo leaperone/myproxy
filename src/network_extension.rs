@@ -334,7 +334,9 @@ mod activity_port_cache {
             cache.cursor = 0;
             cache.tick = 0;
             cache.ports.clear();
+            cache.ports.shrink_to_fit();
             cache.order.clear();
+            cache.order.shrink_to_fit();
         }
     }
 
@@ -345,6 +347,140 @@ mod activity_port_cache {
             .map(|(&port, (proc_info, _))| (port, proc_info.clone()))
             .collect()
     }
+
+    pub(super) fn lookup(cache: &Cache, ports: &[u16]) -> HashMap<u16, ActivityProcess> {
+        let mut out = HashMap::with_capacity(ports.len().min(cache.ports.len()));
+        for &port in ports {
+            if let Some((proc_info, _)) = cache.ports.get(&port) {
+                out.entry(port).or_insert_with(|| proc_info.clone());
+            }
+        }
+        out
+    }
+}
+
+/// Drops cached NE relay-port entries and shrinks their backing allocations.
+pub fn clear_activity_port_cache() {
+    #[cfg(target_os = "macos")]
+    activity_port_cache::clear();
+}
+
+/// Latest NE relay-port → process map for only the requested `ports`.
+/// Avoids cloning the full 2,000-entry cache on every connections poll.
+pub fn lookup_activity_processes(
+    system_extension: bool,
+    ports: &[u16],
+) -> std::collections::HashMap<u16, ActivityProcess> {
+    #[cfg(target_os = "macos")]
+    {
+        if !system_extension {
+            activity_port_cache::clear();
+            return std::collections::HashMap::new();
+        }
+        if !login_item::is_bundled() {
+            return std::collections::HashMap::new();
+        }
+        refresh_activity_port_cache();
+        if ports.is_empty() {
+            return std::collections::HashMap::new();
+        }
+        activity_port_cache::lock()
+            .lock()
+            .map(|cache| activity_port_cache::lookup(&cache, ports))
+            .unwrap_or_default()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (system_extension, ports);
+        std::collections::HashMap::new()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn refresh_activity_port_cache() {
+    let cache_mutex = activity_port_cache::lock();
+    let start_cursor = cache_mutex.lock().map(|c| c.cursor).unwrap_or(0);
+    let mut cursor = start_cursor;
+    let mut reset = false;
+    let mut updates: Vec<(u16, ActivityProcess)> = Vec::new();
+    let mut any_ok = false;
+
+    for page in 0..4 {
+        let value = unsafe { ffi::myproxy_ne_activity_batch(cursor, 500) };
+        let Some(json) = take_error(value) else {
+            break;
+        };
+        let Ok(batch) = serde_json::from_str::<ActivityBatch>(&json) else {
+            break;
+        };
+        if !batch.ok {
+            // Transient IPC timeout/error: preserve cached ports without
+            // resetting or issuing a second blocking FFI call.
+            break;
+        }
+        any_ok = true;
+        if page == 0 && cursor > 0 && batch.next_cursor < cursor {
+            // Provider restarted and sequence reset below our cursor; re-sync from 0.
+            reset = true;
+            cursor = 0;
+            updates.clear();
+            continue;
+        }
+        for entry in batch.entries {
+            if entry.relay_local_port > 0 && joinable_relay_state(&entry.relay_state) {
+                updates.push((
+                    entry.relay_local_port,
+                    ActivityProcess {
+                        display: entry.process,
+                        matcher: entry.matcher,
+                    },
+                ));
+            }
+        }
+        let progressed = batch.next_cursor > cursor;
+        cursor = batch.next_cursor;
+        if !batch.has_more || !progressed {
+            break;
+        }
+    }
+
+    if !any_ok {
+        return;
+    }
+    let Ok(mut cache) = cache_mutex.lock() else {
+        return;
+    };
+    if reset {
+        cache.ports.clear();
+        cache.order.clear();
+    }
+    cache.cursor = cursor;
+    for (port, proc_info) in updates {
+        cache.tick = cache.tick.wrapping_add(1);
+        let stamp = cache.tick;
+        cache.ports.insert(port, (proc_info, stamp));
+        cache.order.push_back((port, stamp));
+    }
+    while cache.ports.len() > activity_port_cache::MAX_CACHED_PORTS {
+        let Some((evict_port, evict_stamp)) = cache.order.pop_front() else {
+            break;
+        };
+        if cache
+            .ports
+            .get(&evict_port)
+            .is_some_and(|(_, current_stamp)| *current_stamp == evict_stamp)
+        {
+            cache.ports.remove(&evict_port);
+        }
+    }
+    // Keep stale entries in `order` bounded too.
+    if cache.order.len() > activity_port_cache::MAX_CACHED_PORTS * 2 {
+        let cache = &mut *cache;
+        let ports = &cache.ports;
+        cache
+            .order
+            .retain(|(p, s)| ports.get(p).is_some_and(|(_, current)| *current == *s));
+    }
 }
 
 /// Latest NE relay-port → process map. Empty when SE is off or the host cannot read activity.
@@ -353,100 +489,18 @@ pub fn activity_process_by_port(
 ) -> std::collections::HashMap<u16, ActivityProcess> {
     #[cfg(target_os = "macos")]
     {
-        use std::collections::HashMap;
-
         if !system_extension {
             activity_port_cache::clear();
-            return HashMap::new();
+            return std::collections::HashMap::new();
         }
         if !login_item::is_bundled() {
-            return HashMap::new();
+            return std::collections::HashMap::new();
         }
-
-        let cache_mutex = activity_port_cache::lock();
-        let start_cursor = cache_mutex.lock().map(|c| c.cursor).unwrap_or(0);
-        let mut cursor = start_cursor;
-        let mut reset = false;
-        let mut updates: Vec<(u16, ActivityProcess)> = Vec::new();
-        let mut any_ok = false;
-
-        for page in 0..4 {
-            let value = unsafe { ffi::myproxy_ne_activity_batch(cursor, 500) };
-            let Some(json) = take_error(value) else {
-                break;
-            };
-            let Ok(batch) = serde_json::from_str::<ActivityBatch>(&json) else {
-                break;
-            };
-            if !batch.ok {
-                // Transient IPC timeout/error: preserve cached ports without
-                // resetting or issuing a second blocking FFI call.
-                break;
-            }
-            any_ok = true;
-            if page == 0 && cursor > 0 && batch.next_cursor < cursor {
-                // Provider restarted and sequence reset below our cursor; re-sync from 0.
-                reset = true;
-                cursor = 0;
-                updates.clear();
-                continue;
-            }
-            for entry in batch.entries {
-                if entry.relay_local_port > 0 && joinable_relay_state(&entry.relay_state) {
-                    updates.push((
-                        entry.relay_local_port,
-                        ActivityProcess {
-                            display: entry.process,
-                            matcher: entry.matcher,
-                        },
-                    ));
-                }
-            }
-            let progressed = batch.next_cursor > cursor;
-            cursor = batch.next_cursor;
-            if !batch.has_more || !progressed {
-                break;
-            }
-        }
-
-        let Ok(mut cache) = cache_mutex.lock() else {
-            return updates.into_iter().collect();
-        };
-        if !any_ok {
-            return activity_port_cache::snapshot(&cache);
-        }
-        if reset {
-            cache.ports.clear();
-            cache.order.clear();
-        }
-        cache.cursor = cursor;
-        for (port, proc_info) in updates {
-            cache.tick = cache.tick.wrapping_add(1);
-            let stamp = cache.tick;
-            cache.ports.insert(port, (proc_info, stamp));
-            cache.order.push_back((port, stamp));
-        }
-        while cache.ports.len() > activity_port_cache::MAX_CACHED_PORTS {
-            let Some((evict_port, evict_stamp)) = cache.order.pop_front() else {
-                break;
-            };
-            if cache
-                .ports
-                .get(&evict_port)
-                .is_some_and(|(_, current_stamp)| *current_stamp == evict_stamp)
-            {
-                cache.ports.remove(&evict_port);
-            }
-        }
-        // Keep stale entries in `order` bounded too.
-        if cache.order.len() > activity_port_cache::MAX_CACHED_PORTS * 2 {
-            let cache = &mut *cache;
-            let ports = &cache.ports;
-            cache.order.retain(|(p, s)| {
-                ports.get(p).is_some_and(|(_, current)| *current == *s)
-            });
-        }
-        activity_port_cache::snapshot(&cache)
+        refresh_activity_port_cache();
+        activity_port_cache::lock()
+            .lock()
+            .map(|cache| activity_port_cache::snapshot(&cache))
+            .unwrap_or_default()
     }
     #[cfg(not(target_os = "macos"))]
     {
