@@ -1013,6 +1013,9 @@ impl Supervisor {
             }
             candidate.activation_generation = candidate.generation;
             candidate.save()?;
+            if !should_run {
+                crate::network_extension::prune_listener_ports(None);
+            }
             if let Some(health) = health {
                 self.reset_health();
                 self.store_health(health);
@@ -1223,6 +1226,10 @@ impl Supervisor {
         let mut operation = acquire_operation()?;
         operation.show(OperationState::Disconnecting)?;
         let result = self.disconnect_inner(None);
+        // Internal reconnects may still roll back to the previous listener assignments.
+        if result.is_ok() {
+            crate::network_extension::prune_listener_ports(None);
+        }
         self.record_result(&result);
         result
     }
@@ -1284,7 +1291,6 @@ impl Supervisor {
         crate::tailscale::stop();
         // A surviving leftover keeps the pid file so the next attempt still finds it.
         if reclaimed.is_ok() {
-            crate::network_extension::prune_listener_ports(None);
             if let Ok(path) = paths::pid_path() {
                 let _ = fs::remove_file(path);
             }

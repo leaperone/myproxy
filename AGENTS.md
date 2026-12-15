@@ -61,6 +61,8 @@ Local snapshots under `~/project/myproxy-references/` (retrieved **2026-09-15**,
 | Source | Official source and local directory | Recorded revision | Purpose / license |
 | --- | --- | --- | --- |
 | Bundled mihomo source | [MetaCubeX/mihomo v1.19.30](https://github.com/MetaCubeX/mihomo/tree/ac017cdd246ce8bd547653d927e7bf77d7ee73d5) · `mihomo-v1.19.30/` | `v1.19.30`, `ac017cdd246ce8bd547653d927e7bf77d7ee73d5` | Primary reference for default bundled core; GPL-3.0 |
+| mihomo comparison binary | [MetaCubeX/mihomo v1.19.35](https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.35) | `mihomo-darwin-arm64-v1.19.35.gz`, SHA-256 `82964a173f0c8741e22cf361dd9b78da1e8840c02ec0a1af6b5aa849a684aed7` | Loopback benchmark only, GPL-3.0 |
+| Xray channel | [MyProxy Xray](https://github.com/leaperone/myproxy/tree/1ccadc111fe725a36ba3c3e7165cfce29f3e8d29) | `xray`, `1ccadc111fe725a36ba3c3e7165cfce29f3e8d29` | Compare admission, relay and routing architecture |
 | Upstream mihomo core | [MetaCubeX/mihomo, Meta branch](https://github.com/MetaCubeX/mihomo/tree/Meta) · `mihomo/` | `Meta`, `ab405bad5beeeac8b003bb01f60f134f6df54471` | Compare newer core behavior; GPL-3.0 |
 | mihomo docs | [Website](https://wiki.metacubex.one/) · `Meta-Docs/`, `mihomo-official-pages/` | Docs `main`, `517f4c2303aae17eee681129bde6422e9f7a4e67` | YAML and controller contracts |
 | Proxifier for Mac | [Official v3 docs](https://www.proxifier.com/docs/mac-v3/) · `Proxifier-official-docs/` | 7 snapshots (`SOURCE.json`) | User-facing rules/DNS reference; closed-source |

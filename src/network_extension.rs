@@ -1183,12 +1183,20 @@ mod tests {
         request.revision = 0;
         session.prune_ports(Some(&request));
         assert_eq!(session.group_ports.len(), 3);
+        let restored = allocate_named_ports(&["old".into()], &mut session, 8080, 8180, 7890)
+            .expect("rollback must reuse its original inlet");
+        assert_eq!(restored[0].port, 8081);
         request.revision = current;
         session.prune_ports(Some(&request));
         assert_eq!(session.group_ports.len(), 2);
         assert_eq!(session.group_ports["active"], 8082);
         assert_eq!(session.group_ports["gfw:active"], 8083);
         assert_eq!(session.next_port, 8084);
+        for i in 0..100 {
+            session.group_ports.insert(format!("removed-{i}"), 9000 + i);
+            session.prune_ports(None);
+            assert_eq!(session.group_ports.len(), 2);
+        }
     }
 
     #[test]
