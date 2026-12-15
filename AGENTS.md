@@ -60,6 +60,7 @@ Local snapshots under `~/project/myproxy-references/` (retrieved **2026-09-15**,
 
 | Source | Official source and local directory | Recorded revision | Purpose / license |
 | --- | --- | --- | --- |
+| Core Text bindings | [Servo fix](https://github.com/servo/core-foundation-rs/commit/6f844cf1a1a18e25b70fcdf1bcdc458555bd2eff) · `ThirdParty/core-text/` | `core-text 21.0.0` plus the descriptor ownership fix | GPUI font lookup, MIT or Apache-2.0 |
 | Bundled mihomo source | [MetaCubeX/mihomo v1.19.30](https://github.com/MetaCubeX/mihomo/tree/ac017cdd246ce8bd547653d927e7bf77d7ee73d5) · `mihomo-v1.19.30/` | `v1.19.30`, `ac017cdd246ce8bd547653d927e7bf77d7ee73d5` | Primary reference for default bundled core; GPL-3.0 |
 | mihomo comparison binary | [MetaCubeX/mihomo v1.19.35](https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.35) | `mihomo-darwin-arm64-v1.19.35.gz`, SHA-256 `82964a173f0c8741e22cf361dd9b78da1e8840c02ec0a1af6b5aa849a684aed7` | Loopback benchmark only, GPL-3.0 |
 | Xray channel | [MyProxy Xray](https://github.com/leaperone/myproxy/tree/1ccadc111fe725a36ba3c3e7165cfce29f3e8d29) | `xray`, `1ccadc111fe725a36ba3c3e7165cfce29f3e8d29` | Compare admission, relay and routing architecture |
