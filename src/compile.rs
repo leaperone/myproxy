@@ -62,12 +62,10 @@ const AUTO_GROUP_PROBE_TIMEOUT_MS: i64 = 3000;
 const AUTO_GROUP_MAX_FAILED_TIMES: i64 = 2;
 
 pub fn compile(strategy: &Strategy, catalog: &Catalog) -> Result<String> {
-    let request = if strategy.system_extension {
-        Some(crate::network_extension::try_inbound_plan(strategy)?)
-    } else {
-        None
-    };
-    compile_with_inbound_plan(strategy, catalog, request.as_ref())
+    let (_, yaml) = crate::network_extension::validate_candidate(strategy, |request| {
+        compile_with_inbound_plan(strategy, catalog, request)
+    })?;
+    Ok(yaml)
 }
 
 pub fn compile_with_inbound_plan(

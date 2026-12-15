@@ -935,23 +935,21 @@ impl Supervisor {
         {
             crate::gfw::refresh_domains()?;
         }
-        let extension_request = if strategy.system_extension {
-            let request = crate::network_extension::try_inbound_plan(strategy)?;
-            crate::network_extension::prepare_request(&request)?;
-            Some(request)
-        } else {
-            None
-        };
-        let yaml =
-            compile::compile_with_inbound_plan(strategy, &catalog, extension_request.as_ref())?;
-        let path = paths::candidate_yaml_path()?;
-        paths::atomic_write(&path, yaml.as_bytes())?;
-        let validation = validate_runtime_config(&path);
-        let _ = fs::remove_file(&path);
-        validation?;
-        if strategy.tun {
-            ensure_tun_privileges(&paths::bundled_mihomo())?;
-        }
+        let (extension_request, yaml) = crate::network_extension::validate_candidate(strategy, |request| {
+            if let Some(request) = request {
+                crate::network_extension::prepare_request(request)?;
+            }
+            let yaml = compile::compile_with_inbound_plan(strategy, &catalog, request)?;
+            let path = paths::candidate_yaml_path()?;
+            paths::atomic_write(&path, yaml.as_bytes())?;
+            let validation = validate_runtime_config(&path);
+            let _ = fs::remove_file(&path);
+            validation?;
+            if strategy.tun {
+                ensure_tun_privileges(&paths::bundled_mihomo())?;
+            }
+            Ok(yaml)
+        })?;
         Ok(RuntimeConfig {
             strategy: strategy.clone(),
             catalog,

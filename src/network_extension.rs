@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
@@ -70,6 +70,7 @@ struct CaptureFace {
     tailnet: bool,
 }
 
+#[derive(Clone)]
 struct Session {
     revision: u64,
     username: String,
@@ -77,7 +78,7 @@ struct Session {
     socks_port: u16,
     group_ports: BTreeMap<String, u16>,
     next_port: u16,
-    last_face: Option<CaptureFace>,
+    last_face: Option<Arc<CaptureFace>>,
 }
 
 impl Session {
@@ -660,9 +661,45 @@ pub fn inbound_plan(strategy: &Strategy) -> EnableRequest {
 }
 
 pub fn try_inbound_plan(strategy: &Strategy) -> Result<EnableRequest> {
+    let mut current = SESSION.lock().expect("ne session");
+    let mut draft = current.clone();
+    let request = build_inbound_plan(strategy, &mut draft)?;
+    *current = draft;
+    Ok(request)
+}
+
+/// Validate against a private copy. Failed candidates must not consume listener
+/// ports or invalidate the running plan, even when the Mixed port changes.
+pub(crate) fn validate_candidate<T>(
+    strategy: &Strategy,
+    validate: impl FnOnce(Option<&EnableRequest>) -> Result<T>,
+) -> Result<(Option<EnableRequest>, T)> {
+    if !strategy.system_extension {
+        return Ok((None, validate(None)?));
+    }
+    validate_session(&SESSION, strategy, validate)
+}
+
+fn validate_session<T>(
+    session: &Mutex<Option<Session>>,
+    strategy: &Strategy,
+    validate: impl FnOnce(Option<&EnableRequest>) -> Result<T>,
+) -> Result<(Option<EnableRequest>, T)> {
+    let mut draft = session.lock().expect("ne session").clone();
+    let base = draft.as_ref().map(|s| s.revision);
+    let request = build_inbound_plan(strategy, &mut draft)?;
+    let result = validate(Some(&request))?;
+    let mut current = session.lock().expect("ne session");
+    if current.as_ref().map(|s| s.revision) != base {
+        bail!("系统接管配置已变化，请重新应用");
+    }
+    *current = draft;
+    Ok((Some(request), result))
+}
+
+fn build_inbound_plan(strategy: &Strategy, session: &mut Option<Session>) -> Result<EnableRequest> {
     let socks_port = crate::endpoints::network_extension_socks_port(strategy.mixed_port);
     let controller = crate::endpoints::controller_port(strategy.mixed_port);
-    let mut session = SESSION.lock().expect("ne session");
     let session = session.get_or_insert_with(|| Session {
         revision: 0,
         username: format!("ne-{}", Uuid::new_v4().simple()),
@@ -760,9 +797,9 @@ pub fn try_inbound_plan(strategy: &Strategy) -> Result<EnableRequest> {
         gfw_ports: gfw_ports.clone(),
         tailnet: strategy.tailscale,
     };
-    if session.last_face.as_ref() != Some(&face) {
+    if session.last_face.as_deref() != Some(&face) {
         session.revision = session.revision.saturating_add(1);
-        session.last_face = Some(face);
+        session.last_face = Some(face.into());
     }
 
     Ok(EnableRequest {
@@ -1156,6 +1193,45 @@ mod tests {
     }
 
     #[test]
+    fn failed_candidates_do_not_consume_ports_or_replace_the_live_plan() {
+        let session = Mutex::new(None);
+        let mut strategy = Strategy::default();
+        strategy.system_extension = true;
+        let (active, _) = validate_session(&session, &strategy, |_| Ok(())).unwrap();
+        let next = session.lock().unwrap().as_ref().unwrap().next_port;
+        for offset in 1..=100 {
+            let mut candidate = strategy.clone();
+            candidate.mixed_port += offset;
+            let result = validate_session(&session, &candidate, |plan| -> Result<()> {
+                assert_ne!(plan, active.as_ref());
+                anyhow::bail!("invalid candidate")
+            });
+            assert!(result.is_err());
+        }
+        assert_eq!(session.lock().unwrap().as_ref().unwrap().next_port, next);
+        let (restored, _) = validate_session(&session, &strategy, |_| Ok(())).unwrap();
+        assert_eq!(active, restored);
+    }
+
+    #[test]
+    fn validation_does_not_overwrite_a_newer_listener_plan() {
+        let session = Mutex::new(None);
+        let strategy = Strategy::default();
+        let mut newer = strategy.clone();
+        newer.mixed_port += 10;
+        let stale = validate_session(&session, &strategy, |_| {
+            validate_session(&session, &newer, |_| Ok(()))?;
+            Ok(())
+        });
+        assert!(stale.is_err());
+        let active = session.lock().unwrap();
+        assert_eq!(
+            active.as_ref().unwrap().socks_port,
+            crate::endpoints::network_extension_socks_port(newer.mixed_port)
+        );
+    }
+
+    #[test]
     fn port_cleanup_waits_for_the_current_session_and_keeps_both_inlets() {
         let mut request = inbound_plan(&Strategy::default());
         let mut session = Session {
@@ -1169,7 +1245,7 @@ mod tests {
                 ("gfw:active".into(), 8083),
             ]),
             next_port: 8084,
-            last_face: Some(CaptureFace {
+            last_face: Some(Arc::new(CaptureFace {
                 socks_port: request.socks_port,
                 process_rules: vec![],
                 dest_rules: vec![],
@@ -1177,7 +1253,7 @@ mod tests {
                 group_ports: vec![GroupPort { name: "active".into(), port: 8082 }],
                 gfw_ports: vec![GroupPort { name: "gfw:active".into(), port: 8083 }],
                 tailnet: false,
-            }),
+            })),
         };
         let current = request.revision;
         request.revision = 0;
