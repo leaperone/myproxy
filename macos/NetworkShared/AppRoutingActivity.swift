@@ -1,3 +1,4 @@
+import os
 import Foundation
 
 /// A privacy-bounded description of the process that originated an App Routing flow.
@@ -295,7 +296,7 @@ public struct AppRoutingActivityPortBatch: Codable, Hashable, Sendable {
 public final class BoundedAppRoutingActivityRing: @unchecked Sendable {
     public let capacity: Int
 
-    private let lock = NSLock()
+    private let lock = OSAllocatedUnfairLock()
     private var active: [UUID: LinkedRecord] = [:]
     private var oldestActiveIdentifier: UUID?
     private var newestActiveIdentifier: UUID?
