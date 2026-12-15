@@ -42,3 +42,7 @@ tray-icon = { version = "0.21", default-features = false }
 
 [build-dependencies]
 cc = "1"
+
+[patch.crates-io]
+# Backport servo/core-foundation-rs#746 until GPUI can use core-text 22.
+core-text = { path = "ThirdParty/core-text" }

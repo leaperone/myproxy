@@ -935,23 +935,21 @@ impl Supervisor {
         {
             crate::gfw::refresh_domains()?;
         }
-        let extension_request = if strategy.system_extension {
-            let request = crate::network_extension::try_inbound_plan(strategy)?;
-            crate::network_extension::prepare_request(&request)?;
-            Some(request)
-        } else {
-            None
-        };
-        let yaml =
-            compile::compile_with_inbound_plan(strategy, &catalog, extension_request.as_ref())?;
-        let path = paths::candidate_yaml_path()?;
-        paths::atomic_write(&path, yaml.as_bytes())?;
-        let validation = validate_runtime_config(&path);
-        let _ = fs::remove_file(&path);
-        validation?;
-        if strategy.tun {
-            ensure_tun_privileges(&paths::bundled_mihomo())?;
-        }
+        let (extension_request, yaml) = crate::network_extension::validate_candidate(strategy, |request| {
+            if let Some(request) = request {
+                crate::network_extension::prepare_request(request)?;
+            }
+            let yaml = compile::compile_with_inbound_plan(strategy, &catalog, request)?;
+            let path = paths::candidate_yaml_path()?;
+            paths::atomic_write(&path, yaml.as_bytes())?;
+            let validation = validate_runtime_config(&path);
+            let _ = fs::remove_file(&path);
+            validation?;
+            if strategy.tun {
+                ensure_tun_privileges(&paths::bundled_mihomo())?;
+            }
+            Ok(yaml)
+        })?;
         Ok(RuntimeConfig {
             strategy: strategy.clone(),
             catalog,
@@ -1013,6 +1011,9 @@ impl Supervisor {
             }
             candidate.activation_generation = candidate.generation;
             candidate.save()?;
+            if !should_run {
+                crate::network_extension::prune_listener_ports(None);
+            }
             if let Some(health) = health {
                 self.reset_health();
                 self.store_health(health);
@@ -1223,6 +1224,10 @@ impl Supervisor {
         let mut operation = acquire_operation()?;
         operation.show(OperationState::Disconnecting)?;
         let result = self.disconnect_inner(None);
+        // Internal reconnects may still roll back to the previous listener assignments.
+        if result.is_ok() {
+            crate::network_extension::prune_listener_ports(None);
+        }
         self.record_result(&result);
         result
     }
@@ -1494,6 +1499,11 @@ impl Supervisor {
         match probe {
             Ok(health) => {
                 if health.ready {
+                    if let Some(request) = &runtime.extension_request {
+                        if extension.as_ref().is_some_and(|s| s.is_running_for(request.revision)) {
+                            crate::network_extension::prune_listener_ports(Some(request));
+                        }
+                    }
                     self.observe_egress(runtime.strategy.mixed_port, &health.proxy_now);
                 }
                 self.last_health()

@@ -8,6 +8,17 @@ build = "cargo build --quiet --bins --features sparkle"
 ci_check = "build"
 
 [[scope]]
+name = "Core Text bindings"
+prefix = "ThirdParty/core-text/"
+build = "cargo build --quiet --bins --features sparkle"
+ci_check = "build"
+
+[[scope]]
+name = "macOS app packaging"
+prefix = "scripts/package-macos-app.sh"
+check = "bash -n scripts/package-macos-app.sh && test -s ThirdParty/core-text/LICENSE-MIT"
+
+[[scope]]
 name = "Network Extension"
 prefix = "macos/"
 check = "scripts/test-network-shared.sh"

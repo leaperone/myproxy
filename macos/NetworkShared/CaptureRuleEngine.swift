@@ -439,9 +439,15 @@ public struct CaptureRuleEngine: Sendable {
         case unavailable
     }
 
-    private struct IndexedDestination: Sendable {
+    // Trie nodes store three optional references. Keep matcher payloads only at terminals.
+    private final class IndexedDestination: Sendable {
         let insertionIndex: Int
         let matcher: DestinationMatcher
+
+        init(insertionIndex: Int, matcher: DestinationMatcher) {
+            self.insertionIndex = insertionIndex
+            self.matcher = matcher
+        }
     }
 
     /// Reversed UTF-8 suffix trie for O(L) zero-allocation exact, label-suffix,
@@ -749,7 +755,6 @@ public struct CaptureRuleEngine: Sendable {
 
     private final class OrderedRule: @unchecked Sendable {
         let rule: CaptureRule
-        let insertionIndex: Int
         let destinations: CompiledDestinations
         /// Bitmask: 0 = unconstrained, bit 0 = tcp, bit 1 = udp.
         let protocolMask: UInt8
@@ -757,9 +762,8 @@ public struct CaptureRuleEngine: Sendable {
         let hasDestinations: Bool
         let hasPortRanges: Bool
 
-        init(rule: CaptureRule, insertionIndex: Int, destinations: CompiledDestinations, protocolMask: UInt8) {
+        init(rule: CaptureRule, destinations: CompiledDestinations, protocolMask: UInt8) {
             self.rule = rule
-            self.insertionIndex = insertionIndex
             self.destinations = destinations
             self.protocolMask = protocolMask
             hasSources = !rule.sources.isEmpty
@@ -769,6 +773,8 @@ public struct CaptureRuleEngine: Sendable {
     }
 
     private let orderedRules: [OrderedRule]
+    private let hostTrie: ReversedHostTrie
+    private let hostRules: [(precedingRules: Int, rule: CaptureRule)]
     private let builtInBypass: BuiltInBypassPolicy
     /// True when at least one enabled rule can send a flow `.direct` without
     /// any destination constraint (i.e. an app-only or unconstrained DIRECT rule).
@@ -779,30 +785,44 @@ public struct CaptureRuleEngine: Sendable {
             capturePrivateNetworks: snapshot.capturePrivateNetworks,
             tailnet: snapshot.tailnet
         )
-        var anyUnconstrainedDirect = false
-        orderedRules = snapshot.rules.enumerated()
-            .compactMap { offset, rule -> OrderedRule? in
-                guard rule.enabled else { return nil }
-                if rule.action == .direct && rule.destinations.isEmpty {
-                    anyUnconstrainedDirect = true
+        // Swift's stable sort keeps snapshot order at equal priority. Flatten only
+        // host rules whose result cannot depend on protocol, port or identity.
+        let enabled = snapshot.rules.filter(\.enabled).sorted { $0.priority < $1.priority }
+        var remaining: [OrderedRule] = []
+        var matchers: [DestinationMatcher] = []
+        var owners: [(precedingRules: Int, rule: CaptureRule)] = []
+        for rule in enabled {
+            if rule.sources.isEmpty, rule.protocols.isEmpty, rule.portRanges.isEmpty,
+               !rule.destinations.isEmpty, rule.destinations.allSatisfy(Self.indexableHost) {
+                for matcher in rule.destinations {
+                    matchers.append(matcher)
+                    owners.append((remaining.count, rule))
                 }
-                var mask: UInt8 = 0
-                if rule.protocols.contains(.tcp) { mask |= 1 }
-                if rule.protocols.contains(.udp) { mask |= 2 }
-                return OrderedRule(
-                    rule: rule,
-                    insertionIndex: offset,
-                    destinations: CompiledDestinations(rule.destinations),
-                    protocolMask: mask
-                )
+                continue
             }
-            .sorted { lhs, rhs in
-                if lhs.rule.priority != rhs.rule.priority {
-                    return lhs.rule.priority < rhs.rule.priority
-                }
-                return lhs.insertionIndex < rhs.insertionIndex
-            }
-        hasEnabledUnconstrainedDirectRule = anyUnconstrainedDirect
+            var mask: UInt8 = 0
+            if rule.protocols.contains(.tcp) { mask |= 1 }
+            if rule.protocols.contains(.udp) { mask |= 2 }
+            remaining.append(OrderedRule(
+                rule: rule,
+                destinations: CompiledDestinations(rule.destinations),
+                protocolMask: mask
+            ))
+        }
+        orderedRules = remaining
+        hostTrie = CompiledDestinations(matchers).hostTrie
+        hostRules = owners
+        hasEnabledUnconstrainedDirectRule = enabled.contains {
+            $0.action == .direct && $0.destinations.isEmpty
+        }
+    }
+
+    private static func indexableHost(_ matcher: DestinationMatcher) -> Bool {
+        switch matcher {
+        case .host: true
+        case let .hostPattern(pattern): pattern.indexedLooseSuffix != nil
+        case .ip, .network: false
+        }
     }
 
     public func evaluate(_ context: FlowContext) -> RuleDecision {
@@ -871,8 +891,13 @@ public struct CaptureRuleEngine: Sendable {
 
         var flow = PreparedFlow(context, preNormalizedHostname: preNormalizedHostname)
         let protoBit: UInt8 = context.transportProtocol == .tcp ? 1 : 2
-        let ruleCount = orderedRules.count
-        for i in 0 ..< ruleCount {
+        var hostHit: IndexedDestination?
+        if let hostname = preNormalizedHostname {
+            hostTrie.match(hostname.utf8, best: &hostHit)
+        }
+        // Only earlier rules can outrank the first matching hostname.
+        let limit = hostHit.map { hostRules[$0.insertionIndex].precedingRules } ?? orderedRules.count
+        for i in 0 ..< limit {
             let orderedRule = orderedRules[i]
             let mask = orderedRule.protocolMask
             if mask != 0 && (mask & protoBit) == 0 {
@@ -891,6 +916,21 @@ public struct CaptureRuleEngine: Sendable {
                     evidence: evidence
                 )
             }
+        }
+        if let hostHit {
+            let rule = hostRules[hostHit.insertionIndex].rule
+            return RuleDecision(
+                action: rule.action,
+                unavailableFallback: rule.unavailableFallback,
+                cause: .matchedRule(rule.id),
+                evidence: CaptureRuleDecisionEvidence(
+                    outcome: .matchedRule,
+                    source: .unconstrained,
+                    destination: Self.destinationEvidence(for: hostHit.matcher),
+                    transportProtocol: .unconstrained,
+                    destinationPort: .unconstrained
+                )
+            )
         }
         return RuleDecision(
             action: .direct,

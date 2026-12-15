@@ -379,6 +379,29 @@ impl GroupEditor {
     }
 }
 
+// Group resolution already removes every exact exclusion, including pins.
+fn group_preview<'a>(
+    members: &'a [String],
+    blocked: &'a [String],
+    fallback: bool,
+    query: &str,
+    limit: usize,
+) -> (Vec<(&'a String, bool, Option<usize>)>, usize) {
+    let mut matches = members
+        .iter()
+        .enumerate()
+        .map(|(ix, name)| (name, false, fallback.then_some(ix + 1)))
+        .chain(blocked.iter().map(|name| (name, true, None)))
+        .filter(|(name, _, _)| query.is_empty() || name.to_lowercase().contains(query));
+    let visible: Vec<_> = matches.by_ref().take(limit).collect();
+    let total = if query.is_empty() {
+        members.len() + blocked.len()
+    } else {
+        visible.len() + matches.count()
+    };
+    (visible, total)
+}
+
 impl Render for GroupEditor {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
@@ -397,33 +420,22 @@ impl Render for GroupEditor {
                 ),
             );
         }
-        let contains = parse_list(&self.contains.read(cx).value());
-        let excludes = parse_list(&self.excludes.read(cx).value());
-        let sources = parse_list(&self.sources.read(cx).value());
+        let contains = &draft.name_contains;
+        let excludes = &draft.name_excludes;
+        let sources = &draft.sources;
         let muted_fg = theme.muted_foreground;
         let border = theme.border;
         let radius = theme.radius;
         let group_box = theme.group_box;
-        let subscriptions = parent.strategy.subscriptions.clone();
+        let subscriptions = &parent.strategy.subscriptions;
         let query = self.member_query.read(cx).value().trim().to_lowercase();
-        let preview: Vec<_> = members
-            .iter()
-            .enumerate()
-            .filter(|(_, name)| name.to_lowercase().contains(&query))
-            .map(|(ix, name)| {
-                (
-                    name.clone(),
-                    false,
-                    (self.kind == "fallback").then_some(ix + 1),
-                )
-            })
-            .chain(
-                self.blocked
-                    .iter()
-                    .filter(|name| !members.contains(name) && name.to_lowercase().contains(&query))
-                    .map(|name| (name.clone(), true, None)),
-            )
-            .collect();
+        let (preview, total) = group_preview(
+            &members,
+            &self.blocked,
+            self.kind == "fallback",
+            &query,
+            self.member_limit,
+        );
 
         v_flex()
             .gap_3()
@@ -588,7 +600,7 @@ impl Render for GroupEditor {
                     entity.clone(),
                     "contains",
                     ChipField::Contains,
-                    &contains,
+                    contains,
                 ))
             })
             .when(self.advanced_expanded, |this| this.child(v_flex().gap_1().child(div().text_xs().child("名称不含（仅自动匹配）")).child(Input::new(&self.excludes))))
@@ -597,7 +609,7 @@ impl Render for GroupEditor {
                     entity.clone(),
                     "excludes",
                     ChipField::Excludes,
-                    &excludes,
+                    excludes,
                 ))
             })
             .child(div().text_xs().text_color(muted_fg).child(format!(
@@ -617,13 +629,13 @@ impl Render for GroupEditor {
                         if parent.catalog.nodes.is_empty() { "目录为空，请到订阅页刷新。" }
                         else if !query.is_empty() { "没有匹配搜索的成员。" }
                         else { "没有成员。请添加名称条件或钉住节点。" })))
-                    .children(preview.iter().take(self.member_limit).map(|(name, blocked, rank)| {
-                        render_member_row(entity.clone(), &theme, name, self.include.contains(name), *blocked, *rank)
+                    .children(preview.into_iter().map(|(name, blocked, rank)| {
+                        render_member_row(entity.clone(), &theme, name, self.include.contains(name), blocked, rank)
                     }))
-                    .when(preview.len() > self.member_limit, |this| {
+                    .when(total > self.member_limit, |this| {
                         let entity = entity.clone();
                         this.child(Button::new("group-preview-more").small()
-                            .label(format!("继续显示（已显示 {} / {}）", self.member_limit, preview.len()))
+                            .label(format!("继续显示（已显示 {} / {}）", self.member_limit, total))
                             .on_click(move |_, _, app| { entity.update(app, |this, cx| { this.member_limit += 80; cx.notify(); }); }))
                     }),
             )
@@ -1633,14 +1645,11 @@ impl AppView {
             .as_ref()
             .map(|s| s.operation)
             .unwrap_or(OperationState::Idle);
-        let entity = cx.entity();
-        let appearance_observer = window.observe_window_appearance(move |window, cx| {
-            entity.update(cx, |this, cx| {
-                if this.appearance == Appearance::System {
-                    Theme::sync_system_appearance(Some(window), cx);
-                    cx.notify();
-                }
-            });
+        let appearance_observer = cx.observe_window_appearance(window, |this, window, cx| {
+            if this.appearance == Appearance::System {
+                Theme::sync_system_appearance(Some(window), cx);
+                cx.notify();
+            }
         });
         let rule_query = cx.new(|cx| InputState::new(window, cx).placeholder("筛选规则…"));
         let global_query = cx.new(|cx| InputState::new(window, cx).placeholder("搜索出口…"));
@@ -8311,6 +8320,19 @@ fn status_dot(theme: &Theme, on: bool) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::subscription_display_url;
+
+    #[test]
+    fn group_preview_preserves_rank_and_counts_hidden_exclusions() {
+        let members = ["JP".into(), "HK one".into(), "HK two".into()];
+        let blocked = ["HK old".into(), "US".into()];
+        let (rows, total) = super::group_preview(&members, &blocked, true, "hk", 2);
+        assert_eq!(total, 3);
+        assert_eq!(rows, [(&members[1], false, Some(2)), (&members[2], false, Some(3))]);
+        let (rows, total) = super::group_preview(&members, &blocked, false, "", 4);
+        assert_eq!(total, 5);
+        assert_eq!(rows[0], (&members[0], false, None));
+        assert_eq!(rows[3], (&blocked[0], true, None));
+    }
 
     #[test]
     fn subscription_summary_omits_credentials_and_query() {
