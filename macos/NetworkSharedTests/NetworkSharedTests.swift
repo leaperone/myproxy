@@ -1909,10 +1909,13 @@ struct NetworkSharedTests {
             let first = DispatchSemaphore(value: 0)
             let second = DispatchSemaphore(value: 0)
             let unexpected = DispatchSemaphore(value: 0)
-            let cancelled = UUID()
-            queue.sync {
-                deadlines.schedule(id: cancelled, on: queue) { unexpected.signal() }
-                deadlines.cancel(id: cancelled)
+            let cancelled = (0 ..< 256).map { _ in UUID() }
+            try queue.sync {
+                for id in cancelled {
+                    deadlines.schedule(id: id, on: queue) { unexpected.signal() }
+                }
+                try expect(deadlines.pendingCapacity >= cancelled.count, "burst grew the table")
+                for id in cancelled { deadlines.cancel(id: id) }
             }
             let firstDue = DispatchTime.now() + interval
             queue.async {
@@ -1929,7 +1932,9 @@ struct NetworkSharedTests {
             try withExtendedLifetime(deadlines) {
                 try expect(first.wait(timeout: .now() + 3) == .success, "first handshake expired")
                 try expect(second.wait(timeout: .now() + 3) == .success, "nested handshake expired")
-                queue.sync {}
+                try queue.sync {
+                    try expect(deadlines.pendingCapacity <= 64, "idle wake released burst storage")
+                }
                 try expect(unexpected.wait(timeout: .now()) == .timedOut, "no early or cancelled callback")
                 try expect(first.wait(timeout: .now()) == .timedOut, "first deadline fired once")
                 try expect(second.wait(timeout: .now()) == .timedOut, "nested deadline fired once")

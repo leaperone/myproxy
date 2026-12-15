@@ -31,6 +31,10 @@ final class TCPHandshakeDeadlines: @unchecked Sendable {
     private var pending: [UUID: Entry] = [:]
     private var wakeScheduled = false
 
+    #if MYPROXY_SHARED_TESTS
+    var pendingCapacity: Int { pending.capacity }
+    #endif
+
     init(interval: DispatchTimeInterval = .seconds(10)) {
         self.interval = interval
     }
@@ -61,6 +65,10 @@ final class TCPHandshakeDeadlines: @unchecked Sendable {
                 scheduleWake(on: queue, at: next)
             } else {
                 wakeScheduled = false
+                // Release burst-sized storage only on an idle wake, off the handshake path.
+                if pending.capacity > 64 {
+                    pending.removeAll(keepingCapacity: false)
+                }
             }
         }
     }
