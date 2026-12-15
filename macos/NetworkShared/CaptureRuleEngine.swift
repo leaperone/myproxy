@@ -552,6 +552,8 @@ public struct CaptureRuleEngine: Sendable {
     /// evaluating those as a linear wildcard list for every flow causes an
     /// avoidable CPU spike.
     private struct CompiledDestinations: Sendable {
+        static let empty = CompiledDestinations([])
+
         let exactIPs: [IPAddress: IndexedDestination]
         let networks: [IndexedDestination]
         let hostTrie: ReversedHostTrie
@@ -772,6 +774,77 @@ public struct CaptureRuleEngine: Sendable {
         }
     }
 
+    /// A run contains only app names and trailing-star helper rules. Its offsets
+    /// are in orderedRules, so an intervening hostname still limits the search.
+    private struct ApplicationRun: Sendable {
+        let start: Int
+        var end: Int
+        var exact: [String: Int] = [:]
+        var prefixes: [Substring: Int] = [:]
+        var lengths: Set<Int> = []
+
+        static func compile(_ rules: [OrderedRule]) -> [Self] {
+            let minimum = 32
+            var runs: [Self] = []
+            var start = 0
+            while start + 2 + minimum <= rules.count {
+                guard rules[start].hasSources else {
+                    start += 1
+                    continue
+                }
+                // Check the first app and its helper directly to keep early hits cheap.
+                start += 2
+                var run = Self(start: start, end: start)
+                while run.end < rules.count, run.append(rules[run.end]) {
+                    run.end += 1
+                }
+                // Each distinct prefix length needs a lookup per source field.
+                if run.end - start >= max(minimum, 8 * run.lengths.count) {
+                    runs.append(run)
+                }
+                start = run.end + 1
+            }
+            return runs
+        }
+
+        private mutating func append(_ entry: OrderedRule) -> Bool {
+            guard entry.protocolMask == 0, !entry.hasDestinations, !entry.hasPortRanges,
+                  entry.rule.sources.count == 1,
+                  case let .applicationIdentifierPattern(app) = entry.rule.sources[0]
+            else { return false }
+            let pattern = app.pattern
+            let isPrefix = pattern.last == "*"
+            let key = pattern.dropLast(isPrefix ? 1 : 0)
+            guard !key.utf8.contains(0x2A), !key.utf8.contains(0x3F) else { return false }
+            if isPrefix {
+                if prefixes[key] == nil {
+                    prefixes[key] = end
+                    lengths.insert(key.count)
+                }
+            } else if exact[pattern] == nil {
+                exact[pattern] = end
+            }
+            return true
+        }
+
+        func firstCandidate(_ flow: inout PreparedFlow) -> Int {
+            var first = end
+            func check(_ value: String?) {
+                guard let name = value?.lowercased() else { return }
+                if let i = exact[name] { first = min(first, i) }
+                for length in lengths where length <= name.utf8.count {
+                    if let i = prefixes[name.prefix(length)] { first = min(first, i) }
+                }
+            }
+            let source = flow.context.source
+            check(source.bundleIdentifier)
+            if source.signingIdentifier != source.bundleIdentifier { check(source.signingIdentifier) }
+            check(flow.executableName())
+            return first
+        }
+    }
+
+    private let applicationRuns: [ApplicationRun]
     private let orderedRules: [OrderedRule]
     private let hostTrie: ReversedHostTrie
     private let hostRules: [(precedingRules: Int, rule: CaptureRule)]
@@ -805,11 +878,12 @@ public struct CaptureRuleEngine: Sendable {
             if rule.protocols.contains(.udp) { mask |= 2 }
             remaining.append(OrderedRule(
                 rule: rule,
-                destinations: CompiledDestinations(rule.destinations),
+                destinations: rule.destinations.isEmpty ? .empty : CompiledDestinations(rule.destinations),
                 protocolMask: mask
             ))
         }
         orderedRules = remaining
+        applicationRuns = ApplicationRun.compile(remaining)
         hostTrie = CompiledDestinations(matchers).hostTrie
         hostRules = owners
         hasEnabledUnconstrainedDirectRule = enabled.contains {
@@ -897,8 +971,16 @@ public struct CaptureRuleEngine: Sendable {
         }
         // Only earlier rules can outrank the first matching hostname.
         let limit = hostHit.map { hostRules[$0.insertionIndex].precedingRules } ?? orderedRules.count
-        for i in 0 ..< limit {
+        var i = 0
+        var runIndex = 0
+        while i < limit {
+            if runIndex < applicationRuns.count, i == applicationRuns[runIndex].start {
+                i = applicationRuns[runIndex].firstCandidate(&flow)
+                runIndex += 1
+                if i >= limit { break }
+            }
             let orderedRule = orderedRules[i]
+            i += 1
             let mask = orderedRule.protocolMask
             if mask != 0 && (mask & protoBit) == 0 {
                 continue

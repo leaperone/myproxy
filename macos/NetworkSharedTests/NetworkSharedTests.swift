@@ -479,6 +479,44 @@ struct NetworkSharedTests {
             try expectEqual(nonMatch.cause, .defaultDirect, "nottelegram.org must miss")
         }
 
+        run.test("ordered application rules preserve field, priority and hostname boundaries") {
+            func app(_ pattern: String, id: String? = nil) throws -> CaptureRule {
+                try CaptureRule(
+                    id: id ?? pattern, priority: 10,
+                    sources: [.applicationIdentifierPattern(try ApplicationIdentifierPatternMatcher(pattern: pattern))],
+                    action: .reject
+                )
+            }
+            let rules = try (0..<64).map { try app("client-\($0)") } + [
+                app("Editor*"),
+                CaptureRule(id: "host", priority: 10, destinations: [
+                    .host(try HostMatcher(kind: .exact, value: "first.test"))
+                ], action: .direct),
+                app("com.example.client"),
+                app("editor helper"),
+                app("EDITOR*", id: "duplicate"),
+                app("应用*"),
+                app("other-?"),
+            ]
+            let combined = try engine(rules: rules)
+            for (name, bundle, signing, host, winner) in [
+                ("Editor Helper", "com.example.client", nil, "first.test", 64),
+                ("Agent", "com.example.client", nil, "first.test", 65),
+                ("Agent", nil, "COM.example.client", "other.test", 66),
+                ("应用助手", nil, nil, "other.test", 69),
+                ("Other-X", nil, nil, "other.test", 70),
+                ("client-63", "CLIENT-4", "client-3", "other.test", 3),
+            ] as [(String, String?, String?, String, Int)] {
+                let flow = context(
+                    source: flowSource(executablePath: "/" + name, signingIdentifier: signing, bundleIdentifier: bundle),
+                    destination: try FlowDestination(hostname: host, port: 443)
+                )
+                let expected = try engine(rules: [rules[winner]]).evaluate(flow)
+                try expectEqual(expected.cause, .matchedRule(rules[winner].id), name)
+                try expectEqual(combined.evaluate(flow), expected, name)
+            }
+        }
+
         run.test("ordered hostname rules preserve priority, constraints and evidence") {
             let suffix = DestinationMatcher.host(try HostMatcher(kind: .suffix, value: "example.org"))
             let exact = DestinationMatcher.host(try HostMatcher(kind: .exact, value: "api.example.org"))
