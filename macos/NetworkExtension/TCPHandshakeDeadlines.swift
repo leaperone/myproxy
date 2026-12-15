@@ -1,9 +1,27 @@
 import Dispatch
 import Foundation
+#if !MYPROXY_SHARED_TESTS
+import MyproxyNetworkShared
+#endif
 
 /// Confined to one relay stripe. A cancelled asyncAfter work item would retain
 /// its captures until the original deadline, even after a short-lived flow ends.
 final class TCPHandshakeDeadlines: @unchecked Sendable {
+    // Share only fixed intervals on the same serial queue. A shorter timeout
+    // cannot wait for an already scheduled wake on a longer interval.
+    private static let short = (0 ..< LoopbackRelayQueuePool.shared.stripeCount)
+        .map { _ in TCPHandshakeDeadlines() }
+    private static let long = (0 ..< LoopbackRelayQueuePool.shared.stripeCount)
+        .map { _ in TCPHandshakeDeadlines(interval: .seconds(30)) }
+
+    static func forStripe(_ index: Int, seconds: Int = 10) -> TCPHandshakeDeadlines {
+        switch seconds {
+        case 10: short[index]
+        case 30: long[index]
+        default: TCPHandshakeDeadlines(interval: .seconds(seconds))
+        }
+    }
+
     private struct Entry {
         let deadline: DispatchTime
         let onTimeout: @Sendable () -> Void
