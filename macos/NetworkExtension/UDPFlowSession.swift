@@ -97,6 +97,7 @@ final class UDPFlowSession: @unchecked Sendable {
         var sendInFlight = false
         var mihomoPayloadForwarded = false
         var admissionHeld = false
+        var dnsTransactions = DNSTransactionTracker()
 
         init(key: UDPConversationKey, plan: UDPFlowInterceptionPlan) {
             self.key = key
@@ -401,21 +402,23 @@ final class UDPFlowSession: @unchecked Sendable {
     ) throws -> ConversationRecord {
         let key = conversationKey(destination, queryScope)
         if let existing = records[key] { return existing }
-        if records.count >= Limits.maximumConversations {
-            // A DNS health change may need another socket for the same endpoint.
-            // Keep the old one until its queries have received their replies.
-            guard profile == .dns,
-                  let old = records.values.first(where: { canReplace($0, with: key) }) else {
+
+        if profile == .dns,
+           let old = records.values.first(where: { canReplace($0, with: key) }) {
+            // Transfer the existing slot without racing another flow for it.
+            old.admissionHeld = false
+            remove(old, reportTerminal: true)
+        } else {
+            guard records.count < Limits.maximumConversations else {
                 throw UDPFlowSessionError.tooManyConversations(
                     limit: Limits.maximumConversations
                 )
             }
-            remove(old, reportTerminal: true)
-        }
-        guard acquireConversationAdmission() else {
-            throw UDPFlowSessionError.globalConversationLimit(
-                limit: UDPFlowSessionRegistry.maximumActiveConversations
-            )
+            guard acquireConversationAdmission() else {
+                throw UDPFlowSessionError.globalConversationLimit(
+                    limit: UDPFlowSessionRegistry.maximumActiveConversations
+                )
+            }
         }
 
         let plan: UDPFlowInterceptionPlan
@@ -610,6 +613,9 @@ final class UDPFlowSession: @unchecked Sendable {
               let conversation = record.conversation,
               let payload = record.pendingPayloads.first ?? nil else { return }
         record.sendInFlight = true
+        if profile == .dns {
+            record.dnsTransactions.recordQuery(payload)
+        }
         conversation.send(payload) { [weak self, weak record] error in
             guard let self, !self.finished, let record,
                   self.records[record.key] === record else { return }
@@ -724,6 +730,11 @@ final class UDPFlowSession: @unchecked Sendable {
                         if let record = self.record(forConversation: response.conversationIdentifier),
                            let conversation = record.conversation {
                             conversation.responseDelivered(bytes: response.datagram.payload.count)
+                            if self.profile == .dns {
+                                record.dnsTransactions.recordDeliveredResponse(
+                                    response.datagram.payload
+                                )
+                            }
                             self.resetIdleTimeout(for: record)
                             deliveredConversations.insert(response.conversationIdentifier)
                         }
@@ -974,9 +985,10 @@ final class UDPFlowSession: @unchecked Sendable {
 
     private func canReplace(_ record: ConversationRecord, with key: UDPConversationKey) -> Bool {
         guard record.key.isObsoleteUpstream(for: key),
-              !record.sendInFlight, record.pendingPayloads.isEmpty,
+              record.admissionHeld, !record.sendInFlight, record.pendingPayloads.isEmpty,
+              record.dnsTransactions.isSettled,
               let direct = record.conversation as? DirectUDPConversation,
-              direct.isSettledForDNSReplacement else { return false }
+              direct.isReadyWithoutDrops else { return false }
         return !pendingResponses.contains { $0?.conversationIdentifier == direct.id }
     }
 
@@ -1014,12 +1026,8 @@ private final class DirectUDPConversation: UDPConversation, @unchecked Sendable 
     private var localPort: UInt16?
     private var lastPayloadAt: Date?
 
-    var isSettledForDNSReplacement: Bool {
-        !finished
-            && ready
-            && uploadDatagrams > 0
-            && downloadDatagrams == uploadDatagrams
-            && droppedDatagrams == 0
+    var isReadyWithoutDrops: Bool {
+        !finished && ready && droppedDatagrams == 0
     }
 
     init(

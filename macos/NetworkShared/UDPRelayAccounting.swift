@@ -135,3 +135,53 @@ public struct UDPConversationKey: Hashable, Sendable {
             && effectiveUpstream != replacement.effectiveUpstream
     }
 }
+
+/// Only retire a DNS socket early when all its replies reached the app.
+/// Ambiguous requests keep the socket until the usual idle timeout.
+public struct DNSTransactionTracker: Sendable {
+    private static let maximumPending = 32
+    private var pending: Set<UInt16> = []
+    private var hasObservedQuery = false
+    private var tainted = false
+
+    public init() {}
+
+    public var isSettled: Bool {
+        hasObservedQuery && !tainted && pending.isEmpty
+    }
+
+    public mutating func recordQuery(_ payload: Data) {
+        hasObservedQuery = true
+        guard !tainted else { return }
+        guard let header = Self.parseHeader(payload), !header.isResponse else {
+            invalidate()
+            return
+        }
+        guard pending.count < Self.maximumPending, pending.insert(header.id).inserted else {
+            invalidate()
+            return
+        }
+    }
+
+    public mutating func recordDeliveredResponse(_ payload: Data) {
+        guard !tainted else { return }
+        guard let header = Self.parseHeader(payload), header.isResponse else {
+            invalidate()
+            return
+        }
+        pending.remove(header.id)
+    }
+
+    private mutating func invalidate() {
+        tainted = true
+        pending.removeAll(keepingCapacity: false)
+    }
+
+    private static func parseHeader(_ payload: Data) -> (id: UInt16, isResponse: Bool)? {
+        guard payload.count >= 12 else { return nil }
+        let start = payload.startIndex
+        let id = (UInt16(payload[start]) << 8) | UInt16(payload[start + 1])
+        let isResponse = (payload[start + 2] & 0x80) != 0
+        return (id, isResponse)
+    }
+}

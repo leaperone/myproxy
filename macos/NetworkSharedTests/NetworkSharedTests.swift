@@ -1058,6 +1058,49 @@ struct NetworkSharedTests {
             try expect(!dnsKey(google, scope: .remote, healthy: true).canReuseInitialPlan(directDestination: mihomo), "non-nil scope")
         }
 
+        run.test("dns_transaction_tracker_handles_overlapping_duplicate_ambiguous_and_invalid_packets") {
+            func dnsPacket(id: UInt16, response: Bool) -> Data {
+                Data([
+                    UInt8(id >> 8), UInt8(id & 0xFF),
+                    response ? 0x81 : 0x01, 0x00,
+                    0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                ])
+            }
+
+            // Overlapping A and B: two replies for A must not settle while B is still unresolved.
+            var tracker = DNSTransactionTracker()
+            try expect(!tracker.isSettled, "empty tracker is not settled")
+            tracker.recordQuery(dnsPacket(id: 0x1111, response: false))
+            tracker.recordQuery(dnsPacket(id: 0x2222, response: false))
+            try expect(!tracker.isSettled, "two pending queries")
+            tracker.recordDeliveredResponse(dnsPacket(id: 0x1111, response: true))
+            tracker.recordDeliveredResponse(dnsPacket(id: 0x1111, response: true))
+            try expect(!tracker.isSettled, "duplicate reply for A cannot retire B")
+            tracker.recordDeliveredResponse(dnsPacket(id: 0x2222, response: true))
+            try expect(tracker.isSettled, "settled once both A and B are delivered")
+
+            // Ambiguous overlapping ID disables replacement permanently.
+            var ambiguous = DNSTransactionTracker()
+            ambiguous.recordQuery(dnsPacket(id: 0x3333, response: false))
+            ambiguous.recordQuery(dnsPacket(id: 0x3333, response: false))
+            ambiguous.recordDeliveredResponse(dnsPacket(id: 0x3333, response: true))
+            try expect(!ambiguous.isSettled, "ambiguous overlapping ID stays conservative")
+
+            var overflow = DNSTransactionTracker()
+            for id: UInt16 in 0...32 { overflow.recordQuery(dnsPacket(id: id, response: false)) }
+            for id: UInt16 in 0...32 { overflow.recordDeliveredResponse(dnsPacket(id: id, response: true)) }
+            try expect(!overflow.isSettled, "overflow stays conservative")
+
+            // Invalid header / wrong QR flag disables replacement permanently.
+            var invalid = DNSTransactionTracker()
+            invalid.recordQuery(Data([0x12, 0x34]))
+            try expect(!invalid.isSettled, "truncated query stays conservative")
+            var wrongQR = DNSTransactionTracker()
+            wrongQR.recordQuery(dnsPacket(id: 0x6666, response: false))
+            wrongQR.recordDeliveredResponse(dnsPacket(id: 0x6666, response: false))
+            try expect(!wrongQR.isSettled, "query-flagged reply stays conservative")
+        }
+
         run.test("network_relay_limits_leave_capacity_above_previous_guard") {
             try expect(
                 NetworkRelayLimits.defaultMaximumActiveRelays >= 4_096,
