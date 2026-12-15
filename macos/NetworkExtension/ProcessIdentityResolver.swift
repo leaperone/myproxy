@@ -1,6 +1,8 @@
 import Darwin
 import Foundation
+#if !MYPROXY_SHARED_TESTS
 import MyproxyNetworkShared
+#endif
 import Security
 
 /// Resolves `NEFlowMetaData.sourceAppAuditToken` without consulting a reusable PID.
@@ -8,8 +10,8 @@ import Security
 public struct ProcessIdentityResolver: Sendable {
     public init() {}
 
-    /// Returns `.unavailable` rather than a partially trusted identity. A transparent
-    /// proxy provider must respond to that case by bypassing the flow (`return false`).
+    /// On failure, the flow context can still use kernel metadata, but not
+    /// process attributes that require a verified identity.
     public func resolve(sourceAppAuditToken data: Data) -> ProcessIdentityResolution {
         do {
             return .resolved(try resolveOrThrow(sourceAppAuditToken: data))
@@ -197,7 +199,7 @@ public struct ProcessIdentityResolver: Sendable {
     }
 }
 
-/// Small FIFO cache for identities whose audit tokens were fully verified.
+/// Small LRU cache for identities whose audit tokens were fully verified.
 /// Audit tokens are process-instance identities (PID plus PID version), not
 /// reusable bare PIDs. The fixed capacity keeps paths and signing metadata
 /// bounded for the lifetime of the Network Extension.
@@ -223,12 +225,18 @@ final class ProcessIdentityResolutionCache: @unchecked Sendable {
         let resolution: ProcessIdentityResolution
         let expiresAt: UInt64
     }
-    // Concurrent misses still resolve independently. This marker only keeps a
-    // late failure from surviving a success in the same token wave.
     private struct ActiveResolution {
-        var count: Int
-        var observedSuccess: Bool
+        var count = 0
+        var observedSuccess = false
+        var waiters: DispatchGroup?
     }
+
+    private enum ResolutionStart {
+        case cached(ProcessIdentityResolution)
+        case resolve
+        case wait(DispatchGroup)
+    }
+
     private var failures: [SourceAppAuditToken: FailureRecord] = [:]
     private var failureOrder: [SourceAppAuditToken] = []
     private var activeResolutions: [SourceAppAuditToken: ActiveResolution] = [:]
@@ -263,85 +271,89 @@ final class ProcessIdentityResolutionCache: @unchecked Sendable {
     func resolve(
         sourceAppAuditToken data: Data,
         clock: () -> UInt64,
+        waitForResult: (DispatchGroup) -> Void = { group in
+            _ = group.wait(timeout: .now() + .milliseconds(1))
+        },
         resolver: (Data) -> ProcessIdentityResolution
     ) -> ProcessIdentityResolution {
-        guard let token = try? SourceAppAuditToken(data) else {
+        guard capacity > 0, let token = try? SourceAppAuditToken(data) else {
             return resolver(data)
         }
-        guard capacity > 0 else { return resolver(data) }
-        if let cached = cachedResolutionOrBegin(
-            for: token,
-            clock: clock
-        ) { return cached }
+        switch beginResolution(for: token, clock: clock) {
+        case let .cached(result):
+            return result
+        case let .wait(group):
+            // Never wait under the cache lock. A failed or stalled lookup must
+            // leave each overlapping caller free to verify the token itself.
+            waitForResult(group)
+            if let cached = withLock({ () -> ResolvedProcessIdentity? in
+                guard let entry = identities[token] else { return nil }
+                touchIdentityLocked(token)
+                finishLocked(token)
+                return entry.identity
+            }) {
+                return .resolved(cached)
+            }
+        case .resolve:
+            break
+        }
 
-        let resolution = resolver(data)
-        completeResolution(
-            resolution,
-            for: token,
-            clock: clock
-        )
-        return resolution
+        let result = resolver(data)
+        withLock {
+            switch result {
+            case let .resolved(identity):
+                if identity.auditToken == token {
+                    insertIdentityLocked(identity)
+                }
+            case .unavailable:
+                if activeResolutions[token]?.observedSuccess == false {
+                    insertFailureLocked(result, for: token, nowNanoseconds: clock())
+                }
+            }
+            finishLocked(token)
+        }
+        return result
     }
 
     func insert(_ identity: ResolvedProcessIdentity) {
-        withLock {
-            if var active = activeResolutions[identity.auditToken] {
-                active.observedSuccess = true
-                activeResolutions[identity.auditToken] = active
-            }
-            insertIdentityLocked(identity)
-        }
+        withLock { insertIdentityLocked(identity) }
     }
 
-    private func cachedResolutionOrBegin(
+    private func beginResolution(
         for token: SourceAppAuditToken,
         clock: () -> UInt64
-    ) -> ProcessIdentityResolution? {
+    ) -> ResolutionStart {
         withLock {
             if let entry = identities[token] {
                 touchIdentityLocked(token)
-                return .resolved(entry.identity)
+                return .cached(.resolved(entry.identity))
             }
-            if let record = failures[token], record.expiresAt > clock() {
-                return record.resolution
-            }
-            if failures[token] != nil {
+            if let record = failures[token] {
+                if record.expiresAt > clock() { return .cached(record.resolution) }
                 removeFailureLocked(for: token)
             }
-            var active = activeResolutions[token] ?? ActiveResolution(
-                count: 0,
-                observedSuccess: false
-            )
+            var active = activeResolutions[token] ?? ActiveResolution()
+            // Allocate a group only on the second simultaneous miss.
+            if active.count > 0 && active.waiters == nil {
+                let group = DispatchGroup()
+                group.enter()
+                active.waiters = group
+            }
             active.count += 1
             activeResolutions[token] = active
-            return nil
+            return active.waiters.map(ResolutionStart.wait) ?? .resolve
         }
     }
 
-    private func completeResolution(
-        _ resolution: ProcessIdentityResolution,
-        for token: SourceAppAuditToken,
-        clock: () -> UInt64
-    ) {
-        withLock {
-            guard var active = activeResolutions[token] else { return }
-            if case let .resolved(identity) = resolution {
-                active.observedSuccess = true
-                insertIdentityLocked(identity)
-            } else if !active.observedSuccess {
-                insertFailureLocked(
-                    resolution,
-                    for: token,
-                    nowNanoseconds: clock()
-                )
-            }
-
-            active.count -= 1
-            if active.count == 0 {
-                activeResolutions.removeValue(forKey: token)
-            } else {
-                activeResolutions[token] = active
-            }
+    private func finishLocked(_ token: SourceAppAuditToken) {
+        guard var active = activeResolutions[token] else { return }
+        active.waiters?.leave()
+        active.waiters = nil
+        active.count -= 1
+        if active.count == 0 {
+            activeResolutions.removeValue(forKey: token)
+        } else {
+            activeResolutions[token] = active
         }
     }
 
@@ -368,6 +380,8 @@ final class ProcessIdentityResolutionCache: @unchecked Sendable {
 
     private func insertIdentityLocked(_ identity: ResolvedProcessIdentity) {
         let token = identity.auditToken
+        // A late failure must not outlive a success even if pressure evicts it.
+        activeResolutions[token]?.observedSuccess = true
         removeFailureLocked(for: token)
         guard capacity > 0 else { return }
         if identities[token] != nil {

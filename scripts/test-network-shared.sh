@@ -25,7 +25,9 @@ swiftc \
   -Onone \
   -target "$target" \
   -module-name MyproxyNetworkSharedTests \
-  -framework Foundation \
+  -D MYPROXY_SHARED_TESTS \
+  -framework Foundation -framework Security -lbsm \
+  macos/NetworkExtension/ProcessIdentityResolver.swift \
   "${shared_sources[@]}" \
   "${test_sources[@]}" \
   -o "$out/MyproxyNetworkSharedTests"

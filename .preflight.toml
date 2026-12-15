@@ -26,6 +26,12 @@ build = "scripts/build-network-extension.sh"
 ci_check = "build"
 
 [[scope]]
+name = "NetworkShared test harness"
+prefix = "scripts/test-network-shared.sh"
+check = "scripts/test-network-shared.sh"
+ci_check = "build"
+
+[[scope]]
 name = "Browser extension"
 prefix = "browser-extension/"
 check = "node --check browser-extension/background.js && node --check browser-extension/popup.js"
