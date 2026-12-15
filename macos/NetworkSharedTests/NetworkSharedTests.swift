@@ -454,6 +454,35 @@ struct NetworkSharedTests {
             try expectEqual(nonMatch.cause, .defaultDirect, "nottelegram.org must miss")
         }
 
+        run.test("ordered hostname rules preserve priority, constraints and evidence") {
+            let suffix = DestinationMatcher.host(try HostMatcher(kind: .suffix, value: "example.org"))
+            let exact = DestinationMatcher.host(try HostMatcher(kind: .exact, value: "api.example.org"))
+            let rules = [
+                try CaptureRule(id: "later", priority: 30, destinations: [exact], action: .direct),
+                try CaptureRule(id: "disabled", enabled: false, priority: 0, destinations: [suffix], action: .direct),
+                try CaptureRule(id: "udp", priority: 10, destinations: [exact], protocols: [.udp], action: .direct),
+                try CaptureRule(id: "first", priority: 20, destinations: [suffix, exact], action: .reject),
+                try CaptureRule(id: "tie", priority: 20, destinations: [exact], action: .direct),
+                try CaptureRule(id: "port", priority: 5, portRanges: [try PortRange(80)], action: .direct),
+            ]
+            let combined = try engine(rules: rules)
+            for (host, port, proto, winner) in [
+                ("API.Example.org.", 443, TransportProtocol.tcp, 3),
+                ("api.example.org", 443, .udp, 2),
+                ("api.example.org", 80, .tcp, 5),
+                ("example.org", 443, .udp, 3),
+            ] {
+                let flow = context(
+                    source: flowSource(),
+                    destination: try FlowDestination(hostname: host, port: UInt16(port)),
+                    transportProtocol: proto
+                )
+                let expected = try engine(rules: [rules[winner]]).evaluate(flow)
+                try expectEqual(expected.cause, .matchedRule(rules[winner].id), host)
+                try expectEqual(combined.evaluate(flow), expected, host)
+            }
+        }
+
         run.test("capture_cidr_ipv4_and_ipv6") {
             let v4 = try CaptureRule(
                 id: "cidr-v4",
