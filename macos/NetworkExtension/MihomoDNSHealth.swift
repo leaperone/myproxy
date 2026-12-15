@@ -12,9 +12,8 @@ private let dnsHealthLogger = Logger(
 /// otherwise leave public lookups unanswered until the slower backend probe
 /// confirms the outage.
 ///
-/// Reuses a single loopback UDP socket across probes, skips redundant probes
-/// when a real Mihomo DNS reply succeeded recently, and backs off its timer
-/// when idle while keeping fast 2s recovery probes when unhealthy.
+/// Reuses a loopback UDP socket, probes less often when idle and retries
+/// after three seconds while unhealthy.
 final class MihomoDNSHealth: @unchecked Sendable {
     private static let activeInterval: DispatchTimeInterval = .seconds(10)
     private static let idleInterval: DispatchTimeInterval = .seconds(20)

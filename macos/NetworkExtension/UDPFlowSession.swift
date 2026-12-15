@@ -85,14 +85,8 @@ final class UDPFlowSession: @unchecked Sendable {
         static let sliceShrinkCapacityThreshold = 32
     }
 
-    private struct ConversationKey: Hashable, Sendable {
-        let destination: SOCKS5Endpoint
-        let revision: UInt64
-        let queryScope: DNSQueryScope?
-    }
-
     private final class ConversationRecord: @unchecked Sendable {
-        let key: ConversationKey
+        let key: UDPConversationKey
         let plan: UDPFlowInterceptionPlan
         var conversation: (any UDPConversation)?
         var lastActivity: UInt64 = 0
@@ -103,8 +97,10 @@ final class UDPFlowSession: @unchecked Sendable {
         var sendInFlight = false
         var mihomoPayloadForwarded = false
         var admissionHeld = false
+        var superseded = false
+        var dnsTransactions = DNSTransactionTracker()
 
-        init(key: ConversationKey, plan: UDPFlowInterceptionPlan) {
+        init(key: UDPConversationKey, plan: UDPFlowInterceptionPlan) {
             self.key = key
             self.plan = plan
         }
@@ -123,8 +119,8 @@ final class UDPFlowSession: @unchecked Sendable {
     private let stripeLease: LoopbackRelayQueuePool.StripeLease
     private var queue: DispatchQueue { stripeLease.queue }
     private let queryScope: @Sendable (Data) -> DNSQueryScope?
-    private let planner: @Sendable (SOCKS5Endpoint, DNSQueryScope?) -> UDPFlowInterceptionPlan
-    private let revisionProvider: @Sendable () -> UInt64
+    private let conversationKey: @Sendable (SOCKS5Endpoint, DNSQueryScope?) -> UDPConversationKey
+    private let planner: @Sendable (UDPConversationKey) -> UDPFlowInterceptionPlan
     private let activitySink: @Sendable (AppRoutingActivity) -> Void
     private let observerFactory:
         @Sendable (UUID) -> @Sendable (AppRoutingRelaySnapshot) -> Void
@@ -132,8 +128,8 @@ final class UDPFlowSession: @unchecked Sendable {
     private let releaseConversationAdmission: @Sendable () -> Void
     private let completion: @Sendable (UUID) -> Void
 
-    private var records: [ConversationKey: ConversationRecord] = [:]
-    private var recordKeyByConversationID: [UUID: ConversationKey] = [:]
+    private var records: [UDPConversationKey: ConversationRecord] = [:]
+    private var recordKeyByConversationID: [UUID: UDPConversationKey] = [:]
     private var initialPlanAvailable = true
     private var outboundBudget: UDPRelayQueueBudget
     private var responseBudget: UDPRelayQueueBudget
@@ -157,8 +153,8 @@ final class UDPFlowSession: @unchecked Sendable {
         propagateSourceMetadata: Bool = true,
         profile: UDPFlowSessionProfile = .general,
         queryScope: @escaping @Sendable (Data) -> DNSQueryScope?,
-        planner: @escaping @Sendable (SOCKS5Endpoint, DNSQueryScope?) -> UDPFlowInterceptionPlan,
-        revisionProvider: @escaping @Sendable () -> UInt64,
+        conversationKey: @escaping @Sendable (SOCKS5Endpoint, DNSQueryScope?) -> UDPConversationKey,
+        planner: @escaping @Sendable (UDPConversationKey) -> UDPFlowInterceptionPlan,
         activitySink: @escaping @Sendable (AppRoutingActivity) -> Void,
         observerFactory:
             @escaping @Sendable (UUID) -> @Sendable (AppRoutingRelaySnapshot) -> Void,
@@ -172,8 +168,8 @@ final class UDPFlowSession: @unchecked Sendable {
         self.propagateSourceMetadata = propagateSourceMetadata
         self.profile = profile
         self.queryScope = queryScope
+        self.conversationKey = conversationKey
         self.planner = planner
-        self.revisionProvider = revisionProvider
         self.activitySink = activitySink
         self.observerFactory = observerFactory
         self.acquireConversationAdmission = acquireConversationAdmission
@@ -405,34 +401,52 @@ final class UDPFlowSession: @unchecked Sendable {
         for destination: SOCKS5Endpoint,
         queryScope: DNSQueryScope?
     ) throws -> ConversationRecord {
-        let revision = revisionProvider()
-        let key = ConversationKey(
-            destination: destination,
-            revision: revision,
-            queryScope: queryScope
-        )
-        if let existing = records[key] { return existing }
-        guard records.count < Limits.maximumConversations else {
-            throw UDPFlowSessionError.tooManyConversations(
-                limit: Limits.maximumConversations
-            )
+        let key = conversationKey(destination, queryScope)
+        let existing = records[key]
+        if let existing, !existing.superseded { return existing }
+
+        var transferredAdmission = false
+        if profile == .dns {
+            // A previous upstream can still own replies. Drain it before
+            // closing its socket, including when switching back to a live one.
+            for old in records.values where old.key.isObsoleteUpstream(for: key) {
+                old.superseded = true
+                guard isSettledForReplacement(old) else { continue }
+                if existing == nil && !transferredAdmission {
+                    // Keep the admission slot across the switch.
+                    old.admissionHeld = false
+                    transferredAdmission = true
+                }
+                remove(old, reportTerminal: true)
+            }
         }
-        guard acquireConversationAdmission() else {
-            throw UDPFlowSessionError.globalConversationLimit(
-                limit: UDPFlowSessionRegistry.maximumActiveConversations
-            )
+        if let existing {
+            existing.superseded = false
+            return existing
+        }
+        if !transferredAdmission {
+            guard records.count < Limits.maximumConversations else {
+                throw UDPFlowSessionError.tooManyConversations(
+                    limit: Limits.maximumConversations
+                )
+            }
+            guard acquireConversationAdmission() else {
+                throw UDPFlowSessionError.globalConversationLimit(
+                    limit: UDPFlowSessionRegistry.maximumActiveConversations
+                )
+            }
         }
 
         let plan: UDPFlowInterceptionPlan
         if initialPlanAvailable,
-           initialPlan.configurationRevision == revision,
-           initialPlan.initialDestination == destination {
+           initialPlan.configurationRevision == key.revision,
+           initialPlan.initialDestination == key.destination {
             initialPlanAvailable = false
-            if queryScope == nil {
+            if key.canReuseInitialPlan(directDestination: initialPlan.directDestination) {
                 plan = initialPlan
             } else {
-                // The payload refined the route, so the activity published at
-                // start never gets a conversation of its own.
+                // The payload or live routing state refined the route, so the
+                // activity published at start never gets a conversation of its own.
                 parentState = .completed
                 observerFactory(initialPlan.activity.flowIdentifier)(
                     AppRoutingRelaySnapshot(
@@ -443,10 +457,10 @@ final class UDPFlowSession: @unchecked Sendable {
                         localPort: nil
                     )
                 )
-                plan = planner(destination, queryScope)
+                plan = planner(key)
             }
         } else {
-            plan = planner(destination, queryScope)
+            plan = planner(key)
         }
 
         let record = ConversationRecord(key: key, plan: plan)
@@ -615,6 +629,9 @@ final class UDPFlowSession: @unchecked Sendable {
               let conversation = record.conversation,
               let payload = record.pendingPayloads.first ?? nil else { return }
         record.sendInFlight = true
+        if profile == .dns {
+            record.dnsTransactions.recordQuery(payload)
+        }
         conversation.send(payload) { [weak self, weak record] error in
             guard let self, !self.finished, let record,
                   self.records[record.key] === record else { return }
@@ -729,6 +746,15 @@ final class UDPFlowSession: @unchecked Sendable {
                         if let record = self.record(forConversation: response.conversationIdentifier),
                            let conversation = record.conversation {
                             conversation.responseDelivered(bytes: response.datagram.payload.count)
+                            if self.profile == .dns {
+                                record.dnsTransactions.recordDeliveredResponse(
+                                    response.datagram.payload
+                                )
+                                if record.superseded, self.isSettledForReplacement(record) {
+                                    self.remove(record, reportTerminal: true)
+                                    continue
+                                }
+                            }
                             self.resetIdleTimeout(for: record)
                             deliveredConversations.insert(response.conversationIdentifier)
                         }
@@ -977,6 +1003,14 @@ final class UDPFlowSession: @unchecked Sendable {
         completion(id)
     }
 
+    private func isSettledForReplacement(_ record: ConversationRecord) -> Bool {
+        guard record.admissionHeld, !record.sendInFlight, record.pendingPayloads.isEmpty,
+              record.dnsTransactions.isSettled,
+              let direct = record.conversation as? DirectUDPConversation,
+              direct.isReadyWithoutDrops else { return false }
+        return !pendingResponses.contains { $0?.conversationIdentifier == direct.id }
+    }
+
     private func directFallbackNote(for plan: UDPFlowInterceptionPlan) -> String? {
         guard case .mihomoUnavailable = plan.decision.reason else { return nil }
         return "Mihomo was unavailable when this destination was decided, so the rule's Direct fallback was used."
@@ -1010,6 +1044,10 @@ private final class DirectUDPConversation: UDPConversation, @unchecked Sendable 
     private var droppedDatagrams: UInt64 = 0
     private var localPort: UInt16?
     private var lastPayloadAt: Date?
+
+    var isReadyWithoutDrops: Bool {
+        !finished && ready && droppedDatagrams == 0
+    }
 
     init(
         queue: DispatchQueue,
@@ -1727,8 +1765,8 @@ final class UDPFlowSessionRegistry: @unchecked Sendable {
         propagateSourceMetadata: Bool = true,
         profile: UDPFlowSessionProfile = .general,
         queryScope: @escaping @Sendable (Data) -> DNSQueryScope? = { _ in nil },
-        planner: @escaping @Sendable (SOCKS5Endpoint, DNSQueryScope?) -> UDPFlowInterceptionPlan,
-        revisionProvider: @escaping @Sendable () -> UInt64,
+        conversationKey: @escaping @Sendable (SOCKS5Endpoint, DNSQueryScope?) -> UDPConversationKey,
+        planner: @escaping @Sendable (UDPConversationKey) -> UDPFlowInterceptionPlan,
         activitySink: @escaping @Sendable (AppRoutingActivity) -> Void,
         observerFactory:
             @escaping @Sendable (UUID) -> @Sendable (AppRoutingRelaySnapshot) -> Void
@@ -1753,8 +1791,8 @@ final class UDPFlowSessionRegistry: @unchecked Sendable {
             propagateSourceMetadata: propagateSourceMetadata,
             profile: profile,
             queryScope: queryScope,
+            conversationKey: conversationKey,
             planner: planner,
-            revisionProvider: revisionProvider,
             activitySink: activitySink,
             observerFactory: observerFactory,
             acquireConversationAdmission: { [weak self] in

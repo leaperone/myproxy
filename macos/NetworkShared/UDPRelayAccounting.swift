@@ -102,3 +102,107 @@ public struct UDPRelayFailoverState: Equatable, Sendable {
             && !applicationPayloadForwarded
     }
 }
+
+/// Keep the original endpoint for app replies. A DNS flow can use a different
+/// upstream after failover and reuse its original socket on recovery.
+public struct UDPConversationKey: Hashable, Sendable {
+    public let destination: SOCKS5Endpoint
+    public let revision: UInt64
+    public let queryScope: DNSQueryScope?
+    public let effectiveUpstream: SOCKS5Endpoint?
+
+    public init(
+        destination: SOCKS5Endpoint,
+        revision: UInt64,
+        queryScope: DNSQueryScope? = nil,
+        effectiveUpstream: SOCKS5Endpoint? = nil
+    ) {
+        self.destination = destination
+        self.revision = revision
+        self.queryScope = queryScope
+        self.effectiveUpstream = effectiveUpstream
+    }
+
+    public func canReuseInitialPlan(directDestination: SOCKS5Endpoint?) -> Bool {
+        queryScope == nil
+            && (effectiveUpstream == nil || effectiveUpstream == directDestination)
+    }
+
+    public func isObsoleteUpstream(for replacement: UDPConversationKey) -> Bool {
+        destination == replacement.destination
+            && revision == replacement.revision
+            && queryScope == replacement.queryScope
+            && effectiveUpstream != replacement.effectiveUpstream
+    }
+}
+
+/// Only retire a DNS socket early when all its replies reached the app.
+/// Ambiguous requests keep the socket until the usual idle timeout.
+public struct DNSTransactionTracker: Sendable {
+    private static let maximumPending = 32
+    private var pending: Set<Int> = []
+    private var hasObservedQuery = false
+    private var tainted = false
+
+    public init() {}
+
+    public var isSettled: Bool {
+        hasObservedQuery && !tainted && pending.isEmpty
+    }
+
+    public mutating func recordQuery(_ payload: Data) {
+        hasObservedQuery = true
+        guard !tainted else { return }
+        guard let transaction = Self.parseTransaction(payload), !transaction.isResponse else {
+            invalidate()
+            return
+        }
+        guard pending.count < Self.maximumPending, pending.insert(transaction.key).inserted else {
+            invalidate()
+            return
+        }
+    }
+
+    public mutating func recordDeliveredResponse(_ payload: Data) {
+        guard !tainted else { return }
+        guard let transaction = Self.parseTransaction(payload), transaction.isResponse else {
+            invalidate()
+            return
+        }
+        pending.remove(transaction.key)
+    }
+
+    private mutating func invalidate() {
+        tainted = true
+        pending.removeAll(keepingCapacity: false)
+    }
+
+    // An ID can be reused for a different question before a duplicate
+    // response arrives. Fingerprint the ID, labels, QTYPE and QCLASS together.
+    private static func parseTransaction(_ payload: Data) -> (key: Int, isResponse: Bool)? {
+        payload.withUnsafeBytes { bytes in
+            guard bytes.count >= 17, bytes[4] == 0, bytes[5] == 1 else { return nil }
+            var hash = Hasher()
+            hash.combine(bytes[0])
+            hash.combine(bytes[1])
+            var index = 12
+            while index < bytes.count {
+                let length = Int(bytes[index])
+                index += 1
+                // Unsupported labels and compressed names keep the usual idle timeout.
+                guard length <= 63, index + length <= min(bytes.count, 12 + 255) else { return nil }
+                if length == 0 {
+                    guard index + 4 <= bytes.count else { return nil }
+                    hash.combine(bytes: UnsafeRawBufferPointer(rebasing: bytes[index..<(index + 4)]))
+                    return (hash.finalize(), bytes[2] & 0x80 != 0)
+                }
+                hash.combine(length)
+                for byte in bytes[index..<(index + length)] {
+                    hash.combine((0x41...0x5A).contains(byte) ? byte | 0x20 : byte)
+                }
+                index += length
+            }
+            return nil
+        }
+    }
+}

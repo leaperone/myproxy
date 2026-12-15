@@ -477,4 +477,26 @@ public enum DNSRelayRoutingPolicy {
         }
         return mihomoAvailable ? .mihomo : .directMihomoUnavailable
     }
+
+    public static func conversationKey(
+        destination: SOCKS5Endpoint,
+        revision: UInt64,
+        isTrustedMyproxyComponent: Bool,
+        queryScope: DNSQueryScope?,
+        mihomoAvailable: Bool,
+        resolvers: [SOCKS5Endpoint]
+    ) -> UDPConversationKey {
+        let selectedRoute = route(
+            destination: destination,
+            isTrustedMyproxyComponent: isTrustedMyproxyComponent,
+            queryScope: queryScope,
+            mihomoAvailable: mihomoAvailable
+        )
+        return UDPConversationKey(
+            destination: destination,
+            revision: revision,
+            queryScope: queryScope,
+            effectiveUpstream: selectedRoute.target(for: destination, resolvers: resolvers)
+        )
+    }
 }

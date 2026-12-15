@@ -980,6 +980,164 @@ struct NetworkSharedTests {
             )
         }
 
+        run.test("dns_conversation_key_health_transitions_and_initial_plan_reuse") {
+            let router = SOCKS5Endpoint(address: SOCKS5Address(ipAddress: try IPAddress("192.168.0.1")), port: 53)
+            let google = SOCKS5Endpoint(address: SOCKS5Address(ipAddress: try IPAddress("8.8.8.8")), port: 53)
+            let cloudflare = SOCKS5Endpoint(address: SOCKS5Address(ipAddress: try IPAddress("1.1.1.1")), port: 53)
+            let quad9 = SOCKS5Endpoint(address: SOCKS5Address(ipAddress: try IPAddress("9.9.9.9")), port: 53)
+            let mihomo = SOCKS5Endpoint(address: SOCKS5Address(ipAddress: try IPAddress("127.0.0.1")), port: 1053)
+            let named = SOCKS5Endpoint(address: try SOCKS5Address(domain: "dns.example"), port: 53)
+
+            func dnsKey(
+                _ destination: SOCKS5Endpoint,
+                revision: UInt64 = 7,
+                trusted: Bool = false,
+                scope: DNSQueryScope?,
+                healthy: Bool,
+                resolvers: [SOCKS5Endpoint] = [cloudflare]
+            ) -> UDPConversationKey {
+                DNSRelayRoutingPolicy.conversationKey(
+                    destination: destination,
+                    revision: revision,
+                    isTrustedMyproxyComponent: trusted,
+                    queryScope: scope,
+                    mihomoAvailable: healthy,
+                    resolvers: resolvers
+                )
+            }
+
+            // Failure splits by effective upstream while preserving original endpoint. Recovery reuses it.
+            let healthyRouter = dnsKey(router, scope: .remote, healthy: true)
+            let failedRouter = dnsKey(router, scope: .remote, healthy: false)
+            try expectEqual(healthyRouter.destination, router, "healthy endpoint preserved")
+            try expectEqual(failedRouter.destination, router, "fallback endpoint preserved")
+            try expectEqual(healthyRouter.effectiveUpstream, mihomo, "healthy targets mihomo")
+            try expectEqual(failedRouter.effectiveUpstream, router, "unhealthy targets router")
+            try expect(healthyRouter != failedRouter, "health failure splits key")
+            try expectEqual(dnsKey(router, scope: .remote, healthy: true), healthyRouter, "recovery reuses key")
+
+            let toggled = Set((0..<20).map { dnsKey(google, scope: .remote, healthy: $0.isMultiple(of: 2)) })
+            try expectEqual(toggled.count, 2, "toggles stay bounded to two upstream keys")
+
+            // Named endpoints keep the domain destination and react to resolver updates.
+            let failedCF = dnsKey(named, scope: .remote, healthy: false, resolvers: [cloudflare])
+            let failedQ9 = dnsKey(named, scope: .remote, healthy: false, resolvers: [quad9])
+            try expectEqual(failedCF.destination, named, "named destination preserved")
+            try expectEqual(failedCF.effectiveUpstream, cloudflare, "named fallback uses configured resolver")
+            try expect(failedCF != failedQ9, "resolver update changes key")
+
+            // Native, LAN, trusted, and unparsed-LAN queries stay stable across health toggles.
+            for (label, dest, trusted, scope) in [
+                ("native", router, false, DNSQueryScope?.some(.native)),
+                ("local", router, false, DNSQueryScope?.some(.local)),
+                ("trusted", google, true, DNSQueryScope?.some(.remote)),
+                ("unparsed-lan", router, false, nil),
+            ] {
+                try expectEqual(
+                    dnsKey(dest, trusted: trusted, scope: scope, healthy: true),
+                    dnsKey(dest, trusted: trusted, scope: scope, healthy: false),
+                    "\(label) key stays stable across health toggle"
+                )
+            }
+
+            // Obsolete-upstream eviction matches only same destination/revision/scope with different upstream.
+            try expect(healthyRouter.isObsoleteUpstream(for: failedRouter), "different upstream is obsolete")
+            try expect(!healthyRouter.isObsoleteUpstream(for: healthyRouter), "same upstream is not obsolete")
+            try expect(!healthyRouter.isObsoleteUpstream(for: dnsKey(google, scope: .remote, healthy: false)), "other destination")
+            try expect(!healthyRouter.isObsoleteUpstream(for: dnsKey(router, scope: .native, healthy: false)), "other scope")
+            try expect(!healthyRouter.isObsoleteUpstream(for: dnsKey(router, revision: 8, scope: .remote, healthy: false)), "other revision")
+
+            // Initial nil-scope plan reuse respects effectiveUpstream while keeping transparent UDP unchanged.
+            try expect(UDPConversationKey(destination: google, revision: 3).canReuseInitialPlan(directDestination: nil), "transparent")
+            let healthyNil = dnsKey(google, scope: nil, healthy: true)
+            let failedNil = dnsKey(google, scope: nil, healthy: false)
+            try expect(healthyNil.canReuseInitialPlan(directDestination: mihomo), "healthy nil matches mihomo")
+            try expect(!failedNil.canReuseInitialPlan(directDestination: mihomo), "failed nil rejects stale mihomo")
+            try expect(failedNil.canReuseInitialPlan(directDestination: google), "failed nil matches fallback")
+            try expect(!healthyNil.canReuseInitialPlan(directDestination: google), "recovered nil rejects stale fallback")
+            try expect(!dnsKey(google, scope: .remote, healthy: true).canReuseInitialPlan(directDestination: mihomo), "non-nil scope")
+        }
+
+        run.test("dns_transaction_tracker_handles_overlapping_duplicate_ambiguous_and_invalid_packets") {
+            func dnsPacket(
+                id: UInt16,
+                labels: [String] = ["a", "test"],
+                qtype: UInt16 = 1,
+                qclass: UInt16 = 1,
+                qdCount: UInt16 = 1,
+                response: Bool
+            ) -> Data {
+                var bytes: [UInt8] = [
+                    UInt8(id >> 8), UInt8(id & 0xFF),
+                    response ? 0x81 : 0x01, 0x00,
+                    UInt8(qdCount >> 8), UInt8(qdCount & 0xFF),
+                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                ]
+                for label in labels {
+                    let utf8 = Array(label.utf8)
+                    bytes.append(UInt8(utf8.count))
+                    bytes.append(contentsOf: utf8)
+                }
+                bytes.append(0x00)
+                bytes.append(contentsOf: [
+                    UInt8(qtype >> 8), UInt8(qtype & 0xFF),
+                    UInt8(qclass >> 8), UInt8(qclass & 0xFF),
+                ])
+                return Data(bytes)
+            }
+
+            // Overlapping A and B: two replies for A must not settle while B is still unresolved.
+            var tracker = DNSTransactionTracker()
+            try expect(!tracker.isSettled, "empty tracker is not settled")
+            tracker.recordQuery(dnsPacket(id: 0x1111, labels: ["a", "test"], response: false))
+            tracker.recordQuery(dnsPacket(id: 0x2222, labels: ["b", "test"], response: false))
+            try expect(!tracker.isSettled, "two pending queries")
+            tracker.recordDeliveredResponse(dnsPacket(id: 0x1111, labels: ["A", "TEST"], response: true))
+            tracker.recordDeliveredResponse(dnsPacket(id: 0x1111, labels: ["a", "test"], response: true))
+            try expect(!tracker.isSettled, "duplicate reply for A cannot retire B")
+            tracker.recordDeliveredResponse(dnsPacket(id: 0x2222, labels: ["b", "test"], response: true))
+            try expect(tracker.isSettled, "settled once both A and B are delivered")
+
+            // Sequential A then B with the same TXID: A's late duplicate cannot retire B (QNAME or QTYPE).
+            tracker.recordQuery(dnsPacket(id: 0x1111, labels: ["b", "test"], response: false))
+            tracker.recordDeliveredResponse(dnsPacket(id: 0x1111, labels: ["a", "test"], response: true))
+            try expect(!tracker.isSettled, "late duplicate for A with same TXID cannot retire B")
+            tracker.recordDeliveredResponse(dnsPacket(id: 0x1111, labels: ["b", "test"], qtype: 28, response: true))
+            try expect(!tracker.isSettled, "reply with different QTYPE cannot retire B")
+            tracker.recordDeliveredResponse(dnsPacket(id: 0x1111, labels: ["b", "test"], response: true))
+            try expect(tracker.isSettled, "matching ID and question settles B")
+
+            // Ambiguous overlapping (ID, question) disables replacement permanently.
+            var ambiguous = DNSTransactionTracker()
+            ambiguous.recordQuery(dnsPacket(id: 0x3333, response: false))
+            ambiguous.recordQuery(dnsPacket(id: 0x3333, response: false))
+            ambiguous.recordDeliveredResponse(dnsPacket(id: 0x3333, response: true))
+            try expect(!ambiguous.isSettled, "ambiguous overlapping query stays conservative")
+
+            var overflow = DNSTransactionTracker()
+            for id: UInt16 in 0...32 { overflow.recordQuery(dnsPacket(id: id, response: false)) }
+            for id: UInt16 in 0...32 { overflow.recordDeliveredResponse(dnsPacket(id: id, response: true)) }
+            try expect(!overflow.isSettled, "overflow stays conservative")
+
+            // Malformed, compressed QNAME, QDCOUNT != 1, or wrong QR flag stay conservative.
+            var invalid = DNSTransactionTracker()
+            invalid.recordQuery(Data([0x12, 0x34]))
+            try expect(!invalid.isSettled, "truncated query stays conservative")
+
+            var compressed = DNSTransactionTracker()
+            compressed.recordQuery(Data([0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01]))
+            try expect(!compressed.isSettled, "compressed QNAME stays conservative")
+
+            var multiQuestion = DNSTransactionTracker()
+            multiQuestion.recordQuery(dnsPacket(id: 0x5555, qdCount: 2, response: false))
+            try expect(!multiQuestion.isSettled, "QDCOUNT != 1 stays conservative")
+
+            var wrongQR = DNSTransactionTracker()
+            wrongQR.recordQuery(dnsPacket(id: 0x6666, response: false))
+            wrongQR.recordDeliveredResponse(dnsPacket(id: 0x6666, response: false))
+            try expect(!wrongQR.isSettled, "query-flagged reply stays conservative")
+        }
+
         run.test("network_relay_limits_leave_capacity_above_previous_guard") {
             try expect(
                 NetworkRelayLimits.defaultMaximumActiveRelays >= 4_096,
