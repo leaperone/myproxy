@@ -119,6 +119,7 @@ private func context(
 struct NetworkSharedTests {
     static func main() {
         var run = TestRun()
+        testProcessIdentityCache(&run)
         run.test("provider status request retains its versioned wire shape") {
             let data = try JSONEncoder().encode(ProviderControlRequest(command: .dnsStatus))
             let json = try JSONSerialization.jsonObject(with: data) as? NSDictionary

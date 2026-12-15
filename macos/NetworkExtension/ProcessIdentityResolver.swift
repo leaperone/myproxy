@@ -1,6 +1,8 @@
 import Darwin
 import Foundation
+#if !MYPROXY_SHARED_TESTS
 import MyproxyNetworkShared
+#endif
 import Security
 
 /// Resolves `NEFlowMetaData.sourceAppAuditToken` without consulting a reusable PID.
