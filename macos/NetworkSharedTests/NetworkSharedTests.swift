@@ -1851,6 +1851,60 @@ struct NetworkSharedTests {
             try expect(budget.reserve(bytes: 40 * 1_024), "reserve succeeds after release")
         }
 
+        run.test("tcp_handshake_cancellation_releases_captures_before_deadline") {
+            final class Marker: Sendable {}
+            let queue = DispatchQueue(label: "test.handshake.cancel")
+            let deadlines = TCPHandshakeDeadlines()
+            try queue.sync {
+                for _ in 0 ..< 256 {
+                    let id = UUID()
+                    weak var retained: Marker?
+                    do {
+                        let marker = Marker()
+                        retained = marker
+                        deadlines.schedule(id: id, on: queue) { withExtendedLifetime(marker) {} }
+                    }
+                    try expect(retained != nil, "pending handshake holds its callback")
+                    deadlines.cancel(id: id)
+                    try expect(retained == nil, "cancel releases the callback immediately")
+                }
+            }
+        }
+
+        run.test("tcp_handshake_deadlines_survive_cancellation_and_reentrant_registration") {
+            let queue = DispatchQueue(label: "test.handshake.expiry")
+            let interval = DispatchTimeInterval.milliseconds(50)
+            let deadlines = TCPHandshakeDeadlines(interval: interval)
+            let first = DispatchSemaphore(value: 0)
+            let second = DispatchSemaphore(value: 0)
+            let unexpected = DispatchSemaphore(value: 0)
+            let cancelled = UUID()
+            queue.sync {
+                deadlines.schedule(id: cancelled, on: queue) { unexpected.signal() }
+                deadlines.cancel(id: cancelled)
+            }
+            let firstDue = DispatchTime.now() + interval
+            queue.async {
+                deadlines.schedule(id: UUID(), on: queue) {
+                    if DispatchTime.now() < firstDue { unexpected.signal() }
+                    let nextDue = DispatchTime.now() + interval
+                    deadlines.schedule(id: UUID(), on: queue) {
+                        if DispatchTime.now() < nextDue { unexpected.signal() }
+                        second.signal()
+                    }
+                    first.signal()
+                }
+            }
+            try withExtendedLifetime(deadlines) {
+                try expect(first.wait(timeout: .now() + 3) == .success, "first handshake expired")
+                try expect(second.wait(timeout: .now() + 3) == .success, "nested handshake expired")
+                queue.sync {}
+                try expect(unexpected.wait(timeout: .now()) == .timedOut, "no early or cancelled callback")
+                try expect(first.wait(timeout: .now()) == .timedOut, "first deadline fired once")
+                try expect(second.wait(timeout: .now()) == .timedOut, "nested deadline fired once")
+            }
+        }
+
         run.test("loopback_queue_pool_least_loaded_and_coalesced_idle_sweeper") {
             let pool = LoopbackRelayQueuePool(stripeCount: 4, labelPrefix: "test.pool.dynamic")
             let lease0 = pool.acquireLeastLoadedStripe()

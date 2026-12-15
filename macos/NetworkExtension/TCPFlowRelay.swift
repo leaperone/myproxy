@@ -73,6 +73,9 @@ enum AppProxyFlowCompatibility {
 /// both halves close. Reads are issued only after the previous write completes,
 /// providing bounded backpressure in both directions.
 final class TCPFlowRelay: @unchecked Sendable {
+    private static let handshakeDeadlines = (0 ..< LoopbackRelayQueuePool.shared.stripeCount)
+        .map { _ in TCPHandshakeDeadlines() }
+
     let id = UUID()
 
     private let flow: NEAppProxyTCPFlow
@@ -84,7 +87,7 @@ final class TCPFlowRelay: @unchecked Sendable {
     private let activityReporter: AppRoutingRelayActivityReporter
 
     private var connection: LoopbackTCPSocket?
-    private var handshakeTimeout: DispatchWorkItem?
+    private var handshakeTimeout: TCPHandshakeDeadlines?
     private var lastActivityNanoseconds: UInt64 = 0
     private var idleCheckRegistered = false
     private var methodDecoder = SOCKS5MethodSelectionDecoder()
@@ -155,11 +158,16 @@ final class TCPFlowRelay: @unchecked Sendable {
     }
 
     private func scheduleHandshakeTimeout() {
-        let work = DispatchWorkItem { [weak self] in
+        let deadlines = Self.handshakeDeadlines[stripeLease.stripeIndex]
+        handshakeTimeout = deadlines
+        deadlines.schedule(id: id, on: queue) { [weak self] in
             self?.finish(error: TCPFlowRelayError.handshakeTimedOut)
         }
-        handshakeTimeout = work
-        queue.asyncAfter(deadline: .now() + .seconds(10), execute: work)
+    }
+
+    private func cancelHandshakeTimeout() {
+        handshakeTimeout?.cancel(id: id)
+        handshakeTimeout = nil
     }
 
     /// Before the connection was ever ready, a failure is the listener's.
@@ -247,8 +255,7 @@ final class TCPFlowRelay: @unchecked Sendable {
                 }
                 try response.requireSuccess()
                 failoverState.markSOCKSHandshakeSucceeded()
-                handshakeTimeout?.cancel()
-                handshakeTimeout = nil
+                cancelHandshakeTimeout()
                 let initialPayload = commandDecoder.takeRemainingData()
                 methodDecoder.reset()
                 authenticationDecoder.reset()
@@ -480,8 +487,7 @@ final class TCPFlowRelay: @unchecked Sendable {
             return
         }
         finished = true
-        handshakeTimeout?.cancel()
-        handshakeTimeout = nil
+        cancelHandshakeTimeout()
         unregisterIdleTimeout()
         methodDecoder.reset()
         authenticationDecoder.reset()
@@ -507,8 +513,7 @@ final class TCPFlowRelay: @unchecked Sendable {
 
     private func finishForDirectFallback(error: Error) {
         finished = true
-        handshakeTimeout?.cancel()
-        handshakeTimeout = nil
+        cancelHandshakeTimeout()
         unregisterIdleTimeout()
         methodDecoder.reset()
         authenticationDecoder.reset()
