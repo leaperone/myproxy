@@ -1059,42 +1059,79 @@ struct NetworkSharedTests {
         }
 
         run.test("dns_transaction_tracker_handles_overlapping_duplicate_ambiguous_and_invalid_packets") {
-            func dnsPacket(id: UInt16, response: Bool) -> Data {
-                Data([
+            func dnsPacket(
+                id: UInt16,
+                labels: [String] = ["a", "test"],
+                qtype: UInt16 = 1,
+                qclass: UInt16 = 1,
+                qdCount: UInt16 = 1,
+                response: Bool
+            ) -> Data {
+                var bytes: [UInt8] = [
                     UInt8(id >> 8), UInt8(id & 0xFF),
                     response ? 0x81 : 0x01, 0x00,
-                    0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                    UInt8(qdCount >> 8), UInt8(qdCount & 0xFF),
+                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                ]
+                for label in labels {
+                    let utf8 = Array(label.utf8)
+                    bytes.append(UInt8(utf8.count))
+                    bytes.append(contentsOf: utf8)
+                }
+                bytes.append(0x00)
+                bytes.append(contentsOf: [
+                    UInt8(qtype >> 8), UInt8(qtype & 0xFF),
+                    UInt8(qclass >> 8), UInt8(qclass & 0xFF),
                 ])
+                return Data(bytes)
             }
 
             // Overlapping A and B: two replies for A must not settle while B is still unresolved.
             var tracker = DNSTransactionTracker()
             try expect(!tracker.isSettled, "empty tracker is not settled")
-            tracker.recordQuery(dnsPacket(id: 0x1111, response: false))
-            tracker.recordQuery(dnsPacket(id: 0x2222, response: false))
+            tracker.recordQuery(dnsPacket(id: 0x1111, labels: ["a", "test"], response: false))
+            tracker.recordQuery(dnsPacket(id: 0x2222, labels: ["b", "test"], response: false))
             try expect(!tracker.isSettled, "two pending queries")
-            tracker.recordDeliveredResponse(dnsPacket(id: 0x1111, response: true))
-            tracker.recordDeliveredResponse(dnsPacket(id: 0x1111, response: true))
+            tracker.recordDeliveredResponse(dnsPacket(id: 0x1111, labels: ["A", "TEST"], response: true))
+            tracker.recordDeliveredResponse(dnsPacket(id: 0x1111, labels: ["a", "test"], response: true))
             try expect(!tracker.isSettled, "duplicate reply for A cannot retire B")
-            tracker.recordDeliveredResponse(dnsPacket(id: 0x2222, response: true))
+            tracker.recordDeliveredResponse(dnsPacket(id: 0x2222, labels: ["b", "test"], response: true))
             try expect(tracker.isSettled, "settled once both A and B are delivered")
 
-            // Ambiguous overlapping ID disables replacement permanently.
+            // Sequential A then B with the same TXID: A's late duplicate cannot retire B (QNAME or QTYPE).
+            tracker.recordQuery(dnsPacket(id: 0x1111, labels: ["b", "test"], response: false))
+            tracker.recordDeliveredResponse(dnsPacket(id: 0x1111, labels: ["a", "test"], response: true))
+            try expect(!tracker.isSettled, "late duplicate for A with same TXID cannot retire B")
+            tracker.recordDeliveredResponse(dnsPacket(id: 0x1111, labels: ["b", "test"], qtype: 28, response: true))
+            try expect(!tracker.isSettled, "reply with different QTYPE cannot retire B")
+            tracker.recordDeliveredResponse(dnsPacket(id: 0x1111, labels: ["b", "test"], response: true))
+            try expect(tracker.isSettled, "matching ID and question settles B")
+
+            // Ambiguous overlapping (ID, question) disables replacement permanently.
             var ambiguous = DNSTransactionTracker()
             ambiguous.recordQuery(dnsPacket(id: 0x3333, response: false))
             ambiguous.recordQuery(dnsPacket(id: 0x3333, response: false))
             ambiguous.recordDeliveredResponse(dnsPacket(id: 0x3333, response: true))
-            try expect(!ambiguous.isSettled, "ambiguous overlapping ID stays conservative")
+            try expect(!ambiguous.isSettled, "ambiguous overlapping query stays conservative")
 
             var overflow = DNSTransactionTracker()
             for id: UInt16 in 0...32 { overflow.recordQuery(dnsPacket(id: id, response: false)) }
             for id: UInt16 in 0...32 { overflow.recordDeliveredResponse(dnsPacket(id: id, response: true)) }
             try expect(!overflow.isSettled, "overflow stays conservative")
 
-            // Invalid header / wrong QR flag disables replacement permanently.
+            // Malformed, compressed QNAME, QDCOUNT != 1, or wrong QR flag stay conservative.
             var invalid = DNSTransactionTracker()
             invalid.recordQuery(Data([0x12, 0x34]))
             try expect(!invalid.isSettled, "truncated query stays conservative")
+
+            var compressed = DNSTransactionTracker()
+            compressed.recordQuery(Data([0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01]))
+            try expect(!compressed.isSettled, "compressed QNAME stays conservative")
+
+            var multiQuestion = DNSTransactionTracker()
+            multiQuestion.recordQuery(dnsPacket(id: 0x5555, qdCount: 2, response: false))
+            try expect(!multiQuestion.isSettled, "QDCOUNT != 1 stays conservative")
+
             var wrongQR = DNSTransactionTracker()
             wrongQR.recordQuery(dnsPacket(id: 0x6666, response: false))
             wrongQR.recordDeliveredResponse(dnsPacket(id: 0x6666, response: false))

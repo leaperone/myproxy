@@ -140,7 +140,7 @@ public struct UDPConversationKey: Hashable, Sendable {
 /// Ambiguous requests keep the socket until the usual idle timeout.
 public struct DNSTransactionTracker: Sendable {
     private static let maximumPending = 32
-    private var pending: Set<UInt16> = []
+    private var pending: Set<Int> = []
     private var hasObservedQuery = false
     private var tainted = false
 
@@ -153,11 +153,11 @@ public struct DNSTransactionTracker: Sendable {
     public mutating func recordQuery(_ payload: Data) {
         hasObservedQuery = true
         guard !tainted else { return }
-        guard let header = Self.parseHeader(payload), !header.isResponse else {
+        guard let transaction = Self.parseTransaction(payload), !transaction.isResponse else {
             invalidate()
             return
         }
-        guard pending.count < Self.maximumPending, pending.insert(header.id).inserted else {
+        guard pending.count < Self.maximumPending, pending.insert(transaction.key).inserted else {
             invalidate()
             return
         }
@@ -165,11 +165,11 @@ public struct DNSTransactionTracker: Sendable {
 
     public mutating func recordDeliveredResponse(_ payload: Data) {
         guard !tainted else { return }
-        guard let header = Self.parseHeader(payload), header.isResponse else {
+        guard let transaction = Self.parseTransaction(payload), transaction.isResponse else {
             invalidate()
             return
         }
-        pending.remove(header.id)
+        pending.remove(transaction.key)
     }
 
     private mutating func invalidate() {
@@ -177,11 +177,32 @@ public struct DNSTransactionTracker: Sendable {
         pending.removeAll(keepingCapacity: false)
     }
 
-    private static func parseHeader(_ payload: Data) -> (id: UInt16, isResponse: Bool)? {
-        guard payload.count >= 12 else { return nil }
-        let start = payload.startIndex
-        let id = (UInt16(payload[start]) << 8) | UInt16(payload[start + 1])
-        let isResponse = (payload[start + 2] & 0x80) != 0
-        return (id, isResponse)
+    // An ID can be reused for a different question before a duplicate
+    // response arrives. Fingerprint the ID, labels, QTYPE and QCLASS together.
+    private static func parseTransaction(_ payload: Data) -> (key: Int, isResponse: Bool)? {
+        payload.withUnsafeBytes { bytes in
+            guard bytes.count >= 17, bytes[4] == 0, bytes[5] == 1 else { return nil }
+            var hash = Hasher()
+            hash.combine(bytes[0])
+            hash.combine(bytes[1])
+            var index = 12
+            while index < bytes.count {
+                let length = Int(bytes[index])
+                index += 1
+                // Unsupported labels and compressed names keep the usual idle timeout.
+                guard length <= 63, index + length <= min(bytes.count, 12 + 255) else { return nil }
+                if length == 0 {
+                    guard index + 4 <= bytes.count else { return nil }
+                    hash.combine(bytes: UnsafeRawBufferPointer(rebasing: bytes[index..<(index + 4)]))
+                    return (hash.finalize(), bytes[2] & 0x80 != 0)
+                }
+                hash.combine(length)
+                for byte in bytes[index..<(index + length)] {
+                    hash.combine((0x41...0x5A).contains(byte) ? byte | 0x20 : byte)
+                }
+                index += length
+            }
+            return nil
+        }
     }
 }

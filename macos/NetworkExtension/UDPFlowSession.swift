@@ -97,6 +97,7 @@ final class UDPFlowSession: @unchecked Sendable {
         var sendInFlight = false
         var mihomoPayloadForwarded = false
         var admissionHeld = false
+        var superseded = false
         var dnsTransactions = DNSTransactionTracker()
 
         init(key: UDPConversationKey, plan: UDPFlowInterceptionPlan) {
@@ -401,14 +402,29 @@ final class UDPFlowSession: @unchecked Sendable {
         queryScope: DNSQueryScope?
     ) throws -> ConversationRecord {
         let key = conversationKey(destination, queryScope)
-        if let existing = records[key] { return existing }
+        let existing = records[key]
+        if let existing, !existing.superseded { return existing }
 
-        if profile == .dns,
-           let old = records.values.first(where: { canReplace($0, with: key) }) {
-            // Transfer the existing slot without racing another flow for it.
-            old.admissionHeld = false
-            remove(old, reportTerminal: true)
-        } else {
+        var transferredAdmission = false
+        if profile == .dns {
+            // A previous upstream can still own replies. Drain it before
+            // closing its socket, including when switching back to a live one.
+            for old in records.values where old.key.isObsoleteUpstream(for: key) {
+                old.superseded = true
+                guard isSettledForReplacement(old) else { continue }
+                if existing == nil && !transferredAdmission {
+                    // Keep the admission slot across the switch.
+                    old.admissionHeld = false
+                    transferredAdmission = true
+                }
+                remove(old, reportTerminal: true)
+            }
+        }
+        if let existing {
+            existing.superseded = false
+            return existing
+        }
+        if !transferredAdmission {
             guard records.count < Limits.maximumConversations else {
                 throw UDPFlowSessionError.tooManyConversations(
                     limit: Limits.maximumConversations
@@ -734,6 +750,10 @@ final class UDPFlowSession: @unchecked Sendable {
                                 record.dnsTransactions.recordDeliveredResponse(
                                     response.datagram.payload
                                 )
+                                if record.superseded, self.isSettledForReplacement(record) {
+                                    self.remove(record, reportTerminal: true)
+                                    continue
+                                }
                             }
                             self.resetIdleTimeout(for: record)
                             deliveredConversations.insert(response.conversationIdentifier)
@@ -983,9 +1003,8 @@ final class UDPFlowSession: @unchecked Sendable {
         completion(id)
     }
 
-    private func canReplace(_ record: ConversationRecord, with key: UDPConversationKey) -> Bool {
-        guard record.key.isObsoleteUpstream(for: key),
-              record.admissionHeld, !record.sendInFlight, record.pendingPayloads.isEmpty,
+    private func isSettledForReplacement(_ record: ConversationRecord) -> Bool {
+        guard record.admissionHeld, !record.sendInFlight, record.pendingPayloads.isEmpty,
               record.dnsTransactions.isSettled,
               let direct = record.conversation as? DirectUDPConversation,
               direct.isReadyWithoutDrops else { return false }
