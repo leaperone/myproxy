@@ -47,7 +47,7 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
     private let destination: SOCKS5Endpoint
     private let relayNote: String?
     private let propagateSourceMetadata: Bool
-    private let connectTimeoutSeconds: Int
+    private let connectionDeadlines: TCPHandshakeDeadlines
     private let idleTimeoutSeconds: Int
     private let stripeLease: LoopbackRelayQueuePool.StripeLease
     private var queue: DispatchQueue { stripeLease.queue }
@@ -56,7 +56,6 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
 
     private var connection: NWConnection?
     private var loopbackSocket: LoopbackTCPSocket?
-    private var connectionTimeout: DispatchWorkItem?
     private var lastActivityNanoseconds: UInt64 = 0
     private var idleCheckRegistered = false
     private var openedFlow = false
@@ -81,11 +80,14 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
         self.destination = destination
         self.relayNote = relayNote
         self.propagateSourceMetadata = propagateSourceMetadata
-        self.connectTimeoutSeconds = connectTimeoutSeconds
         self.idleTimeoutSeconds = idleTimeoutSeconds
         self.completion = completion
         let lease = LoopbackRelayQueuePool.shared.acquireLeastLoadedStripe()
         stripeLease = lease
+        connectionDeadlines = TCPHandshakeDeadlines.forStripe(
+            lease.stripeIndex,
+            seconds: connectTimeoutSeconds
+        )
         activityReporter = AppRoutingRelayActivityReporter(
             queue: lease.queue,
             observer: activityObserver
@@ -113,8 +115,7 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
                             return
                         }
                         self.openingFlow = true
-                        self.connectionTimeout?.cancel()
-                        self.connectionTimeout = nil
+                        self.connectionDeadlines.cancel(id: self.id)
                         self.relayLocalPort = localPort
                         self.openFlow()
                     },
@@ -173,8 +174,7 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
         case .ready:
             guard !openingFlow, !openedFlow else { return }
             openingFlow = true
-            connectionTimeout?.cancel()
-            connectionTimeout = nil
+            connectionDeadlines.cancel(id: id)
             relayLocalPort = Self.localPort(of: connection)
             openFlow()
         case let .failed(error):
@@ -187,11 +187,9 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
     }
 
     private func scheduleConnectionTimeout() {
-        let work = DispatchWorkItem { [weak self] in
+        connectionDeadlines.schedule(id: id, on: queue) { [weak self] in
             self?.finish(error: DirectTCPFlowRelayError.connectionTimedOut)
         }
-        connectionTimeout = work
-        queue.asyncAfter(deadline: .now() + .seconds(connectTimeoutSeconds), execute: work)
     }
 
     private func openFlow() {
@@ -426,8 +424,7 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
     private func finish(error: Error?) {
         guard !finished else { return }
         finished = true
-        connectionTimeout?.cancel()
-        connectionTimeout = nil
+        connectionDeadlines.cancel(id: id)
         unregisterIdleTimeout()
         connection?.stateUpdateHandler = nil
         connection?.cancel()
