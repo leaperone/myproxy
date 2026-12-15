@@ -1851,6 +1851,37 @@ struct NetworkSharedTests {
             try expect(budget.reserve(bytes: 40 * 1_024), "reserve succeeds after release")
         }
 
+        run.test("tcp_handshake_deadlines_separate_stripes_and_intervals") {
+            let first = LoopbackRelayQueuePool.shared.acquireLeastLoadedStripe()
+            let second = LoopbackRelayQueuePool.shared.acquireLeastLoadedStripe()
+            defer {
+                first.release()
+                second.release()
+            }
+            let index = first.stripeIndex
+            let short = TCPHandshakeDeadlines.forStripe(index)
+            let long = TCPHandshakeDeadlines.forStripe(index, seconds: 30)
+            try expect(short === TCPHandshakeDeadlines.forStripe(index, seconds: 10), "share short interval")
+            try expect(long === TCPHandshakeDeadlines.forStripe(index, seconds: 30), "share long interval")
+            try expect(short !== long, "independent wake for each interval")
+            try expect(short !== TCPHandshakeDeadlines.forStripe(second.stripeIndex), "separate short queues")
+            try expect(long !== TCPHandshakeDeadlines.forStripe(second.stripeIndex, seconds: 30), "separate long queues")
+
+            let custom = TCPHandshakeDeadlines.forStripe(index, seconds: 0)
+            let fired = DispatchSemaphore(value: 0)
+            let unexpected = DispatchSemaphore(value: 0)
+            let id = UUID()
+            first.queue.sync {
+                long.schedule(id: id, on: first.queue) { unexpected.signal() }
+                custom.schedule(id: id, on: first.queue) { fired.signal() }
+                long.cancel(id: id)
+            }
+            try withExtendedLifetime(custom) {
+                try expect(fired.wait(timeout: .now() + 3) == .success, "custom timeout remains independent")
+                try expect(unexpected.wait(timeout: .now()) == .timedOut, "no early long timeout")
+            }
+        }
+
         run.test("tcp_handshake_cancellation_releases_captures_before_deadline") {
             final class Marker: Sendable {}
             let queue = DispatchQueue(label: "test.handshake.cancel")
@@ -1878,10 +1909,13 @@ struct NetworkSharedTests {
             let first = DispatchSemaphore(value: 0)
             let second = DispatchSemaphore(value: 0)
             let unexpected = DispatchSemaphore(value: 0)
-            let cancelled = UUID()
-            queue.sync {
-                deadlines.schedule(id: cancelled, on: queue) { unexpected.signal() }
-                deadlines.cancel(id: cancelled)
+            let cancelled = (0 ..< 256).map { _ in UUID() }
+            try queue.sync {
+                for id in cancelled {
+                    deadlines.schedule(id: id, on: queue) { unexpected.signal() }
+                }
+                try expect(deadlines.pendingCapacity >= cancelled.count, "burst grew the table")
+                for id in cancelled { deadlines.cancel(id: id) }
             }
             let firstDue = DispatchTime.now() + interval
             queue.async {
@@ -1898,7 +1932,9 @@ struct NetworkSharedTests {
             try withExtendedLifetime(deadlines) {
                 try expect(first.wait(timeout: .now() + 3) == .success, "first handshake expired")
                 try expect(second.wait(timeout: .now() + 3) == .success, "nested handshake expired")
-                queue.sync {}
+                try queue.sync {
+                    try expect(deadlines.pendingCapacity <= 64, "idle wake released burst storage")
+                }
                 try expect(unexpected.wait(timeout: .now()) == .timedOut, "no early or cancelled callback")
                 try expect(first.wait(timeout: .now()) == .timedOut, "first deadline fired once")
                 try expect(second.wait(timeout: .now()) == .timedOut, "nested deadline fired once")

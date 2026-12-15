@@ -73,9 +73,6 @@ enum AppProxyFlowCompatibility {
 /// both halves close. Reads are issued only after the previous write completes,
 /// providing bounded backpressure in both directions.
 final class TCPFlowRelay: @unchecked Sendable {
-    private static let handshakeDeadlines = (0 ..< LoopbackRelayQueuePool.shared.stripeCount)
-        .map { _ in TCPHandshakeDeadlines() }
-
     let id = UUID()
 
     private let flow: NEAppProxyTCPFlow
@@ -158,7 +155,7 @@ final class TCPFlowRelay: @unchecked Sendable {
     }
 
     private func scheduleHandshakeTimeout() {
-        let deadlines = Self.handshakeDeadlines[stripeLease.stripeIndex]
+        let deadlines = TCPHandshakeDeadlines.forStripe(stripeLease.stripeIndex)
         handshakeTimeout = deadlines
         deadlines.schedule(id: id, on: queue) { [weak self] in
             self?.finish(error: TCPFlowRelayError.handshakeTimedOut)

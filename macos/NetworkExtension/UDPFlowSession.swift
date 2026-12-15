@@ -534,6 +534,7 @@ final class UDPFlowSession: @unchecked Sendable {
             }
             let conversation = MihomoUDPConversation(
                 queue: queue,
+                setupDeadlines: .forStripe(stripeLease.stripeIndex),
                 activityIdentifier: activity.flowIdentifier,
                 endpoint: mihomoDestination,
                 proxy: proxy,
@@ -1328,6 +1329,7 @@ private final class MihomoUDPConversation: UDPConversation, @unchecked Sendable 
     let endpoint: SOCKS5Endpoint
 
     private let queue: DispatchQueue
+    private let setupDeadlines: TCPHandshakeDeadlines
     private let proxy: ProviderSOCKSConfiguration
     private let reporter: AppRoutingRelayActivityReporter
     private let readyCallback: @Sendable (UUID) -> Void
@@ -1336,7 +1338,6 @@ private final class MihomoUDPConversation: UDPConversation, @unchecked Sendable 
         @Sendable (UUID, Error, UDPConversationFailureStage) -> Void
     private var controlConnection: LoopbackTCPSocket?
     private var udpConnection: LoopbackUDPSocket?
-    private var startupTimeout: DispatchWorkItem?
     private var methodDecoder = SOCKS5MethodSelectionDecoder()
     private var authenticationDecoder = SOCKS5UsernamePasswordResponseDecoder()
     private var commandDecoder = SOCKS5CommandReplyDecoder()
@@ -1353,6 +1354,7 @@ private final class MihomoUDPConversation: UDPConversation, @unchecked Sendable 
 
     init(
         queue: DispatchQueue,
+        setupDeadlines: TCPHandshakeDeadlines,
         activityIdentifier: UUID,
         endpoint: SOCKS5Endpoint,
         proxy: ProviderSOCKSConfiguration,
@@ -1362,6 +1364,7 @@ private final class MihomoUDPConversation: UDPConversation, @unchecked Sendable 
         failure: @escaping @Sendable (UUID, Error, UDPConversationFailureStage) -> Void
     ) {
         self.queue = queue
+        self.setupDeadlines = setupDeadlines
         self.activityIdentifier = activityIdentifier
         self.endpoint = endpoint
         self.proxy = proxy
@@ -1380,14 +1383,12 @@ private final class MihomoUDPConversation: UDPConversation, @unchecked Sendable 
             queue: queue
         )
         controlConnection = connection
-        let timeout = DispatchWorkItem { [weak self] in
+        setupDeadlines.schedule(id: id, on: queue) { [weak self] in
             self?.fail(
                 UDPFlowSessionError.mihomoSetupFailed("The association timed out."),
                 stage: .setup
             )
         }
-        startupTimeout = timeout
-        queue.asyncAfter(deadline: .now() + .seconds(10), execute: timeout)
         connection.start(
             onReady: { [weak self] _ in
                 guard let self, !self.finished, !self.handshakeStarted else { return }
@@ -1486,8 +1487,7 @@ private final class MihomoUDPConversation: UDPConversation, @unchecked Sendable 
     func stop(error: Error?, reportTerminal: Bool) {
         guard !finished else { return }
         finished = true
-        startupTimeout?.cancel()
-        startupTimeout = nil
+        setupDeadlines.cancel(id: id)
         controlConnection?.cancel()
         controlConnection = nil
         udpConnection?.cancel()
@@ -1616,8 +1616,7 @@ private final class MihomoUDPConversation: UDPConversation, @unchecked Sendable 
         let boundPort = try connection.start()
         udpConnection = connection
         ready = true
-        startupTimeout?.cancel()
-        startupTimeout = nil
+        setupDeadlines.cancel(id: id)
         localPort = boundPort
         report(.ready)
         readyCallback(id)
@@ -1880,6 +1879,7 @@ final class MihomoUDPAssociationProbe: @unchecked Sendable {
                 )
                 let conversation = MihomoUDPConversation(
                     queue: queue,
+                    setupDeadlines: TCPHandshakeDeadlines(),
                     activityIdentifier: UUID(),
                     endpoint: endpoint,
                     proxy: proxy,
