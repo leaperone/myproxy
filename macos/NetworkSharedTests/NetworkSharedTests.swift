@@ -1701,6 +1701,7 @@ struct NetworkSharedTests {
             ring.update(flowIdentifier: id1) { $0.relayLocalPort = 31001 }
             ring.update(flowIdentifier: id3) { $0.relayLocalPort = 31003 }
             ring.update(flowIdentifier: id2) { $0.relayLocalPort = 0 }
+            try expectEqual(batch2.activities.first?.relayLocalPort, nil, "returned snapshot stays unchanged")
             let first = ring.portBatch(after: batch2.nextCursor, limit: 1)
             try expectEqual(first.entries.map(\.relayLocalPort), [31001], "history precedes newer live flow")
             try expect(first.hasMore, "live port remains")
