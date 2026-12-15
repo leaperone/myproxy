@@ -844,18 +844,22 @@ public struct AppRoutingRelayReportLimiter: Sendable {
 
     private var lastRelayingReportAt: UInt64?
     private var scheduledDeadline: UInt64?
+    private var finished = false
 
     public static let defaultMinimumIntervalNanoseconds: UInt64 = 250_000_000
 
     public init() {}
 
-    /// Lifecycle states always emit immediately. Relaying updates emit on the
+    /// Lifecycle states emit immediately until the first terminal report. Relaying updates emit on the
     /// first sample, then at most once per `minimumIntervalNanoseconds`.
     public mutating func decision(
         for state: AppRoutingRelayState,
         nowNanoseconds: UInt64,
         minimumIntervalNanoseconds: UInt64 = defaultMinimumIntervalNanoseconds
     ) -> Decision {
+        // A late open/send completion must not move history back into the active ring.
+        guard !finished else { return .suppress }
+        if state == .completed || state == .failed { finished = true }
         guard state == .relaying else {
             scheduledDeadline = nil
             return .emit

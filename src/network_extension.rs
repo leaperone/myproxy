@@ -80,6 +80,37 @@ struct Session {
     last_face: Option<CaptureFace>,
 }
 
+impl Session {
+    fn prune_ports(&mut self, running: Option<&EnableRequest>) {
+        // A newer candidate may already own ports while the observer checks the old runtime.
+        if let Some(request) = running {
+            if request.revision != self.revision || request.username != self.username {
+                return;
+            }
+        }
+        let Some(face) = &self.last_face else {
+            return;
+        };
+        if face.socks_port != self.socks_port {
+            return;
+        }
+        if self.group_ports.len() > face.group_ports.len() + face.gfw_ports.len() {
+            self.group_ports = face
+                .group_ports
+                .iter()
+                .chain(&face.gfw_ports)
+                .map(|entry| (entry.name.clone(), entry.port))
+                .collect();
+        }
+    }
+}
+
+pub(crate) fn prune_listener_ports(running: Option<&EnableRequest>) {
+    if let Some(session) = SESSION.lock().expect("ne session").as_mut() {
+        session.prune_ports(running);
+    }
+}
+
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 static OPERATION_REVISION: AtomicU64 = AtomicU64::new(0);
 static LAST_SUBMITTED: Mutex<Option<EnableRequest>> = Mutex::new(None);
@@ -1122,6 +1153,42 @@ mod tests {
             "user dest pins stay in the capture plan"
         );
         assert!(plan.gfw_domains.is_empty());
+    }
+
+    #[test]
+    fn port_cleanup_waits_for_the_current_session_and_keeps_both_inlets() {
+        let mut request = inbound_plan(&Strategy::default());
+        let mut session = Session {
+            revision: request.revision,
+            username: request.username.clone(),
+            password: request.password.clone(),
+            socks_port: request.socks_port,
+            group_ports: BTreeMap::from([
+                ("old".into(), 8081),
+                ("active".into(), 8082),
+                ("gfw:active".into(), 8083),
+            ]),
+            next_port: 8084,
+            last_face: Some(CaptureFace {
+                socks_port: request.socks_port,
+                process_rules: vec![],
+                dest_rules: vec![],
+                gfw_domains: vec![],
+                group_ports: vec![GroupPort { name: "active".into(), port: 8082 }],
+                gfw_ports: vec![GroupPort { name: "gfw:active".into(), port: 8083 }],
+                tailnet: false,
+            }),
+        };
+        let current = request.revision;
+        request.revision = 0;
+        session.prune_ports(Some(&request));
+        assert_eq!(session.group_ports.len(), 3);
+        request.revision = current;
+        session.prune_ports(Some(&request));
+        assert_eq!(session.group_ports.len(), 2);
+        assert_eq!(session.group_ports["active"], 8082);
+        assert_eq!(session.group_ports["gfw:active"], 8083);
+        assert_eq!(session.next_port, 8084);
     }
 
     #[test]

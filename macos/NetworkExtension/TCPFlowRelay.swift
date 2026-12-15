@@ -304,9 +304,11 @@ final class TCPFlowRelay: @unchecked Sendable {
     }
 
     private func openFlow(initialUpstreamPayload: Data) {
+        resetIdleTimeout()
         let completion: @Sendable (Error?) -> Void = { [weak self] error in
             guard let self else { return }
             self.queue.async {
+                guard !self.finished else { return }
                 if let error {
                     self.finish(error: TCPFlowRelayError.flowOpenFailed(
                         error.localizedDescription

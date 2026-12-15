@@ -1480,6 +1480,23 @@ struct NetworkSharedTests {
             try expect(v6_65.contains(v6Hit) && !v6_65.contains(v6Miss), "/65 splits boundary")
         }
 
+        run.test("late callbacks cannot reactivate a finished relay") {
+            for terminal in [AppRoutingRelayState.failed, .completed] {
+                var limiter = AppRoutingRelayReportLimiter()
+                try expectEqual(limiter.decision(for: .relaying, nowNanoseconds: 1), .emit, "first sample")
+                try expectEqual(
+                    limiter.decision(for: .relaying, nowNanoseconds: 2),
+                    .schedule(afterNanoseconds: AppRoutingRelayReportLimiter.defaultMinimumIntervalNanoseconds - 1),
+                    "trailing sample"
+                )
+                try expectEqual(limiter.decision(for: terminal, nowNanoseconds: 3), .emit, "terminal")
+                try expect(!limiter.shouldEmitScheduledReport(nowNanoseconds: .max), "cancel trailing sample")
+                for state in [AppRoutingRelayState.ready, .relaying, .connecting, .completed, .failed] {
+                    try expectEqual(limiter.decision(for: state, nowNanoseconds: .max), .suppress, "late callback")
+                }
+            }
+        }
+
         run.test("activity_ring_in_place_update_and_cursor_batch_ordering") {
             let ring = BoundedAppRoutingActivityRing(capacity: 64)
             let now = Date()

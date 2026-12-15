@@ -196,9 +196,12 @@ final class UDPFlowSession: @unchecked Sendable {
         queue.async { [self] in
             guard !finished else { return }
             publishInitialActivity()
+            emptySince = DispatchTime.now().uptimeNanoseconds
+            ensureIdleTimer()
             AppProxyFlowCompatibility.open(flow) { [weak self] error in
                 guard let self else { return }
                 self.queue.async {
+                    guard !self.finished else { return }
                     if let error {
                         self.finish(error: UDPFlowSessionError.flowOpenFailed(
                             error.localizedDescription
@@ -207,7 +210,6 @@ final class UDPFlowSession: @unchecked Sendable {
                     }
                     self.opened = true
                     self.emptySince = DispatchTime.now().uptimeNanoseconds
-                    self.ensureIdleTimer()
                     self.readFromFlowIfPossible()
                 }
             }
@@ -296,6 +298,7 @@ final class UDPFlowSession: @unchecked Sendable {
         ) { [weak self] datagrams, skipped, error in
             guard let self else { return }
             self.queue.async {
+                guard !self.finished else { return }
                 self.readInFlight = false
                 if let error {
                     self.finish(error: UDPFlowSessionError.flowReadFailed(
@@ -458,6 +461,11 @@ final class UDPFlowSession: @unchecked Sendable {
             resetIdleTimeout(for: record)
             return record
         } catch {
+            // configure published a connecting activity but no conversation owns it.
+            observerFactory(plan.activity.flowIdentifier)(AppRoutingRelaySnapshot(
+                state: .failed, uploadBytes: 0, downloadBytes: 0,
+                error: error.localizedDescription, localPort: nil
+            ))
             remove(record)
             throw error
         }
@@ -607,8 +615,8 @@ final class UDPFlowSession: @unchecked Sendable {
               let conversation = record.conversation,
               let payload = record.pendingPayloads.first ?? nil else { return }
         record.sendInFlight = true
-        conversation.send(payload) { [weak self] error in
-            guard let self, !self.finished,
+        conversation.send(payload) { [weak self, weak record] error in
+            guard let self, !self.finished, let record,
                   self.records[record.key] === record else { return }
             record.sendInFlight = false
             if let error {
@@ -868,7 +876,9 @@ final class UDPFlowSession: @unchecked Sendable {
             let since = emptySince ?? now
             emptySince = since
             let elapsed = now >= since ? now - since : 0
-            if elapsed >= linger {
+            if !opened {
+                if elapsed >= timeout { finish(error: UDPFlowSessionError.idleTimedOut) }
+            } else if elapsed >= linger {
                 finish(error: nil)
             }
         }

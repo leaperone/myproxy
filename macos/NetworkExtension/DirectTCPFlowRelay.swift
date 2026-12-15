@@ -195,9 +195,11 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
     }
 
     private func openFlow() {
+        resetIdleTimeout()
         AppProxyFlowCompatibility.open(flow) { [weak self] error in
             guard let self else { return }
             self.queue.async {
+                guard !self.finished else { return }
                 if let error {
                     self.finish(error: DirectTCPFlowRelayError.flowOpenFailed(
                         error.localizedDescription

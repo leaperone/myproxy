@@ -1284,6 +1284,7 @@ impl Supervisor {
         crate::tailscale::stop();
         // A surviving leftover keeps the pid file so the next attempt still finds it.
         if reclaimed.is_ok() {
+            crate::network_extension::prune_listener_ports(None);
             if let Ok(path) = paths::pid_path() {
                 let _ = fs::remove_file(path);
             }
@@ -1494,6 +1495,11 @@ impl Supervisor {
         match probe {
             Ok(health) => {
                 if health.ready {
+                    if let Some(request) = &runtime.extension_request {
+                        if extension.as_ref().is_some_and(|s| s.is_running_for(request.revision)) {
+                            crate::network_extension::prune_listener_ports(Some(request));
+                        }
+                    }
                     self.observe_egress(runtime.strategy.mixed_port, &health.proxy_now);
                 }
                 self.last_health()
