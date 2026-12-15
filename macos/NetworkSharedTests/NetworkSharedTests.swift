@@ -1697,6 +1697,22 @@ struct NetworkSharedTests {
             try expectEqual(ring.historyCount, 2, "history count incremented")
             let batch2 = ring.batch(after: batch1.nextCursor, limit: 10)
             try expectEqual(batch2.activities.map(\.flowIdentifier), [id2], "cursor sees history transition")
+
+            ring.update(flowIdentifier: id1) { $0.relayLocalPort = 31001 }
+            ring.update(flowIdentifier: id3) { $0.relayLocalPort = 31003 }
+            ring.update(flowIdentifier: id2) { $0.relayLocalPort = 0 }
+            try expectEqual(batch2.activities.first?.relayLocalPort, nil, "returned snapshot stays unchanged")
+            let first = ring.portBatch(after: batch2.nextCursor, limit: 1)
+            try expectEqual(first.entries.map(\.relayLocalPort), [31001], "history precedes newer live flow")
+            try expect(first.hasMore, "live port remains")
+            let last = ring.portBatch(after: first.nextCursor, limit: 1)
+            try expectEqual(last.entries.map(\.relayLocalPort), [31003], "resume at live port")
+            try expect(!last.hasMore, "zero port does not create another page")
+            try expectEqual(last.nextCursor, ring.latestSequence, "advance past trailing zero port")
+            let full = ring.batch(after: first.nextCursor, limit: 1)
+            try expectEqual(full.activities.map(\.flowIdentifier), [id3], "same order for full records")
+            try expect(full.hasMore, "full page includes flows without a usable port")
+            try expectEqual(ring.portBatch(after: .max, limit: 1).nextCursor, ring.latestSequence, "restart cursor")
         }
 
         run.test("loopback_udp_scatter_gather_header_payload_and_burst") {

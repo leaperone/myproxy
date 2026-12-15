@@ -1,3 +1,4 @@
+import os
 import Foundation
 
 /// A privacy-bounded description of the process that originated an App Routing flow.
@@ -295,7 +296,7 @@ public struct AppRoutingActivityPortBatch: Codable, Hashable, Sendable {
 public final class BoundedAppRoutingActivityRing: @unchecked Sendable {
     public let capacity: Int
 
-    private let lock = NSLock()
+    private let lock = OSAllocatedUnfairLock()
     private var active: [UUID: LinkedRecord] = [:]
     private var oldestActiveIdentifier: UUID?
     private var newestActiveIdentifier: UUID?
@@ -305,10 +306,17 @@ public final class BoundedAppRoutingActivityRing: @unchecked Sendable {
     private var nextSequence: UInt64 = 1
     private var droppedBefore: UInt64?
 
-    private struct LinkedRecord {
+    // Only accessed under lock. UUID links keep record lifetimes independent.
+    private final class LinkedRecord {
         var activity: AppRoutingActivity
         var previous: UUID?
         var next: UUID?
+
+        init(activity: AppRoutingActivity, previous: UUID?, next: UUID?) {
+            self.activity = activity
+            self.previous = previous
+            self.next = next
+        }
     }
 
     public init(capacity: Int) {
@@ -410,10 +418,9 @@ public final class BoundedAppRoutingActivityRing: @unchecked Sendable {
     ) -> AppRoutingActivity? {
         withLock {
             precondition(nextSequence < UInt64.max, "App Routing activity sequence exhausted")
-            if let index = active.index(forKey: flowIdentifier) {
+            if let record = active[flowIdentifier] {
                 let assignedSequence = nextSequence
                 nextSequence += 1
-                var record = active.values[index]
                 mutate(&record.activity)
                 record.activity.sequence = assignedSequence
                 let becameTerminal = !record.activity.isLiveManagedFlow
@@ -428,11 +435,8 @@ public final class BoundedAppRoutingActivityRing: @unchecked Sendable {
                     removeActive(flowIdentifier)
                     appendHistory(updatedCopy)
                     trimHistoryToCapacity()
-                } else {
-                    active.values[index] = record
-                    if newestActiveIdentifier != flowIdentifier {
-                        relinkActiveToNewest(flowIdentifier)
-                    }
+                } else if newestActiveIdentifier != flowIdentifier {
+                    relinkActiveToNewest(flowIdentifier)
                 }
                 return updatedCopy
             }
@@ -467,154 +471,84 @@ public final class BoundedAppRoutingActivityRing: @unchecked Sendable {
     /// Returns records whose most recent update is newer than `cursor`.
     /// Negative limits are treated as zero; limits above capacity are harmless.
     public func batch(after cursor: UInt64 = 0, limit: Int) -> AppRoutingActivityBatch {
-        let snapshot: (
-            candidates: [AppRoutingActivity]?,
-            boundedLimit: Int,
-            droppedBefore: UInt64?,
-            clampedCursor: UInt64
-        ) = withLock {
-            let boundedLimit = min(max(0, limit), capacity)
-            let latest = nextSequence - 1
-            guard cursor < latest else {
-                // Clamp empty-batch nextCursor to `latest` so callers detect a
-                // provider restart whose sequence restarted below their cursor.
-                return (nil, boundedLimit, droppedBefore, min(cursor, latest))
-            }
-            var candidates: [AppRoutingActivity] = []
-            var activeId = newestActiveIdentifier
-            while let currentId = activeId, let record = active[currentId] {
-                if record.activity.sequence <= cursor {
-                    break
-                }
-                candidates.append(record.activity)
-                activeId = record.previous
-            }
-            var historyId = newestHistoryIdentifier
-            while let currentId = historyId, let record = history[currentId] {
-                if record.activity.sequence <= cursor {
-                    break
-                }
-                candidates.append(record.activity)
-                historyId = record.previous
-            }
-            return (candidates, boundedLimit, droppedBefore, cursor)
-        }
-        guard var candidates = snapshot.candidates else {
-            return AppRoutingActivityBatch(
-                activities: [],
-                nextCursor: snapshot.clampedCursor,
-                droppedBeforeSequence: snapshot.droppedBefore,
-                hasMore: false
-            )
-        }
-        // Sorting can dominate this operation at the 2,000-record bound. Do it
-        // after copying the value snapshot so flow admission and counter upserts
-        // do not wait behind O(n log n) work on the ring's only lock.
-        candidates.sort { $0.sequence < $1.sequence }
-        let selected = Array(candidates.prefix(snapshot.boundedLimit))
+        let page = page(after: cursor, limit: limit) { $0.activity }
         return AppRoutingActivityBatch(
-            activities: selected,
-            nextCursor: selected.last?.sequence ?? cursor,
-            droppedBeforeSequence: snapshot.droppedBefore,
-            hasMore: candidates.count > selected.count
+            activities: page.rows,
+            nextCursor: page.rows.last?.sequence ?? min(cursor, page.latest),
+            droppedBeforeSequence: page.dropped,
+            hasMore: page.hasMore
         )
     }
 
-    /// Returns a compact relay-port → process batch ordered ascending by
-    /// sequence, merging the two already-ordered doubly-linked lists in O(k)
-    /// without allocating or serializing full `AppRoutingActivity` structs.
+    private struct PortSnapshot {
+        let sequence: UInt64
+        let port: UInt16
+        let source: AppRoutingActivitySource
+        let relayState: AppRoutingRelayState
+    }
+
+    /// The last page advances past trailing records with no usable relay port.
     public func portBatch(after cursor: UInt64 = 0, limit: Int) -> AppRoutingActivityPortBatch {
-        let snapshot: (
-            activeDesc: [AppRoutingActivityPortEntry],
-            historyDesc: [AppRoutingActivityPortEntry],
-            boundedLimit: Int,
-            droppedBefore: UInt64?,
-            clampedCursor: UInt64,
-            latest: UInt64
-        )? = withLock {
-            let boundedLimit = min(max(0, limit), capacity)
-            let latest = nextSequence - 1
-            guard cursor < latest else {
-                return nil
-            }
-            var activeDesc: [AppRoutingActivityPortEntry] = []
-            var activeId = newestActiveIdentifier
-            while let currentId = activeId, let record = active[currentId] {
-                if record.activity.sequence <= cursor {
-                    break
-                }
-                if let port = record.activity.relayLocalPort, port > 0 {
-                    activeDesc.append(Self.portEntry(from: record.activity, port: port))
-                }
-                activeId = record.previous
-            }
-            var historyDesc: [AppRoutingActivityPortEntry] = []
-            var historyId = newestHistoryIdentifier
-            while let currentId = historyId, let record = history[currentId] {
-                if record.activity.sequence <= cursor {
-                    break
-                }
-                if let port = record.activity.relayLocalPort, port > 0 {
-                    historyDesc.append(Self.portEntry(from: record.activity, port: port))
-                }
-                historyId = record.previous
-            }
-            return (activeDesc, historyDesc, boundedLimit, droppedBefore, cursor, latest)
-        }
-        guard let snapshot else {
-            let (dropped, latest) = withLock { (droppedBefore, nextSequence - 1) }
-            return AppRoutingActivityPortBatch(
-                entries: [],
-                nextCursor: min(cursor, latest),
-                droppedBeforeSequence: dropped,
-                hasMore: false
+        let page = page(after: cursor, limit: limit) { record -> PortSnapshot? in
+            guard let port = record.activity.relayLocalPort, port > 0 else { return nil }
+            return PortSnapshot(
+                sequence: record.activity.sequence,
+                port: port,
+                source: record.activity.source,
+                relayState: record.activity.relayState
             )
         }
-        // Both arrays are descending by sequence; merge from their tails to
-        // emit ascending entries in O(active + history) with zero sort.
-        let totalEntries = snapshot.activeDesc.count + snapshot.historyDesc.count
-        if totalEntries == 0 {
-            return AppRoutingActivityPortBatch(
-                entries: [],
-                nextCursor: snapshot.latest,
-                droppedBeforeSequence: snapshot.droppedBefore,
-                hasMore: false
-            )
-        }
-        let targetCount = min(snapshot.boundedLimit, totalEntries)
-        var selected: [AppRoutingActivityPortEntry] = []
-        selected.reserveCapacity(targetCount)
-        var ai = snapshot.activeDesc.count - 1
-        var hi = snapshot.historyDesc.count - 1
-        while selected.count < targetCount {
-            if ai >= 0 && hi >= 0 {
-                let a = snapshot.activeDesc[ai]
-                let h = snapshot.historyDesc[hi]
-                if a.sequence <= h.sequence {
-                    selected.append(a)
-                    ai -= 1
-                } else {
-                    selected.append(h)
-                    hi -= 1
-                }
-            } else if ai >= 0 {
-                selected.append(snapshot.activeDesc[ai])
-                ai -= 1
-            } else if hi >= 0 {
-                selected.append(snapshot.historyDesc[hi])
-                hi -= 1
-            } else {
-                break
-            }
-        }
-        let hasMore = totalEntries > selected.count
-        let nextCur = hasMore ? (selected.last?.sequence ?? snapshot.latest) : snapshot.latest
+        // Resolve process labels outside the lock shared with flow admission.
         return AppRoutingActivityPortBatch(
-            entries: selected,
-            nextCursor: nextCur,
-            droppedBeforeSequence: snapshot.droppedBefore,
-            hasMore: hasMore
+            entries: page.rows.map(Self.portEntry),
+            nextCursor: page.hasMore ? (page.rows.last?.sequence ?? page.latest) : page.latest,
+            droppedBeforeSequence: page.dropped,
+            hasMore: page.hasMore
         )
+    }
+
+    private func page<Row>(
+        after cursor: UInt64, limit: Int, project: (LinkedRecord) -> Row?
+    ) -> (rows: [Row], latest: UInt64, dropped: UInt64?, hasMore: Bool) {
+        withLock {
+            let latest = nextSequence - 1
+            guard cursor < latest else { return ([], latest, droppedBefore, false) }
+
+            // Initial reads start at the head. Seek from the tail for incremental polls.
+            func first(_ records: [UUID: LinkedRecord], oldest: UUID?, newest: UUID?) -> LinkedRecord? {
+                if let oldest, let head = records[oldest], head.activity.sequence > cursor { return head }
+                var result: LinkedRecord?
+                var id = newest
+                while let current = id, let record = records[current], record.activity.sequence > cursor {
+                    result = record
+                    id = record.previous
+                }
+                return result
+            }
+
+            var live = first(active, oldest: oldestActiveIdentifier, newest: newestActiveIdentifier)
+            var past = first(history, oldest: oldestHistoryIdentifier, newest: newestHistoryIdentifier)
+            let bound = min(max(0, limit), capacity)
+            var rows: [Row] = []
+            rows.reserveCapacity(min(bound, active.count + history.count, Int(clamping: latest - cursor)))
+            // Merge in sequence order until one extra matching row proves there is another page.
+            while true {
+                let row: Row?
+                if let record = live, record.activity.sequence < (past?.activity.sequence ?? .max) {
+                    row = project(record)
+                    live = record.next.flatMap { active[$0] }
+                } else if let record = past {
+                    row = project(record)
+                    past = record.next.flatMap { history[$0] }
+                } else {
+                    break
+                }
+                guard let row else { continue }
+                if rows.count == bound { return (rows, latest, droppedBefore, true) }
+                rows.append(row)
+            }
+            return (rows, latest, droppedBefore, false)
+        }
     }
 
     /// Trims terminal history down to `maximumEntries` and optionally compacts
@@ -650,10 +584,7 @@ public final class BoundedAppRoutingActivityRing: @unchecked Sendable {
         }
     }
 
-    private static func portEntry(
-        from activity: AppRoutingActivity,
-        port: UInt16
-    ) -> AppRoutingActivityPortEntry {
+    private static func portEntry(_ activity: PortSnapshot) -> AppRoutingActivityPortEntry {
         let source = activity.source
         let execName: String
         if let path = source.executablePath, !path.isEmpty {
@@ -683,7 +614,7 @@ public final class BoundedAppRoutingActivityRing: @unchecked Sendable {
         }
         return AppRoutingActivityPortEntry(
             sequence: activity.sequence,
-            relayLocalPort: port,
+            relayLocalPort: activity.port,
             process: process,
             matcher: matcher,
             relayState: activity.relayState
