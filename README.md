@@ -221,9 +221,11 @@ application support directory.
 - With System Extension on, public lookups (including public names asked of the
   router) are answered by Mihomo's fake-ip DNS, so apps see `198.18.x` addresses
   and Mihomo applies domain rules when they connect. Apps that an app rule sends
-  DIRECT get real addresses. If Mihomo's DNS stops answering, lookups fall back
-  to a real resolver within about ten seconds and return to fake-ip when it
-  recovers. LAN names such as `.lan`, `.local`, and single-label
+  DIRECT get real addresses. The provider probes Mihomo's DNS every 10 seconds
+  during recent DNS flow activity and every 20 seconds when idle. A probe
+  times out after 2 seconds. While unhealthy, it retries after 3 seconds.
+  Public queries use a real resolver while the backend is unavailable and
+  return to fake-ip after recovery. LAN names such as `.lan`, `.local`, and single-label
   hosts still go to the LAN resolver. When a lookup goes direct and macOS
   reports the queried name instead of a resolver address, the provider uses the
   strategy's `dns.nameserver` list. DNS readiness reported in the app proves the
