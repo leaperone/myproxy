@@ -618,9 +618,12 @@ final class DNSProxyProvider: NEDNSProxyProvider, @unchecked Sendable {
         )
         let initialPlan = dnsPlan(
             destination: initialDestination,
-            route: initialRoute,
-            parentIdentifier: parentIdentifier,
-            resolvers: runtimeState.upstreamResolvers
+            isTrustedMyproxyComponent: sourceIsTrusted,
+            directDestination: initialRoute.target(
+                for: initialDestination,
+                resolvers: runtimeState.upstreamResolvers
+            ),
+            parentIdentifier: parentIdentifier
         )
         let reporter = runtimeState.reporter
         let started = udpSessions.start(
@@ -637,25 +640,36 @@ final class DNSProxyProvider: NEDNSProxyProvider, @unchecked Sendable {
                 else { return scope }
                 return .native
             },
-            planner: { [weak self] destination, queryScope in
-                guard let self else {
-                    return initialPlan
-                }
-                let currentState = self.runtimeDataPlaneSnapshot()
-                guard currentState.proxy != nil else { return initialPlan }
-                return self.dnsPlan(
-                    destination: destination,
-                    route: DNSRelayRoutingPolicy.route(
+            conversationKey: { [weak self] destination, queryScope in
+                guard let currentState = self?.runtimeDataPlaneSnapshot(),
+                      currentState.proxy != nil else {
+                    return UDPConversationKey(
                         destination: destination,
-                        isTrustedMyproxyComponent: sourceIsTrusted,
+                        revision: initialPlan.activity.configurationRevision,
                         queryScope: queryScope,
-                        mihomoAvailable: currentState.mihomoAvailable
-                    ),
-                    parentIdentifier: parentIdentifier,
+                        effectiveUpstream: initialPlan.directDestination
+                    )
+                }
+                return DNSRelayRoutingPolicy.conversationKey(
+                    destination: destination,
+                    revision: initialPlan.activity.configurationRevision,
+                    isTrustedMyproxyComponent: sourceIsTrusted,
+                    queryScope: queryScope,
+                    mihomoAvailable: currentState.mihomoAvailable,
                     resolvers: currentState.upstreamResolvers
                 )
             },
-            revisionProvider: { initialPlan.activity.configurationRevision },
+            planner: { [weak self] key in
+                guard let self else {
+                    return initialPlan
+                }
+                return self.dnsPlan(
+                    destination: key.destination,
+                    isTrustedMyproxyComponent: sourceIsTrusted,
+                    directDestination: key.effectiveUpstream ?? key.destination,
+                    parentIdentifier: parentIdentifier
+                )
+            },
             activitySink: { activity in
                 reporter?.beginFlow(
                     activity.flowIdentifier,
@@ -680,13 +694,13 @@ final class DNSProxyProvider: NEDNSProxyProvider, @unchecked Sendable {
 
     private func dnsPlan(
         destination: SOCKS5Endpoint,
-        route: DNSRelayRoute,
-        parentIdentifier: UUID,
-        resolvers: [SOCKS5Endpoint]
+        isTrustedMyproxyComponent: Bool,
+        directDestination: SOCKS5Endpoint,
+        parentIdentifier: UUID
     ) -> UDPFlowInterceptionPlan {
         let decision = FlowTrafficDecision(
             disposition: .direct,
-            reason: route == .directTrustedComponent
+            reason: isTrustedMyproxyComponent
                 ? .rule(.builtInBypass(.trustedmyproxyComponent))
                 : .rule(.defaultDirect)
         )
@@ -721,7 +735,7 @@ final class DNSProxyProvider: NEDNSProxyProvider, @unchecked Sendable {
             decision: decision,
             initialDestination: destination,
             mihomoDestination: nil,
-            directDestination: route.target(for: destination, resolvers: resolvers),
+            directDestination: directDestination,
             proxy: nil,
             unavailableFallback: .direct,
             activity: activity,

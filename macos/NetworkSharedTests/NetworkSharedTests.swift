@@ -980,6 +980,84 @@ struct NetworkSharedTests {
             )
         }
 
+        run.test("dns_conversation_key_health_transitions_and_initial_plan_reuse") {
+            let router = SOCKS5Endpoint(address: SOCKS5Address(ipAddress: try IPAddress("192.168.0.1")), port: 53)
+            let google = SOCKS5Endpoint(address: SOCKS5Address(ipAddress: try IPAddress("8.8.8.8")), port: 53)
+            let cloudflare = SOCKS5Endpoint(address: SOCKS5Address(ipAddress: try IPAddress("1.1.1.1")), port: 53)
+            let quad9 = SOCKS5Endpoint(address: SOCKS5Address(ipAddress: try IPAddress("9.9.9.9")), port: 53)
+            let mihomo = SOCKS5Endpoint(address: SOCKS5Address(ipAddress: try IPAddress("127.0.0.1")), port: 1053)
+            let named = SOCKS5Endpoint(address: try SOCKS5Address(domain: "dns.example"), port: 53)
+
+            func dnsKey(
+                _ destination: SOCKS5Endpoint,
+                revision: UInt64 = 7,
+                trusted: Bool = false,
+                scope: DNSQueryScope?,
+                healthy: Bool,
+                resolvers: [SOCKS5Endpoint] = [cloudflare]
+            ) -> UDPConversationKey {
+                DNSRelayRoutingPolicy.conversationKey(
+                    destination: destination,
+                    revision: revision,
+                    isTrustedMyproxyComponent: trusted,
+                    queryScope: scope,
+                    mihomoAvailable: healthy,
+                    resolvers: resolvers
+                )
+            }
+
+            // Failure splits by effective upstream while preserving original endpoint. Recovery reuses it.
+            let healthyRouter = dnsKey(router, scope: .remote, healthy: true)
+            let failedRouter = dnsKey(router, scope: .remote, healthy: false)
+            try expectEqual(healthyRouter.destination, router, "healthy endpoint preserved")
+            try expectEqual(failedRouter.destination, router, "fallback endpoint preserved")
+            try expectEqual(healthyRouter.effectiveUpstream, mihomo, "healthy targets mihomo")
+            try expectEqual(failedRouter.effectiveUpstream, router, "unhealthy targets router")
+            try expect(healthyRouter != failedRouter, "health failure splits key")
+            try expectEqual(dnsKey(router, scope: .remote, healthy: true), healthyRouter, "recovery reuses key")
+
+            let toggled = Set((0..<20).map { dnsKey(google, scope: .remote, healthy: $0.isMultiple(of: 2)) })
+            try expectEqual(toggled.count, 2, "toggles stay bounded to two upstream keys")
+
+            // Named endpoints keep the domain destination and react to resolver updates.
+            let failedCF = dnsKey(named, scope: .remote, healthy: false, resolvers: [cloudflare])
+            let failedQ9 = dnsKey(named, scope: .remote, healthy: false, resolvers: [quad9])
+            try expectEqual(failedCF.destination, named, "named destination preserved")
+            try expectEqual(failedCF.effectiveUpstream, cloudflare, "named fallback uses configured resolver")
+            try expect(failedCF != failedQ9, "resolver update changes key")
+
+            // Native, LAN, trusted, and unparsed-LAN queries stay stable across health toggles.
+            for (label, dest, trusted, scope) in [
+                ("native", router, false, DNSQueryScope?.some(.native)),
+                ("local", router, false, DNSQueryScope?.some(.local)),
+                ("trusted", google, true, DNSQueryScope?.some(.remote)),
+                ("unparsed-lan", router, false, nil),
+            ] {
+                try expectEqual(
+                    dnsKey(dest, trusted: trusted, scope: scope, healthy: true),
+                    dnsKey(dest, trusted: trusted, scope: scope, healthy: false),
+                    "\(label) key stays stable across health toggle"
+                )
+            }
+
+            // Obsolete-upstream eviction matches only same destination/revision/scope with different upstream.
+            try expect(healthyRouter.isObsoleteUpstream(for: failedRouter), "different upstream is obsolete")
+            try expect(!healthyRouter.isObsoleteUpstream(for: healthyRouter), "same upstream is not obsolete")
+            try expect(!healthyRouter.isObsoleteUpstream(for: dnsKey(google, scope: .remote, healthy: false)), "other destination")
+            try expect(!healthyRouter.isObsoleteUpstream(for: dnsKey(router, scope: .native, healthy: false)), "other scope")
+            try expect(!healthyRouter.isObsoleteUpstream(for: dnsKey(router, revision: 8, scope: .remote, healthy: false)), "other revision")
+
+            // Initial nil-scope plan reuse respects effectiveUpstream while keeping transparent UDP unchanged.
+            try expect(UDPConversationKey(destination: google, revision: 3).canReuseInitialPlan(directDestination: nil), "transparent")
+            let healthyNil = dnsKey(google, scope: nil, healthy: true)
+            let failedNil = dnsKey(google, scope: nil, healthy: false)
+            try expect(healthyNil.canReuseInitialPlan(directDestination: mihomo), "healthy nil matches mihomo")
+            try expect(!failedNil.canReuseInitialPlan(directDestination: mihomo), "failed nil rejects stale mihomo")
+            try expect(failedNil.canReuseInitialPlan(directDestination: google), "failed nil matches fallback")
+            try expect(!healthyNil.canReuseInitialPlan(directDestination: google), "recovered nil rejects stale fallback")
+            try expect(!dnsKey(google, scope: .remote, healthy: true).canReuseInitialPlan(directDestination: mihomo), "non-nil scope")
+        }
+
         run.test("network_relay_limits_leave_capacity_above_previous_guard") {
             try expect(
                 NetworkRelayLimits.defaultMaximumActiveRelays >= 4_096,

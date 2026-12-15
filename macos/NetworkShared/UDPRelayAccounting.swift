@@ -102,3 +102,36 @@ public struct UDPRelayFailoverState: Equatable, Sendable {
             && !applicationPayloadForwarded
     }
 }
+
+/// Keep the original endpoint for app replies. A DNS flow can use a different
+/// upstream after failover and reuse its original socket on recovery.
+public struct UDPConversationKey: Hashable, Sendable {
+    public let destination: SOCKS5Endpoint
+    public let revision: UInt64
+    public let queryScope: DNSQueryScope?
+    public let effectiveUpstream: SOCKS5Endpoint?
+
+    public init(
+        destination: SOCKS5Endpoint,
+        revision: UInt64,
+        queryScope: DNSQueryScope? = nil,
+        effectiveUpstream: SOCKS5Endpoint? = nil
+    ) {
+        self.destination = destination
+        self.revision = revision
+        self.queryScope = queryScope
+        self.effectiveUpstream = effectiveUpstream
+    }
+
+    public func canReuseInitialPlan(directDestination: SOCKS5Endpoint?) -> Bool {
+        queryScope == nil
+            && (effectiveUpstream == nil || effectiveUpstream == directDestination)
+    }
+
+    public func isObsoleteUpstream(for replacement: UDPConversationKey) -> Bool {
+        destination == replacement.destination
+            && revision == replacement.revision
+            && queryScope == replacement.queryScope
+            && effectiveUpstream != replacement.effectiveUpstream
+    }
+}

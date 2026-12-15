@@ -244,15 +244,19 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
             id: parentFlowIdentifier,
             flow: flow,
             initialPlan: plan,
-            planner: { destination, _ in
-                coordinator.planUDPDatagram(
-                    flow,
+            conversationKey: { destination, queryScope in
+                UDPConversationKey(
                     destination: destination,
-                    parentFlowIdentifier: parentFlowIdentifier
+                    revision: coordinator.currentRevision(),
+                    queryScope: queryScope
                 )
             },
-            revisionProvider: {
-                coordinator.currentRevision()
+            planner: { key in
+                coordinator.planUDPDatagram(
+                    flow,
+                    destination: key.destination,
+                    parentFlowIdentifier: parentFlowIdentifier
+                )
             },
             activitySink: { activity in
                 activities.upsert(Self.annotatedActivity(activity))
