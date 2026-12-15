@@ -27,6 +27,8 @@ swiftc \
   -module-name MyproxyNetworkSharedTests \
   -D MYPROXY_SHARED_TESTS \
   -framework Foundation -framework Security -lbsm \
+  macos/NetworkHost/ControlModels.swift \
+  macos/NetworkHost/OnceReply.swift \
   macos/NetworkExtension/ProcessIdentityResolver.swift \
   macos/NetworkExtension/TCPHandshakeDeadlines.swift \
   "${shared_sources[@]}" \
