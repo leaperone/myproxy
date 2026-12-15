@@ -12,11 +12,14 @@ enum OnceReplyTimeout {
 final class OnceReply<Success: Sendable>: @unchecked Sendable {
     private let lock = NSLock()
     private var continuation: CheckedContinuation<Success, Error>?
-    private var result: Result<Success, Error>?
+    private var finished = false
+    // Only a callback that beats attach needs to store a result.
+    private var earlyResult: Result<Success, Error>?
 
     func attach(_ continuation: CheckedContinuation<Success, Error>) {
         lock.lock()
-        if let result {
+        if let result = earlyResult {
+            earlyResult = nil
             lock.unlock()
             continuation.resume(with: result)
         } else {
@@ -27,13 +30,14 @@ final class OnceReply<Success: Sendable>: @unchecked Sendable {
 
     func finish(_ result: Result<Success, Error>) {
         lock.lock()
-        guard self.result == nil else {
+        guard !finished else {
             lock.unlock()
             return
         }
-        self.result = result
+        finished = true
         let continuation = self.continuation
         self.continuation = nil
+        if continuation == nil { earlyResult = result }
         lock.unlock()
         continuation?.resume(with: result)
     }

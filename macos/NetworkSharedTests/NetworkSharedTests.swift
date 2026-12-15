@@ -120,6 +120,30 @@ struct NetworkSharedTests {
     static func main() {
         var run = TestRun()
         testProcessIdentityCache(&run)
+        run.test("host reply releases delivered results while late callbacks still hold it") {
+            final class Payload: Sendable {}
+            for finishFirst in [false, true] {
+                let reply = OnceReply<Payload>()
+                let released = DispatchSemaphore(value: 0)
+                Task.detached {
+                    if finishFirst { reply.finish(.success(Payload())) }
+                    var value: Payload? = try? await withCheckedThrowingContinuation { continuation in
+                        reply.attach(continuation)
+                        if !finishFirst { reply.finish(.success(Payload())) }
+                        reply.finish(.failure(CancellationError()))
+                    }
+                    guard value != nil else { return }
+                    weak var probe: Payload?
+                    probe = value
+                    value = nil
+                    if probe == nil { released.signal() }
+                }
+                try withExtendedLifetime(reply) {
+                    try expect(released.wait(timeout: .now() + 5) == .success, "release after delivery")
+                }
+            }
+        }
+
         run.test("provider status request retains its versioned wire shape") {
             let data = try JSONEncoder().encode(ProviderControlRequest(command: .dnsStatus))
             let json = try JSONSerialization.jsonObject(with: data) as? NSDictionary
