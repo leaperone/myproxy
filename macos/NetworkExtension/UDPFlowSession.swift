@@ -124,8 +124,7 @@ final class UDPFlowSession: @unchecked Sendable {
     private let activitySink: @Sendable (AppRoutingActivity) -> Void
     private let observerFactory:
         @Sendable (UUID) -> @Sendable (AppRoutingRelaySnapshot) -> Void
-    private let acquireConversationAdmission: @Sendable () -> Bool
-    private let releaseConversationAdmission: @Sendable () -> Void
+    private weak var registry: UDPFlowSessionRegistry?
     private let completion: @Sendable (UUID) -> Void
 
     private var records: [UDPConversationKey: ConversationRecord] = [:]
@@ -157,8 +156,7 @@ final class UDPFlowSession: @unchecked Sendable {
         activitySink: @escaping @Sendable (AppRoutingActivity) -> Void,
         observerFactory:
             @escaping @Sendable (UUID) -> @Sendable (AppRoutingRelaySnapshot) -> Void,
-        acquireConversationAdmission: @escaping @Sendable () -> Bool,
-        releaseConversationAdmission: @escaping @Sendable () -> Void,
+        registry: UDPFlowSessionRegistry,
         completion: @escaping @Sendable (UUID) -> Void
     ) {
         self.id = id
@@ -171,8 +169,7 @@ final class UDPFlowSession: @unchecked Sendable {
         self.planner = planner
         self.activitySink = activitySink
         self.observerFactory = observerFactory
-        self.acquireConversationAdmission = acquireConversationAdmission
-        self.releaseConversationAdmission = releaseConversationAdmission
+        self.registry = registry
         self.completion = completion
         stripeLease = LoopbackRelayQueuePool.shared.acquireLeastLoadedStripe()
         RelayDynamicScheduler.shared.udpSessionStarted()
@@ -423,25 +420,26 @@ final class UDPFlowSession: @unchecked Sendable {
             existing.superseded = false
             return existing
         }
-        // macOS can address each DNS query by name on the same UDP flow.
-        if profile == .dns, records.count == Limits.maximumConversations,
-           let oldest = records.values.lazy.filter(isSettledForReplacement)
-               .min(by: { $0.lastActivity < $1.lastActivity }) {
+        // Either limit can prevent a new DNS name from getting a socket.
+        // Transfer a settled slot within this flow without raising either limit.
+        let flowFull = records.count >= Limits.maximumConversations
+        if !transferredAdmission, flowFull || registry?.acquireConversation() != true {
+            guard profile == .dns,
+                  let oldest = records.values.lazy.filter(isSettledForReplacement)
+                      .min(by: { $0.lastActivity < $1.lastActivity }) else {
+                if flowFull {
+                    throw UDPFlowSessionError.tooManyConversations(
+                        limit: Limits.maximumConversations
+                    )
+                }
+                let limit = UDPFlowSessionRegistry.maximumActiveConversations
+                registry?.conversationCapacityRejections.record { rejected in
+                    "conversation_capacity_rejected active=\(limit) limit=\(limit) rejected=\(rejected)"
+                }
+                throw UDPFlowSessionError.globalConversationLimit(limit: limit)
+            }
             oldest.admissionHeld = false
-            transferredAdmission = true
             remove(oldest, reportTerminal: true)
-        }
-        if !transferredAdmission {
-            guard records.count < Limits.maximumConversations else {
-                throw UDPFlowSessionError.tooManyConversations(
-                    limit: Limits.maximumConversations
-                )
-            }
-            guard acquireConversationAdmission() else {
-                throw UDPFlowSessionError.globalConversationLimit(
-                    limit: UDPFlowSessionRegistry.maximumActiveConversations
-                )
-            }
         }
 
         let plan: UDPFlowInterceptionPlan
@@ -758,7 +756,8 @@ final class UDPFlowSession: @unchecked Sendable {
                                 record.dnsTransactions.recordDeliveredResponse(
                                     response.datagram.payload
                                 )
-                                if record.superseded, self.isSettledForReplacement(record) {
+                                if record.superseded || self.registry?.needsDNSHeadroom == true,
+                                   self.isSettledForReplacement(record) {
                                     self.remove(record, reportTerminal: true)
                                     continue
                                 }
@@ -816,7 +815,7 @@ final class UDPFlowSession: @unchecked Sendable {
         record.rejection = reason
         if record.admissionHeld {
             record.admissionHeld = false
-            releaseConversationAdmission()
+            registry?.releaseConversation()
         }
     }
 
@@ -964,7 +963,7 @@ final class UDPFlowSession: @unchecked Sendable {
         }
         if record.admissionHeld {
             record.admissionHeld = false
-            releaseConversationAdmission()
+            registry?.releaseConversation()
         }
         readFromFlowIfPossible()
     }
@@ -985,7 +984,7 @@ final class UDPFlowSession: @unchecked Sendable {
             record.conversation?.stop(error: error, reportTerminal: true)
             if record.admissionHeld {
                 record.admissionHeld = false
-                releaseConversationAdmission()
+                registry?.releaseConversation()
             }
         }
         records.removeAll(keepingCapacity: false)
@@ -1766,7 +1765,7 @@ final class UDPFlowSessionRegistry: @unchecked Sendable {
     private var sessions: [UUID: UDPFlowSession] = [:]
     private var activeConversations = 0
     private let sessionCapacityRejections = AppLog.RelayCounter(.warn, "NetworkExtension.UDPSession")
-    private let conversationCapacityRejections = AppLog.RelayCounter(.warn, "NetworkExtension.UDPSession")
+    fileprivate let conversationCapacityRejections = AppLog.RelayCounter(.warn, "NetworkExtension.UDPSession")
 
     @discardableResult
     func start(
@@ -1804,12 +1803,7 @@ final class UDPFlowSessionRegistry: @unchecked Sendable {
             planner: planner,
             activitySink: activitySink,
             observerFactory: observerFactory,
-            acquireConversationAdmission: { [weak self] in
-                self?.acquireConversation() ?? false
-            },
-            releaseConversationAdmission: { [weak self] in
-                self?.releaseConversation()
-            },
+            registry: self,
             completion: { [weak self] identifier in
                 self?.remove(identifier, generation: expectedGeneration)
             }
@@ -1829,15 +1823,19 @@ final class UDPFlowSessionRegistry: @unchecked Sendable {
         current.forEach { $0.cancel() }
     }
 
-    private func acquireConversation() -> Bool {
+    fileprivate var needsDNSHeadroom: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return NetworkRelayLimits.shouldRetireSettledDNSConversation(
+            activeConversations: activeConversations,
+            activeSessions: sessions.count
+        )
+    }
+
+    fileprivate func acquireConversation() -> Bool {
         lock.lock()
         guard activeConversations < Self.maximumActiveConversations else {
-            let active = activeConversations
             lock.unlock()
-            let limit = Self.maximumActiveConversations
-            conversationCapacityRejections.record { rejected in
-                "conversation_capacity_rejected active=\(active) limit=\(limit) rejected=\(rejected)"
-            }
             return false
         }
         activeConversations += 1
@@ -1845,7 +1843,7 @@ final class UDPFlowSessionRegistry: @unchecked Sendable {
         return true
     }
 
-    private func releaseConversation() {
+    fileprivate func releaseConversation() {
         lock.lock()
         activeConversations = max(0, activeConversations - 1)
         lock.unlock()
