@@ -124,6 +124,7 @@ final class UDPFlowSession: @unchecked Sendable {
     private let activitySink: @Sendable (AppRoutingActivity) -> Void
     private let observerFactory:
         @Sendable (UUID) -> @Sendable (AppRoutingRelaySnapshot) -> Void
+    private let conversationCapacityRejections: AppLog.RelayCounter
     private let acquireConversationAdmission: @Sendable () -> Bool
     private let releaseConversationAdmission: @Sendable () -> Void
     private let completion: @Sendable (UUID) -> Void
@@ -157,6 +158,7 @@ final class UDPFlowSession: @unchecked Sendable {
         activitySink: @escaping @Sendable (AppRoutingActivity) -> Void,
         observerFactory:
             @escaping @Sendable (UUID) -> @Sendable (AppRoutingRelaySnapshot) -> Void,
+        conversationCapacityRejections: AppLog.RelayCounter,
         acquireConversationAdmission: @escaping @Sendable () -> Bool,
         releaseConversationAdmission: @escaping @Sendable () -> Void,
         completion: @escaping @Sendable (UUID) -> Void
@@ -171,6 +173,7 @@ final class UDPFlowSession: @unchecked Sendable {
         self.planner = planner
         self.activitySink = activitySink
         self.observerFactory = observerFactory
+        self.conversationCapacityRejections = conversationCapacityRejections
         self.acquireConversationAdmission = acquireConversationAdmission
         self.releaseConversationAdmission = releaseConversationAdmission
         self.completion = completion
@@ -423,25 +426,26 @@ final class UDPFlowSession: @unchecked Sendable {
             existing.superseded = false
             return existing
         }
-        // macOS can address each DNS query by name on the same UDP flow.
-        if profile == .dns, records.count == Limits.maximumConversations,
-           let oldest = records.values.lazy.filter(isSettledForReplacement)
-               .min(by: { $0.lastActivity < $1.lastActivity }) {
+        // Either limit can prevent a new DNS name from getting a socket.
+        // Transfer a settled slot within this flow without raising either limit.
+        let flowFull = records.count >= Limits.maximumConversations
+        if !transferredAdmission, flowFull || !acquireConversationAdmission() {
+            guard profile == .dns,
+                  let oldest = records.values.lazy.filter(isSettledForReplacement)
+                      .min(by: { $0.lastActivity < $1.lastActivity }) else {
+                if flowFull {
+                    throw UDPFlowSessionError.tooManyConversations(
+                        limit: Limits.maximumConversations
+                    )
+                }
+                let limit = UDPFlowSessionRegistry.maximumActiveConversations
+                conversationCapacityRejections.record { rejected in
+                    "conversation_capacity_rejected active=\(limit) limit=\(limit) rejected=\(rejected)"
+                }
+                throw UDPFlowSessionError.globalConversationLimit(limit: limit)
+            }
             oldest.admissionHeld = false
-            transferredAdmission = true
             remove(oldest, reportTerminal: true)
-        }
-        if !transferredAdmission {
-            guard records.count < Limits.maximumConversations else {
-                throw UDPFlowSessionError.tooManyConversations(
-                    limit: Limits.maximumConversations
-                )
-            }
-            guard acquireConversationAdmission() else {
-                throw UDPFlowSessionError.globalConversationLimit(
-                    limit: UDPFlowSessionRegistry.maximumActiveConversations
-                )
-            }
         }
 
         let plan: UDPFlowInterceptionPlan
@@ -1804,6 +1808,7 @@ final class UDPFlowSessionRegistry: @unchecked Sendable {
             planner: planner,
             activitySink: activitySink,
             observerFactory: observerFactory,
+            conversationCapacityRejections: conversationCapacityRejections,
             acquireConversationAdmission: { [weak self] in
                 self?.acquireConversation() ?? false
             },
@@ -1832,12 +1837,7 @@ final class UDPFlowSessionRegistry: @unchecked Sendable {
     private func acquireConversation() -> Bool {
         lock.lock()
         guard activeConversations < Self.maximumActiveConversations else {
-            let active = activeConversations
             lock.unlock()
-            let limit = Self.maximumActiveConversations
-            conversationCapacityRejections.record { rejected in
-                "conversation_capacity_rejected active=\(active) limit=\(limit) rejected=\(rejected)"
-            }
             return false
         }
         activeConversations += 1
