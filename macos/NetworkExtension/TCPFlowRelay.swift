@@ -578,7 +578,7 @@ final class TCPFlowRelayRegistry: @unchecked Sendable {
         lock.lock()
         guard generation == relayGeneration else {
             lock.unlock()
-            rejectBeforeStart(
+            Self.rejectBeforeStart(
                 flow,
                 error: .cancelled,
                 activityObserver: activityObserver
@@ -592,7 +592,7 @@ final class TCPFlowRelayRegistry: @unchecked Sendable {
             capacityRejections.record { rejected in
                 "capacity_rejected active=\(active) limit=\(limit) rejected=\(rejected)"
             }
-            rejectBeforeStart(
+            Self.rejectBeforeStart(
                 flow,
                 error: .capacityExceeded,
                 activityObserver: activityObserver
@@ -606,7 +606,14 @@ final class TCPFlowRelayRegistry: @unchecked Sendable {
             unavailableFallback: unavailableFallback,
             activityObserver: activityObserver
         ) { [weak self] identifier, exit in
-            self?.finishMihomo(
+            guard let self else {
+                // Only a fallback leaves the flow open for another relay.
+                if case .directFallback = exit {
+                    Self.rejectBeforeStart(flow, error: .cancelled, activityObserver: activityObserver)
+                }
+                return
+            }
+            finishMihomo(
                 identifier,
                 exit: exit,
                 generation: relayGeneration,
@@ -639,6 +646,10 @@ final class TCPFlowRelayRegistry: @unchecked Sendable {
             activityObserver: activityObserver,
             expectedGeneration: currentGeneration()
         )
+    }
+
+    deinit {
+        cancelAll()
     }
 
     func cancelAll() {
@@ -695,7 +706,7 @@ final class TCPFlowRelayRegistry: @unchecked Sendable {
         lock.lock()
         guard generation == expectedGeneration else {
             lock.unlock()
-            rejectBeforeStart(
+            Self.rejectBeforeStart(
                 flow,
                 error: .cancelled,
                 activityObserver: activityObserver
@@ -705,7 +716,7 @@ final class TCPFlowRelayRegistry: @unchecked Sendable {
         if let identifier {
             guard mihomoRelays.removeValue(forKey: identifier) != nil else {
                 lock.unlock()
-                rejectBeforeStart(
+                Self.rejectBeforeStart(
                     flow,
                     error: .cancelled,
                     activityObserver: activityObserver
@@ -720,7 +731,7 @@ final class TCPFlowRelayRegistry: @unchecked Sendable {
                 capacityRejections.record { rejected in
                     "capacity_rejected active=\(active) limit=\(limit) rejected=\(rejected)"
                 }
-                rejectBeforeStart(
+                Self.rejectBeforeStart(
                     flow,
                     error: .capacityExceeded,
                     activityObserver: activityObserver
@@ -756,7 +767,7 @@ final class TCPFlowRelayRegistry: @unchecked Sendable {
         return generation
     }
 
-    private func rejectBeforeStart(
+    private static func rejectBeforeStart(
         _ flow: NEAppProxyTCPFlow,
         error: TCPFlowRelayError,
         activityObserver: @escaping @Sendable (AppRoutingRelaySnapshot) -> Void
