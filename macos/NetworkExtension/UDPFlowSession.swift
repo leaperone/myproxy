@@ -1818,6 +1818,10 @@ final class UDPFlowSessionRegistry: @unchecked Sendable {
         return true
     }
 
+    deinit {
+        cancelAll()
+    }
+
     func cancelAll() {
         lock.lock()
         generation = UUID()
