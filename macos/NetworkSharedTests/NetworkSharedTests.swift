@@ -1900,6 +1900,8 @@ struct NetworkSharedTests {
             let expected = header + payload
 
             final class BurstBox: @unchecked Sendable {
+                var hadWriteSourceAtStart = false
+                var monitoredBlockedSends = 0
                 var received = 0
                 var error: Error?
             }
@@ -1911,7 +1913,11 @@ struct NetworkSharedTests {
                     done.signal()
                     return
                 }
+                // Force two separate waits for writability after the first successful send.
+                let block = remaining == 7 || remaining == 5
+                socket.blockNextSend = block
                 socket.send(header: header, payload: payload) { err in
+                    if block && socket.hasWriteSource { box.monitoredBlockedSends += 1 }
                     if let err {
                         box.error = err
                         socket.cancel()
@@ -1935,6 +1941,7 @@ struct NetworkSharedTests {
             queue.async {
                 do {
                     _ = try socket.start()
+                    box.hadWriteSourceAtStart = socket.hasWriteSource
                     sendNext(8)
                 } catch {
                     box.error = error
@@ -1944,6 +1951,8 @@ struct NetworkSharedTests {
             try expect(done.wait(timeout: .now() + 2) == .success, "scatter-gather burst finished")
             try expect(box.error == nil, "no scatter-gather error: \(String(describing: box.error))")
             try expectEqual(box.received, 8, "all 8 scatter-gather datagrams echoed intact")
+            try expect(!box.hadWriteSourceAtStart, "UDP starts without a write source")
+            try expectEqual(box.monitoredBlockedSends, 2, "both blocked writes resume with monitoring")
         }
 
         run.test("socks5_decoder_take_remaining_data_releases_retained_payload") {
