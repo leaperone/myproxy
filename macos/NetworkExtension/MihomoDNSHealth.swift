@@ -1,5 +1,7 @@
 import Foundation
+#if !MYPROXY_SHARED_TESTS
 import MyproxyNetworkShared
+#endif
 import OSLog
 
 private let dnsHealthLogger = Logger(
@@ -21,8 +23,8 @@ final class MihomoDNSHealth: @unchecked Sendable {
     private static let timeout: DispatchTimeInterval = .seconds(2)
     private static let idleFlowThresholdNanoseconds: UInt64 = 30_000_000_000
     /// `localhost A`, which Mihomo answers from hosts without an upstream.
-    private static let query = Data(
-        [0x6D, 0x79, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09]
+    private static let queryTemplate = Data(
+        [0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09]
             + Array("localhost".utf8)
             + [0x00, 0x00, 0x01, 0x00, 0x01]
     )
@@ -155,14 +157,50 @@ final class MihomoDNSHealth: @unchecked Sendable {
         probeTimeout = timeout
         queue.asyncAfter(deadline: .now() + Self.timeout, execute: timeout)
 
-        activeSocket.send(Self.query) { error in
+        let query = Self.query(for: generation)
+        activeSocket.send(query) { error in
             if error != nil {
                 finish(false, true)
             }
         }
-        activeSocket.receiveMessage(maximumLength: 4_096) { data, error in
-            let ok = error == nil && data?.isEmpty == false
-            finish(ok, !ok)
+        receiveReply(to: query, generation: generation, finish: finish)
+    }
+
+    static func query(for generation: UInt64) -> Data {
+        var query = queryTemplate
+        query[0] = UInt8(truncatingIfNeeded: generation >> 8)
+        query[1] = UInt8(truncatingIfNeeded: generation)
+        return query
+    }
+
+    static func matchesReply(_ reply: Data, to query: Data) -> Bool {
+        // Check listener liveness, independent of the answer records or resolver result.
+        reply.count >= query.count
+            && reply.prefix(2) == query.prefix(2)
+            && reply[reply.startIndex + 2] & 0xF8 == 0x80
+            && reply.dropFirst(4).prefix(2) == query[4..<6]
+            && reply.dropFirst(12).starts(with: query.dropFirst(12))
+    }
+
+    private func receiveReply(
+        to query: Data,
+        generation: UInt64,
+        finish: @escaping @Sendable (Bool, Bool) -> Void
+    ) {
+        guard probeInFlight, probeGeneration == generation else { return }
+        socket?.receiveMessage(maximumLength: 4_096) { [weak self] data, error in
+            guard let data, error == nil else {
+                finish(false, true)
+                return
+            }
+            if Self.matchesReply(data, to: query) {
+                finish(true, false)
+                return
+            }
+            // Yield to cancellation and the original deadline between stale packets.
+            self?.queue.async { [weak self] in
+                self?.receiveReply(to: query, generation: generation, finish: finish)
+            }
         }
     }
 
