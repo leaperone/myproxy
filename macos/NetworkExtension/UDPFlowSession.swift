@@ -142,7 +142,6 @@ final class UDPFlowSession: @unchecked Sendable {
     private var finished = false
     private var idleCheckRegistered = false
     private var emptySince: UInt64?
-    private var parentState: AppRoutingRelayState = .connecting
     private var parentDroppedDatagrams: UInt64 = 0
     private var parentHadConversation = false
 
@@ -379,11 +378,11 @@ final class UDPFlowSession: @unchecked Sendable {
         }
         // Once the parent's own conversation has reported, its activity holds
         // real state and bytes; a bare snapshot here would overwrite them.
-        guard !parentHadConversation else { return }
+        guard initialPlanAvailable, !parentHadConversation else { return }
         parentDroppedDatagrams = Self.increment(parentDroppedDatagrams)
         observerFactory(parentIdentifier)(
             AppRoutingRelaySnapshot(
-                state: parentState,
+                state: .connecting,
                 uploadBytes: 0,
                 downloadBytes: 0,
                 error: nil,
@@ -424,6 +423,14 @@ final class UDPFlowSession: @unchecked Sendable {
             existing.superseded = false
             return existing
         }
+        // macOS can address each DNS query by name on the same UDP flow.
+        if profile == .dns, records.count == Limits.maximumConversations,
+           let oldest = records.values.lazy.filter(isSettledForReplacement)
+               .min(by: { $0.lastActivity < $1.lastActivity }) {
+            oldest.admissionHeld = false
+            transferredAdmission = true
+            remove(oldest, reportTerminal: true)
+        }
         if !transferredAdmission {
             guard records.count < Limits.maximumConversations else {
                 throw UDPFlowSessionError.tooManyConversations(
@@ -447,7 +454,6 @@ final class UDPFlowSession: @unchecked Sendable {
             } else {
                 // The payload or live routing state refined the route, so the
                 // activity published at start never gets a conversation of its own.
-                parentState = .completed
                 observerFactory(initialPlan.activity.flowIdentifier)(
                     AppRoutingRelaySnapshot(
                         state: .completed,
@@ -469,6 +475,7 @@ final class UDPFlowSession: @unchecked Sendable {
         }
         record.admissionHeld = true
         records[key] = record
+        assert(records.count <= Limits.maximumConversations)
         emptySince = nil
         do {
             try configure(record)
@@ -983,7 +990,9 @@ final class UDPFlowSession: @unchecked Sendable {
         pendingResponses.removeAll(keepingCapacity: false)
         stripeLease.release()
         RelayDynamicScheduler.shared.udpSessionFinished()
-        if !parentIsReportedByConversation {
+        // A consumed DNS plan already reported its terminal state, possibly
+        // long enough ago to have left the reporter's deduplication window.
+        if !parentIsReportedByConversation, profile != .dns || initialPlanAvailable {
             observerFactory(parentFlowIdentifier)(
                 AppRoutingRelaySnapshot(
                     state: error == nil ? .completed : .failed,
