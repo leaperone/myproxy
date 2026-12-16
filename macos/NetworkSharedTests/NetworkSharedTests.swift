@@ -1866,6 +1866,11 @@ struct NetworkSharedTests {
             let taken = decoder.takeRemainingData()
             try expectEqual(taken, tail, "taken tail matches")
             try expect(decoder.remainingData.isEmpty, "decoder released retained payload")
+
+            decoder.reset()
+            _ = try decoder.append(payload)
+            decoder.reset()
+            try expect(decoder.takeRemainingData().isEmpty, "cancel before flow open discards early data")
         }
 
         run.test("dynamic_relay_schedule_adapts_to_pressure_load_and_dns_profile") {

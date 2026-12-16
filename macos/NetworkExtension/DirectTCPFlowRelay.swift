@@ -339,7 +339,6 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
                     self.writeToFlow(data) { [weak self] in
                         guard let self else { return }
                         self.backpressureState.end(.upstreamToApp)
-                        self.byteLedger.recordAppDelivered(data.count)
                         self.report(.relaying)
                         if isComplete {
                             self.markUpstreamReadFinished()
@@ -374,7 +373,6 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
                 self.writeToFlow(data) { [weak self] in
                     guard let self else { return }
                     self.backpressureState.end(.upstreamToApp)
-                    self.byteLedger.recordAppDelivered(data.count)
                     self.report(.relaying)
                     if isComplete {
                         self.markUpstreamReadFinished()
@@ -393,7 +391,7 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
     }
 
     private func writeToFlow(_ data: Data, then next: @escaping @Sendable () -> Void) {
-        flow.write(data) { [weak self] error in
+        flow.write(data) { [weak self, byteCount = data.count] error in
             guard let self else { return }
             self.queue.async {
                 if let error {
@@ -401,6 +399,7 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
                         error.localizedDescription
                     ))
                 } else if !self.finished {
+                    self.byteLedger.recordAppDelivered(byteCount)
                     self.resetIdleTimeout()
                     next()
                 }
