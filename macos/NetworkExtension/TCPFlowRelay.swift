@@ -253,11 +253,9 @@ final class TCPFlowRelay: @unchecked Sendable {
                 try response.requireSuccess()
                 failoverState.markSOCKSHandshakeSucceeded()
                 cancelHandshakeTimeout()
-                let initialPayload = commandDecoder.takeRemainingData()
                 methodDecoder.reset()
                 authenticationDecoder.reset()
-                commandDecoder.reset()
-                openFlow(initialUpstreamPayload: initialPayload)
+                openFlow()
             } catch {
                 finish(error: error)
             }
@@ -307,7 +305,7 @@ final class TCPFlowRelay: @unchecked Sendable {
         }
     }
 
-    private func openFlow(initialUpstreamPayload: Data) {
+    private func openFlow() {
         resetIdleTimeout()
         let completion: @Sendable (Error?) -> Void = { [weak self] error in
             guard let self else { return }
@@ -322,13 +320,14 @@ final class TCPFlowRelay: @unchecked Sendable {
                 self.openedFlow = true
                 self.report(.ready)
                 self.resetIdleTimeout()
+                // Keep early bytes in the decoder until open succeeds so cancellation can release them.
+                let initialUpstreamPayload = self.commandDecoder.takeRemainingData()
                 if initialUpstreamPayload.isEmpty {
                     self.startPumps()
                 } else {
                     self.byteLedger.recordUpstreamReceived(initialUpstreamPayload.count)
                     self.report(.relaying)
                     self.writeToFlow(initialUpstreamPayload) { [weak self] in
-                        self?.byteLedger.recordAppDelivered(initialUpstreamPayload.count)
                         self?.report(.relaying)
                         self?.startPumps()
                     }
@@ -424,7 +423,6 @@ final class TCPFlowRelay: @unchecked Sendable {
                 self.writeToFlow(data) { [weak self] in
                     guard let self else { return }
                     self.backpressureState.end(.upstreamToApp)
-                    self.byteLedger.recordAppDelivered(data.count)
                     self.report(.relaying)
                     if isComplete {
                         self.markUpstreamReadFinished()
@@ -443,7 +441,7 @@ final class TCPFlowRelay: @unchecked Sendable {
     }
 
     private func writeToFlow(_ data: Data, then next: @escaping @Sendable () -> Void) {
-        flow.write(data) { [weak self] error in
+        flow.write(data) { [weak self, byteCount = data.count] error in
             guard let self else { return }
             self.queue.async {
                 if let error {
@@ -451,6 +449,7 @@ final class TCPFlowRelay: @unchecked Sendable {
                         error.localizedDescription
                     ))
                 } else if !self.finished {
+                    self.byteLedger.recordAppDelivered(byteCount)
                     self.resetIdleTimeout()
                     next()
                 }
