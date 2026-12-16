@@ -579,6 +579,55 @@ struct NetworkSharedTests {
             }
         }
 
+        run.test("address rules preserve first match across prefixes, hosts and constraints") {
+            let prefix = try (0..<64).map { i in
+                try CaptureRule(id: "skip-\(i)", priority: 0, destinations: [
+                    .network(try IPNetwork("203.0.113.\(i)/32"))
+                ], action: .reject)
+            }
+            let broad = DestinationMatcher.network(try IPNetwork("8.9.10.11/8"))
+            let narrow = DestinationMatcher.network(try IPNetwork("8.9.10.0/24"))
+            let host = DestinationMatcher.host(try HostMatcher(kind: .exact, value: "first.test"))
+            let rules = [
+                try CaptureRule(id: "port", priority: 1, destinations: [narrow],
+                                portRanges: [try PortRange(80)], action: .direct),
+                try CaptureRule(id: "name", priority: 1, destinations: [host], action: .reject),
+                try CaptureRule(id: "broad", priority: 1, destinations: [broad], action: .direct),
+                try CaptureRule(id: "duplicate", priority: 1, destinations: [broad], action: .reject),
+                try CaptureRule(id: "narrow", priority: 1, destinations: [narrow], action: .reject),
+                try CaptureRule(id: "v6", priority: 1, destinations: [
+                    .network(try IPNetwork("2001:db8::/65"))
+                ], action: .reject),
+                try CaptureRule(id: "rest-v6", priority: 1, destinations: [
+                    .network(try IPNetwork("::/0"))
+                ], action: .direct),
+                try CaptureRule(id: "rest-v4", priority: 1, destinations: [
+                    .network(try IPNetwork("0.0.0.0/0"))
+                ], action: .direct),
+                try CaptureRule(id: "late", priority: 2, destinations: [
+                    .host(try HostMatcher(kind: .exact, value: "late.test"))
+                ], action: .reject),
+            ]
+            let combined = try engine(rules: prefix + rules)
+            for (address, name, port, winner) in [
+                ("8.9.10.11", "first.test", 80, 0),
+                ("8.9.10.11", "first.test", 443, 1),
+                ("8.9.10.11", nil, 443, 2),
+                ("8.9.10.11", "late.test", 443, 2),
+                ("2001:db8::1", nil, 443, 5),
+                ("2001:db8:0:0:8000::1", nil, 443, 6),
+                ("2001:db9::1", nil, 443, 6),
+                ("9.9.9.9", nil, 443, 7),
+            ] as [(String, String?, UInt16, Int)] {
+                let flow = context(source: flowSource(), destination: try FlowDestination(
+                    hostname: name, ipAddress: IPAddress(address), port: port
+                ))
+                let expected = try engine(rules: [rules[winner]]).evaluate(flow)
+                try expectEqual(expected.cause, .matchedRule(rules[winner].id), address)
+                try expectEqual(combined.evaluate(flow), expected, address)
+            }
+        }
+
         run.test("capture_cidr_ipv4_and_ipv6") {
             let v4 = try CaptureRule(
                 id: "cidr-v4",

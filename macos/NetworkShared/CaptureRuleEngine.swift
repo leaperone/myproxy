@@ -775,7 +775,7 @@ public struct CaptureRuleEngine: Sendable {
     }
 
     /// A run contains only app names and trailing-star helper rules. Its offsets
-    /// are in orderedRules, so an intervening hostname still limits the search.
+    /// are in orderedRules, so an intervening destination still limits the search.
     private struct ApplicationRun: Sendable {
         let start: Int
         var end: Int
@@ -847,7 +847,8 @@ public struct CaptureRuleEngine: Sendable {
     private let applicationRuns: [ApplicationRun]
     private let orderedRules: [OrderedRule]
     private let hostTrie: ReversedHostTrie
-    private let hostRules: [(precedingRules: Int, rule: CaptureRule)]
+    private let networkPrefixes: [Int: [IPAddress: IndexedDestination]]
+    private let destinationRules: [(precedingRules: Int, rule: CaptureRule)]
     private let builtInBypass: BuiltInBypassPolicy
     /// True when at least one enabled rule can send a flow `.direct` without
     /// any destination constraint (i.e. an app-only or unconstrained DIRECT rule).
@@ -859,14 +860,14 @@ public struct CaptureRuleEngine: Sendable {
             tailnet: snapshot.tailnet
         )
         // Swift's stable sort keeps snapshot order at equal priority. Flatten only
-        // host rules whose result cannot depend on protocol, port or identity.
+        // destination rules whose result cannot depend on protocol, port or identity.
         let enabled = snapshot.rules.filter(\.enabled).sorted { $0.priority < $1.priority }
         var remaining: [OrderedRule] = []
         var matchers: [DestinationMatcher] = []
         var owners: [(precedingRules: Int, rule: CaptureRule)] = []
         for rule in enabled {
             if rule.sources.isEmpty, rule.protocols.isEmpty, rule.portRanges.isEmpty,
-               !rule.destinations.isEmpty, rule.destinations.allSatisfy(Self.indexableHost) {
+               Self.canIndexTogether(rule.destinations) {
                 for matcher in rule.destinations {
                     matchers.append(matcher)
                     owners.append((remaining.count, rule))
@@ -884,18 +885,32 @@ public struct CaptureRuleEngine: Sendable {
         }
         orderedRules = remaining
         applicationRuns = ApplicationRun.compile(remaining)
-        hostTrie = CompiledDestinations(matchers).hostTrie
-        hostRules = owners
+        let compiled = CompiledDestinations(matchers)
+        hostTrie = compiled.hostTrie
+        var prefixes: [Int: [IPAddress: IndexedDestination]] = [:]
+        for indexed in compiled.networks {
+            guard case let .network(network) = indexed.matcher else { continue }
+            if prefixes[network.prefixLength]?[network.address] == nil {
+                prefixes[network.prefixLength, default: [:]][network.address] = indexed
+            }
+        }
+        networkPrefixes = prefixes
+        destinationRules = owners
         hasEnabledUnconstrainedDirectRule = enabled.contains {
             $0.action == .direct && $0.destinations.isEmpty
         }
     }
 
-    private static func indexableHost(_ matcher: DestinationMatcher) -> Bool {
-        switch matcher {
-        case .host: true
-        case let .hostPattern(pattern): pattern.indexedLooseSuffix != nil
-        case .ip, .network: false
+    private static func canIndexTogether(_ destinations: [DestinationMatcher]) -> Bool {
+        // Host emits one rule per CIDR. Keep compound address lists on their
+        // rule to avoid storing an owner record for every network in the list.
+        if destinations.count == 1, case .network = destinations[0] { return true }
+        return !destinations.isEmpty && destinations.allSatisfy { matcher in
+            switch matcher {
+            case .host: true
+            case let .hostPattern(pattern): pattern.indexedLooseSuffix != nil
+            case .ip, .network: false
+            }
         }
     }
 
@@ -965,12 +980,21 @@ public struct CaptureRuleEngine: Sendable {
 
         var flow = PreparedFlow(context, preNormalizedHostname: preNormalizedHostname)
         let protoBit: UInt8 = context.transportProtocol == .tcp ? 1 : 2
-        var hostHit: IndexedDestination?
+        var destinationHit: IndexedDestination?
         if let hostname = preNormalizedHostname {
-            hostTrie.match(hostname.utf8, best: &hostHit)
+            hostTrie.match(hostname.utf8, best: &destinationHit)
         }
-        // Only earlier rules can outrank the first matching hostname.
-        let limit = hostHit.map { hostRules[$0.insertionIndex].precedingRules } ?? orderedRules.count
+        // The earliest rule wins across hostnames and all matching prefixes.
+        if let address = context.destination.ipAddress {
+            for (length, table) in networkPrefixes where length <= address.family.bitCount {
+                guard let key = try? IPNetwork(address: address, prefixLength: length),
+                      let hit = table[key.address] else { continue }
+                if hit.insertionIndex < (destinationHit?.insertionIndex ?? Int.max) {
+                    destinationHit = hit
+                }
+            }
+        }
+        let limit = destinationHit.map { destinationRules[$0.insertionIndex].precedingRules } ?? orderedRules.count
         var i = 0
         var runIndex = 0
         while i < limit {
@@ -999,8 +1023,8 @@ public struct CaptureRuleEngine: Sendable {
                 )
             }
         }
-        if let hostHit {
-            let rule = hostRules[hostHit.insertionIndex].rule
+        if let destinationHit {
+            let rule = destinationRules[destinationHit.insertionIndex].rule
             return RuleDecision(
                 action: rule.action,
                 unavailableFallback: rule.unavailableFallback,
@@ -1008,7 +1032,7 @@ public struct CaptureRuleEngine: Sendable {
                 evidence: CaptureRuleDecisionEvidence(
                     outcome: .matchedRule,
                     source: .unconstrained,
-                    destination: Self.destinationEvidence(for: hostHit.matcher),
+                    destination: Self.destinationEvidence(for: destinationHit.matcher),
                     transportProtocol: .unconstrained,
                     destinationPort: .unconstrained
                 )
