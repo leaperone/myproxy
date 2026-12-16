@@ -73,6 +73,31 @@ public enum AppLog {
     }
 }
 
+/// Only the first event queues a write. A busy writer takes the latest sample
+/// and the exact number of events that arrived before it started that write.
+final class RelayLogBatch<Sample: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending: (sample: Sample, count: Int)?
+    private var total = 0
+
+    func record(_ sample: Sample) -> Bool {
+        lock.withLock {
+            let count = (pending?.count ?? 0) + 1
+            pending = (sample, count)
+            total += 1
+            return count == 1
+        }
+    }
+
+    func take() -> (sample: Sample, count: Int, total: Int) {
+        lock.withLock {
+            let batch = pending!
+            pending = nil
+            return (batch.sample, batch.count, total)
+        }
+    }
+}
+
 /// Appends log lines from a private serial queue so callers never block on
 /// file I/O. The descriptor stays open between lines; it is reopened when the
 /// path no longer names the same file, because the Rust side rotates the log
