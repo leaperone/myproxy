@@ -852,19 +852,24 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
         )
     }
 
+    private static let relayMetrics = Dictionary(uniqueKeysWithValues: AppRoutingRelayState.allCases.map {
+        ($0, AppLog.RelayCounter(.debug, "NetworkExtension.Relays"))
+    })
+
     private static func logRelayMetrics(
         _ activities: AppRoutingActivityRing,
         lifecycle: AppRoutingRelayState
     ) {
         guard AppLog.isDebugEnabled else { return }
-        let distribution = activities.activeSourceCounts()
-            .sorted { $0.key < $1.key }
-            .map { "\($0.key)=\($0.value)" }
-            .joined(separator: ",")
-        AppLog.debug(
-            "NetworkExtension.Relays",
-            "lifecycle=\(lifecycle.rawValue) active=\(activities.activeCount) by_app=\(distribution.isEmpty ? "none" : distribution)"
-        )
+        relayMetrics[lifecycle]?.record { [weak activities] _ in
+            guard let activities else { return "lifecycle=\(lifecycle.rawValue) snapshot=unavailable" }
+            let counts = activities.activeSourceCounts()
+            let distribution = counts.sorted { $0.key < $1.key }
+                .map { "\($0.key)=\($0.value)" }
+                .joined(separator: ",")
+            let active = counts.values.reduce(0, +)
+            return "lifecycle=\(lifecycle.rawValue) active=\(active) by_app=\(distribution.isEmpty ? "none" : distribution)"
+        }
     }
 
     override func sleep(completionHandler: @escaping () -> Void) {

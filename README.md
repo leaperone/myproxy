@@ -62,6 +62,8 @@ messaging protocol documented in [`browser-extension/safari/native-bridge.md`](b
 
 Rust 1.98+ (`rust-toolchain.toml`). Info / Warning / Error always go to `myproxy.log`; 设置 → 高级设置 → 日志 shows the tail. Subscription URLs are never written.
 
+When the log writer falls behind, the network extension combines pending capacity warnings by counter and debug relay metrics by lifecycle state. `events` counts the events in a combined line. `rejected` remains the cumulative count for that counter. Debug app counts reflect the active flows when the writer samples them. If the provider has released the activity history, the line reports `snapshot=unavailable`.
+
 ## CLI
 
 `myproxyctl` is included in `myproxy.app/Contents/MacOS/` and updated with the app. Open **设置 → 高级设置 → 命令行工具** to create or update the `~/.cargo/bin/myproxyctl` PATH link. **复制 Agent skill** copies the official instructions from `.agents/skills/agent/SKILL.md`. **安装说明** opens the optional installation dialog. The MacBook Air install script creates the same PATH link automatically.

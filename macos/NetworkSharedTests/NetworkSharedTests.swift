@@ -134,6 +134,24 @@ struct NetworkSharedTests {
             try expectEqual(second.count, 1, "new batch")
             try expectEqual(second.total, 4098, "cumulative count")
         }
+
+        run.test("relay_log_batch_separates_concurrent_writers") {
+            let sessions = RelayLogBatch<Int>()
+            let conversations = RelayLogBatch<Int>()
+            let scheduled = DispatchSemaphore(value: 0)
+            DispatchQueue.concurrentPerform(iterations: 8) { worker in
+                for _ in 0 ..< 512 {
+                    if sessions.record(worker) { scheduled.signal() }
+                    if conversations.record(worker) { scheduled.signal() }
+                }
+            }
+            try expect(scheduled.wait(timeout: .now()) == .success, "first write")
+            try expect(scheduled.wait(timeout: .now()) == .success, "independent write")
+            try expect(scheduled.wait(timeout: .now()) == .timedOut, "no duplicate work")
+            try expectEqual(sessions.take().count, 4096, "session count")
+            try expectEqual(conversations.take().count, 4096, "conversation count")
+        }
+
         testProcessIdentityCache(&run)
         run.test("host reply releases delivered results while late callbacks still hold it") {
             final class Payload: Sendable {}
