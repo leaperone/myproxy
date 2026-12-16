@@ -53,7 +53,7 @@ final class AppRoutingRelayActivityReporter: @unchecked Sendable {
     private let observer: @Sendable (AppRoutingRelaySnapshot) -> Void
     private var limiter = AppRoutingRelayReportLimiter()
     private var latestSnapshot: AppRoutingRelaySnapshot?
-    private var scheduledReport: DispatchWorkItem?
+    private var scheduledReport: DispatchSourceTimer?
     private var hasEmittedRelaying = false
 
     init(
@@ -96,15 +96,21 @@ final class AppRoutingRelayActivityReporter: @unchecked Sendable {
 
     private func scheduleReport(afterNanoseconds: UInt64) {
         guard scheduledReport == nil else { return }
-        let work = DispatchWorkItem { [weak self] in
-            self?.flushScheduledReport()
+        // A cancelled asyncAfter item stays queued until its original deadline.
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        let deadline = DispatchTime.now() + .nanoseconds(Int(clamping: afterNanoseconds))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            // Dispatch timers can fire early. Keep the pending sample armed.
+            if DispatchTime.now() < deadline {
+                self.scheduledReport?.schedule(deadline: deadline)
+                return
+            }
+            self.flushScheduledReport()
         }
-        scheduledReport = work
-        let clampedDelay = min(afterNanoseconds, UInt64(Int.max))
-        queue.asyncAfter(
-            deadline: .now() + .nanoseconds(Int(clampedDelay)),
-            execute: work
-        )
+        scheduledReport = timer
+        timer.schedule(deadline: deadline)
+        timer.resume()
     }
 
     private func flushScheduledReport() {
