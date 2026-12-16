@@ -128,15 +128,20 @@ enum MihomoRouteAvailabilityPolicy {
 }
 
 final class NetworkExtensionFlowDecisionCoordinator: @unchecked Sendable {
-    private struct State: Sendable {
-        var revision: UInt64 = 0
-        var captureEnabled = false
-        var preparedConfiguration = PreparedCaptureConfiguration(
+    struct State: Sendable {
+        fileprivate var revision: UInt64 = 0
+        fileprivate var captureEnabled = false
+        fileprivate var preparedConfiguration = PreparedCaptureConfiguration(
             .failOpen(.missingEncodedSnapshot)
         )
-        var mihomoSOCKSConfigurations: [MihomoRoute: ProviderSOCKSConfiguration] = [:]
-        var availableMihomoRoutes: Set<MihomoRoute> = []
-        var rulesByIdentifier: [String: CaptureRule] = [:]
+        fileprivate var mihomoSOCKSConfigurations: [MihomoRoute: ProviderSOCKSConfiguration] = [:]
+        fileprivate var availableMihomoRoutes: Set<MihomoRoute> = []
+        fileprivate var rulesByIdentifier: [String: CaptureRule] = [:]
+
+        var isValid: Bool {
+            !captureEnabled || (preparedConfiguration.loadResult.snapshot != nil
+                && mihomoSOCKSConfigurations[.profileRules] != nil)
+        }
     }
 
     private let lock = NSLock()
@@ -147,7 +152,7 @@ final class NetworkExtensionFlowDecisionCoordinator: @unchecked Sendable {
     private let decisionAdapter = FlowTrafficDecisionAdapter()
     private var state = State()
 
-    func load(configuration: [String: Any]?) {
+    static func prepare(configuration: [String: Any]?) -> State {
         let captureEnabled = Self.bool(
             configuration?[ProviderConfigurationKey.captureEnabled]
         ) ?? false
@@ -159,7 +164,7 @@ final class NetworkExtensionFlowDecisionCoordinator: @unchecked Sendable {
         // never once per intercepted connection.
         let preparedConfiguration = PreparedCaptureConfiguration(loadResult)
 
-        lock.lock()
+        var state = State()
         state.revision = Self.uint64(configuration?[ProviderConfigurationKey.revision]) ?? 0
         state.captureEnabled = captureEnabled
         state.preparedConfiguration = preparedConfiguration
@@ -171,7 +176,22 @@ final class NetworkExtensionFlowDecisionCoordinator: @unchecked Sendable {
         state.rulesByIdentifier = Dictionary(
             uniqueKeysWithValues: loadResult.snapshot?.rules.map { ($0.id, $0) } ?? []
         )
+        return state
+    }
+
+    /// Keep destruction of the previous indexes outside the flow admission lock.
+    @discardableResult
+    func install(_ prepared: State) -> State {
+        lock.lock()
+        let previous = state
+        state = prepared
         lock.unlock()
+        return previous
+    }
+
+    @discardableResult
+    func reset() -> State {
+        install(State())
     }
 
     func quiesce() {
@@ -188,20 +208,6 @@ final class NetworkExtensionFlowDecisionCoordinator: @unchecked Sendable {
         case .critical: cap = 32
         }
         identityCache.trimForMemoryPressure(maximumIdentities: cap)
-    }
-
-    func validates(configuration: [String: Any]) -> Bool {
-        let captureEnabled = Self.bool(
-            configuration[ProviderConfigurationKey.captureEnabled]
-        ) ?? false
-        guard captureEnabled else { return true }
-        let snapshot = CaptureConfigurationSnapshotLoader().load(
-            configuration[ProviderConfigurationKey.captureConfigurationSnapshot] as? Data
-        )
-        guard case .loaded = snapshot else { return false }
-        return ProviderSOCKSConfiguration.routeCatalog(
-            providerConfiguration: configuration
-        ) != nil
     }
 
     func planTCPFlow(_ flow: NEAppProxyTCPFlow) -> TCPFlowInterceptionPlan {

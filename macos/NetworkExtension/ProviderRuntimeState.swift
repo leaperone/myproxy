@@ -70,7 +70,11 @@ final class ProviderRuntimeState: @unchecked Sendable {
         }
     }
 
-    func apply(_ request: ProviderControlRequest) -> ProviderControlResponse {
+    /// Publish only accepted capture changes, in revision order under the runtime lock.
+    func apply(
+        _ request: ProviderControlRequest,
+        onCaptureChange: () -> Void = {}
+    ) -> ProviderControlResponse {
         withLock {
             guard request.protocolVersion == ProviderControlRequest.currentProtocolVersion else {
                 return response(
@@ -83,7 +87,7 @@ final class ProviderRuntimeState: @unchecked Sendable {
                 return response(accepted: true, message: nil)
 
             case .quiesce:
-                guard let revision = request.revision,
+                guard storage.running, let revision = request.revision,
                       revision > storage.revision
                 else {
                     return response(
@@ -95,6 +99,7 @@ final class ProviderRuntimeState: @unchecked Sendable {
                 storage.failOpen = true
                 storage.revision = revision
                 storage.pendingRevision = revision
+                onCaptureChange()
                 return response(accepted: true, message: "Provider is quiesced")
 
             case .applyConfiguration:
@@ -118,6 +123,7 @@ final class ProviderRuntimeState: @unchecked Sendable {
                 storage.captureEnabled = request.captureEnabled ?? false
                 storage.failOpen = request.failOpen ?? true
                 storage.pendingRevision = nil
+                onCaptureChange()
                 return response(accepted: true, message: nil)
             }
         }

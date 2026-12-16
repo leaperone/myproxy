@@ -92,24 +92,25 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
             (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
         let configuration = providerConfiguration ?? options
 
-        guard flowDecisionCoordinator.validates(configuration: configuration ?? [:]) else {
-            runtime.start(configuration: nil)
-            flowDecisionCoordinator.quiesce()
+        let prepared = NetworkExtensionFlowDecisionCoordinator.prepare(configuration: configuration)
+        guard prepared.isValid else {
+            runtime.stop()
+            flowDecisionCoordinator.reset()
             lifecycleLogger.error("transparent proxy start rejected: invalid bootstrap configuration")
             completionHandler(Self.invalidBootstrapConfigurationError())
             return
         }
 
         runtime.start(configuration: configuration)
-        flowDecisionCoordinator.load(configuration: configuration)
+        flowDecisionCoordinator.install(prepared)
         Self.prepareDNSRegistry(from: configuration)
         let runtime = runtime
         let flowDecisionCoordinator = flowDecisionCoordinator
         let completion = ProxyStartCompletion(completionHandler)
         setTunnelNetworkSettings(Self.transparentProxyNetworkSettings()) { error in
             if let error {
-                flowDecisionCoordinator.quiesce()
                 runtime.stop()
+                flowDecisionCoordinator.reset()
                 lifecycleLogger.error(
                     "transparent proxy start failed: \(error.localizedDescription, privacy: .public)"
                 )
@@ -127,9 +128,10 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
         lifecycleLogger.notice(
             "transparent proxy stopping reason=\(reason.rawValue, privacy: .public) active=\(self.activities.activeCount, privacy: .public)"
         )
+        runtime.stop()
+        flowDecisionCoordinator.reset()
         tcpRelays.cancelAll()
         udpSessions.cancelAll()
-        runtime.stop()
         completionHandler()
     }
 
@@ -501,11 +503,13 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
                 activities.removeHistory()
                 response = runtime.apply(request)
             case .quiesce:
-                flowDecisionCoordinator.quiesce()
-                response = runtime.apply(request)
+                response = runtime.apply(request) {
+                    flowDecisionCoordinator.quiesce()
+                }
             case .applyConfiguration:
                 let configuration = providerConfiguration(from: request)
-                guard flowDecisionCoordinator.validates(configuration: configuration) else {
+                let prepared = NetworkExtensionFlowDecisionCoordinator.prepare(configuration: configuration)
+                guard prepared.isValid else {
                     let snapshot = runtime.snapshot(
                         message: "Invalid capture snapshot or mihomo SOCKS endpoint"
                     )
@@ -524,9 +528,10 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
                     completionHandler?(ProviderControlCodec.encode(response))
                     return
                 }
-                response = runtime.apply(request)
+                response = runtime.apply(request) {
+                    flowDecisionCoordinator.install(prepared)
+                }
                 if response.accepted {
-                    flowDecisionCoordinator.load(configuration: configuration)
                     Self.prepareDNSRegistry(from: configuration)
                 }
             }
