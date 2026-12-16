@@ -889,7 +889,12 @@ public final class LoopbackUDPSocket: @unchecked Sendable {
     private var readSource: DispatchSourceRead?
     private var writeSource: DispatchSourceWrite?
     private var readSuspended = false
-    private var writeSuspended = false
+    private var writeSuspended = true
+    private var writeCloseGate: FDCloseGate?
+    #if MYPROXY_SHARED_TESTS
+    var blockNextSend = false
+    var hasWriteSource: Bool { writeSource != nil }
+    #endif
     private var started = false
     private var closed = false
 
@@ -948,16 +953,8 @@ public final class LoopbackUDPSocket: @unchecked Sendable {
         readSource = read
         readSuspended = true
 
-        let write = DispatchSource.makeWriteSource(fileDescriptor: rawFD, queue: queue)
-        write.setEventHandler { [weak self] in
-            self?.drainPendingSend()
-        }
-        write.setCancelHandler {
-            gate.sourceCancelled()
-        }
-        writeSource = write
-        writeSuspended = true
-
+        // Keep the write source's share of the close gate until a send blocks.
+        writeCloseGate = gate
         return LoopbackPOSIX.localPort(of: rawFD)
     }
 
@@ -1020,6 +1017,14 @@ public final class LoopbackUDPSocket: @unchecked Sendable {
             var written = 0
             var sendErrno: Int32 = 0
             while true {
+                #if MYPROXY_SHARED_TESTS
+                if blockNextSend {
+                    blockNextSend = false
+                    written = -1
+                    sendErrno = EAGAIN
+                    break
+                }
+                #endif
                 if let header = current.header {
                     written = header.withUnsafeBytes { headerBuf in
                         current.data.withUnsafeBytes { payloadBuf in
@@ -1144,9 +1149,20 @@ public final class LoopbackUDPSocket: @unchecked Sendable {
     }
 
     private func resumeWrite() {
-        guard !closed, writeSuspended, let writeSource else { return }
+        guard !closed, writeSuspended else { return }
+        if let gate = writeCloseGate {
+            let write = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: queue)
+            write.setEventHandler { [weak self] in
+                self?.drainPendingSend()
+            }
+            write.setCancelHandler {
+                gate.sourceCancelled()
+            }
+            writeSource = write
+            writeCloseGate = nil
+        }
         writeSuspended = false
-        writeSource.resume()
+        writeSource?.resume()
     }
 
     private func suspendWrite() {
@@ -1171,6 +1187,9 @@ public final class LoopbackUDPSocket: @unchecked Sendable {
                 read.resume()
             }
         }
+        // If no write source was needed, no cancellation handler will release its share.
+        writeCloseGate?.sourceCancelled()
+        writeCloseGate = nil
         if let write = writeSource {
             writeSource = nil
             write.setEventHandler {}
