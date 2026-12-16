@@ -563,7 +563,7 @@ final class TCPFlowRelayRegistry: @unchecked Sendable {
     private var mihomoRelays: [UUID: TCPFlowRelay] = [:]
     private var directRelays: [UUID: DirectTCPFlowRelay] = [:]
     private var generation = UUID()
-    private var capacityRejections = 0
+    private let capacityRejections = AppLog.RelayCounter(.warn, "NetworkExtension.TCPRelay")
 
     func startMihomo(
         flow: NEAppProxyTCPFlow,
@@ -587,13 +587,11 @@ final class TCPFlowRelayRegistry: @unchecked Sendable {
         }
         guard mihomoRelays.count + directRelays.count < Self.maximumActiveRelays else {
             let active = mihomoRelays.count + directRelays.count
-            capacityRejections += 1
-            let rejected = capacityRejections
             lock.unlock()
-            AppLog.warn(
-                "NetworkExtension.TCPRelay",
-                "capacity_rejected active=\(active) limit=\(Self.maximumActiveRelays) rejected=\(rejected)"
-            )
+            let limit = Self.maximumActiveRelays
+            capacityRejections.record { rejected in
+                "capacity_rejected active=\(active) limit=\(limit) rejected=\(rejected)"
+            }
             rejectBeforeStart(
                 flow,
                 error: .capacityExceeded,
@@ -717,13 +715,11 @@ final class TCPFlowRelayRegistry: @unchecked Sendable {
         } else {
             guard mihomoRelays.count + directRelays.count < Self.maximumActiveRelays else {
                 let active = mihomoRelays.count + directRelays.count
-                capacityRejections += 1
-                let rejected = capacityRejections
                 lock.unlock()
-                AppLog.warn(
-                    "NetworkExtension.TCPRelay",
-                    "capacity_rejected active=\(active) limit=\(Self.maximumActiveRelays) rejected=\(rejected)"
-                )
+                let limit = Self.maximumActiveRelays
+                capacityRejections.record { rejected in
+                    "capacity_rejected active=\(active) limit=\(limit) rejected=\(rejected)"
+                }
                 rejectBeforeStart(
                     flow,
                     error: .capacityExceeded,

@@ -119,6 +119,39 @@ private func context(
 struct NetworkSharedTests {
     static func main() {
         var run = TestRun()
+
+        run.test("relay_log_batch_preserves_totals_across_writer_stalls") {
+            let batch = RelayLogBatch<Int>()
+            try expect(batch.record(0), "schedule the first write")
+            for index in 1 ... 4096 {
+                try expect(!batch.record(index), "one pending write")
+            }
+            let first = batch.take()
+            try expectEqual(first.sample, 4096, "latest sample")
+            try expectEqual(first.count, 4097, "all events counted")
+            try expect(batch.record(7), "schedule again while the first write is in progress")
+            let second = batch.take()
+            try expectEqual(second.count, 1, "new batch")
+            try expectEqual(second.total, 4098, "cumulative count")
+        }
+
+        run.test("relay_log_batch_separates_concurrent_writers") {
+            let sessions = RelayLogBatch<Int>()
+            let conversations = RelayLogBatch<Int>()
+            let scheduled = DispatchSemaphore(value: 0)
+            DispatchQueue.concurrentPerform(iterations: 8) { worker in
+                for _ in 0 ..< 512 {
+                    if sessions.record(worker) { scheduled.signal() }
+                    if conversations.record(worker) { scheduled.signal() }
+                }
+            }
+            try expect(scheduled.wait(timeout: .now()) == .success, "first write")
+            try expect(scheduled.wait(timeout: .now()) == .success, "independent write")
+            try expect(scheduled.wait(timeout: .now()) == .timedOut, "no duplicate work")
+            try expectEqual(sessions.take().count, 4096, "session count")
+            try expectEqual(conversations.take().count, 4096, "conversation count")
+        }
+
         testProcessIdentityCache(&run)
         run.test("host reply releases delivered results while late callbacks still hold it") {
             final class Payload: Sendable {}

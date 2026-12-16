@@ -40,19 +40,48 @@ public enum AppLog {
 
     private static let writer = AppLogFileWriter()
 
-    private static func emit(_ level: AppLogLevel, target: String, message: String) {
+    private static func enabled(_ level: AppLogLevel) -> Bool {
         switch level {
         case .error, .warn, .info:
-            break
+            true
         case .debug, .trace:
-            guard developerForced else { return }
+            developerForced
         }
+    }
+
+    private static func emit(_ level: AppLogLevel, target: String, message: String) {
+        guard enabled(level) else { return }
         let now = time_t(Date().timeIntervalSince1970)
-        writer.enqueue {
-            let sanitized = message
-                .replacingOccurrences(of: "\n", with: " ")
-                .replacingOccurrences(of: "\r", with: " ")
-            return "\(utcStamp(now)) \(level.rawValue) \(target) \(sanitized)\n"
+        writer.enqueue { line(now, level, target, message) }
+    }
+
+    private static func line(_ now: time_t, _ level: AppLogLevel, _ target: String, _ message: String) -> String {
+        let sanitized = message
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+        return "\(utcStamp(now)) \(level.rawValue) \(target) \(sanitized)\n"
+    }
+
+    /// One counter per relay diagnostic. Formatting runs off the relay queue.
+    public final class RelayCounter: Sendable {
+        private let level: AppLogLevel
+        private let target: String
+        private let batch = RelayLogBatch<(time: time_t, message: @Sendable (Int) -> String)>()
+
+        public init(_ level: AppLogLevel, _ target: String) {
+            self.level = level
+            self.target = target
+        }
+
+        public func record(_ message: @escaping @Sendable (Int) -> String) {
+            guard enabled(level) else { return }
+            let now = time_t(Date().timeIntervalSince1970)
+            guard batch.record((now, message)) else { return }
+            writer.enqueue { [self] in
+                let (sample, count, total) = batch.take()
+                let suffix = count > 1 ? " events=\(count)" : ""
+                return line(sample.time, level, target, sample.message(total) + suffix)
+            }
         }
     }
 
@@ -70,6 +99,31 @@ public enum AppLog {
             parts.tm_min,
             parts.tm_sec
         )
+    }
+}
+
+/// Only the first event queues a write. A busy writer takes the latest sample
+/// and the exact number of events that arrived before it started that write.
+final class RelayLogBatch<Sample: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending: (sample: Sample, count: Int)?
+    private var total = 0
+
+    func record(_ sample: Sample) -> Bool {
+        lock.withLock {
+            let count = (pending?.count ?? 0) + 1
+            pending = (sample, count)
+            total += 1
+            return count == 1
+        }
+    }
+
+    func take() -> (sample: Sample, count: Int, total: Int) {
+        lock.withLock {
+            guard let batch = pending else { preconditionFailure("No relay log write pending") }
+            pending = nil
+            return (batch.sample, batch.count, total)
+        }
     }
 }
 

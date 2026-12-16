@@ -1765,8 +1765,8 @@ final class UDPFlowSessionRegistry: @unchecked Sendable {
     private var generation = UUID()
     private var sessions: [UUID: UDPFlowSession] = [:]
     private var activeConversations = 0
-    private var sessionCapacityRejections = 0
-    private var conversationCapacityRejections = 0
+    private let sessionCapacityRejections = AppLog.RelayCounter(.warn, "NetworkExtension.UDPSession")
+    private let conversationCapacityRejections = AppLog.RelayCounter(.warn, "NetworkExtension.UDPSession")
 
     @discardableResult
     func start(
@@ -1784,14 +1784,12 @@ final class UDPFlowSessionRegistry: @unchecked Sendable {
     ) -> Bool {
         lock.lock()
         guard sessions.count < Self.maximumActiveSessions else {
-            sessionCapacityRejections += 1
-            let rejected = sessionCapacityRejections
             let active = sessions.count
             lock.unlock()
-            AppLog.warn(
-                "NetworkExtension.UDPSession",
-                "session_capacity_rejected active=\(active) limit=\(Self.maximumActiveSessions) rejected=\(rejected)"
-            )
+            let limit = Self.maximumActiveSessions
+            sessionCapacityRejections.record { rejected in
+                "session_capacity_rejected active=\(active) limit=\(limit) rejected=\(rejected)"
+            }
             return false
         }
         let expectedGeneration = generation
@@ -1835,13 +1833,11 @@ final class UDPFlowSessionRegistry: @unchecked Sendable {
         lock.lock()
         guard activeConversations < Self.maximumActiveConversations else {
             let active = activeConversations
-            conversationCapacityRejections += 1
-            let rejected = conversationCapacityRejections
             lock.unlock()
-            AppLog.warn(
-                "NetworkExtension.UDPSession",
-                "conversation_capacity_rejected active=\(active) limit=\(Self.maximumActiveConversations) rejected=\(rejected)"
-            )
+            let limit = Self.maximumActiveConversations
+            conversationCapacityRejections.record { rejected in
+                "conversation_capacity_rejected active=\(active) limit=\(limit) rejected=\(rejected)"
+            }
             return false
         }
         activeConversations += 1

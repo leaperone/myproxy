@@ -50,7 +50,7 @@ public struct AppRoutingActivityDestination: Codable, Hashable, Sendable {
     }
 }
 
-public enum AppRoutingRelayState: String, Codable, Hashable, Sendable {
+public enum AppRoutingRelayState: String, CaseIterable, Codable, Hashable, Sendable {
     /// Rejected, normal Direct, built-in bypass, and fail-open decisions do not
     /// create a measurable relay. A Direct fallback inside an already-owned
     /// Mihomo flow uses the normal relay lifecycle states.
