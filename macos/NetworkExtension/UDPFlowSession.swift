@@ -722,9 +722,9 @@ final class UDPFlowSession: @unchecked Sendable {
             return
         }
         writeInFlight = true
-        let writtenBatch = batch
-        let datagrams = writtenBatch.map(\.datagram)
-        let batchIDs = writtenBatch.map(\.id)
+        let datagrams = batch.map(\.datagram)
+        // A late completion must not keep payloads alive after removal or cancellation.
+        let batchIDs = batch.map(\.id)
         UDPAppProxyFlowCompatibility.writeBatch(datagrams, to: flow) { [weak self] error in
             guard let self else { return }
             self.queue.async {
@@ -746,8 +746,8 @@ final class UDPFlowSession: @unchecked Sendable {
                     return
                 }
                 var deliveredConversations: Set<UUID> = []
-                for response in writtenBatch {
-                    if let head = self.pendingResponses.first ?? nil, head.id == response.id {
+                for id in batchIDs {
+                    if let response = self.pendingResponses.first ?? nil, response.id == id {
                         self.pendingResponses[self.pendingResponses.startIndex] = nil
                         self.pendingResponses.removeFirst()
                         self.releaseResponse(bytes: response.datagram.payload.count)
@@ -768,6 +768,9 @@ final class UDPFlowSession: @unchecked Sendable {
                         }
                     }
                 }
+                assert(batchIDs.allSatisfy { id in
+                    !self.pendingResponses.contains { $0?.id == id }
+                })
                 if self.pendingResponses.isEmpty {
                     let keep = self.pendingResponses.capacity <= Limits.sliceShrinkCapacityThreshold
                     self.pendingResponses.removeAll(keepingCapacity: keep)
