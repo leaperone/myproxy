@@ -1282,6 +1282,15 @@ struct NetworkSharedTests {
             try expect(!wrongQR.isSettled, "query-flagged reply stays conservative")
         }
 
+        run.test("settled_dns_conversations_leave_room_for_concurrent_flows") {
+            let retire = NetworkRelayLimits.shouldRetireSettledDNSConversation
+            let limit = NetworkRelayLimits.maximumActiveUDPConversations
+            try expect(!retire(64, 1), "ordinary DNS sockets stay reusable")
+            try expect(!retire(limit - 32, 32), "one free slot per flow is enough")
+            try expect(retire(limit - 31, 32), "concurrent flows need more than one free slot")
+            try expect(retire(limit, 32), "settled sockets yield at the shared limit")
+        }
+
         run.test("network_relay_limits_leave_capacity_above_previous_guard") {
             try expect(
                 NetworkRelayLimits.defaultMaximumActiveRelays >= 4_096,

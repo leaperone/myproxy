@@ -38,6 +38,15 @@ public enum NetworkRelayLimits {
     public static let estimatedFileDescriptorsPerUDPConversation = 2
     public static let reservedFileDescriptors = 256
 
+    /// Leave room for one new destination per active flow when retiring idle DNS sockets.
+    /// Pending requests can still use the entire shared limit.
+    public static func shouldRetireSettledDNSConversation(
+        activeConversations: Int,
+        activeSessions: Int
+    ) -> Bool {
+        maximumActiveUDPConversations - activeConversations < activeSessions
+    }
+
     /// Process-wide soft memory cap for queued UDP datagrams across all sessions.
     public static let globalUDPQueueSoftByteLimit = 32 * 1_024 * 1_024
     public static let globalUDPQueueElevatedByteLimit = 12 * 1_024 * 1_024
