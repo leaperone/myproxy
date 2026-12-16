@@ -150,7 +150,7 @@ final class DNSProxyProvider: NEDNSProxyProvider, @unchecked Sendable {
                 revision: bootstrap.revision,
                 activationIdentifier: bootstrap.activationIdentifier
             )
-            flowDecisionCoordinator.install(dataPlane.routingConfiguration)
+            flowDecisionCoordinator.install(dataPlane.routingConfiguration(for: bootstrap))
             let probe = MihomoUDPAssociationProbe()
             backendProbingSuspended = false
             self.reporter = reporter
@@ -842,7 +842,7 @@ final class DNSProxyProvider: NEDNSProxyProvider, @unchecked Sendable {
         // same provider lifecycle critical section. New flows block while the
         // data plane is replaced; existing relays retain the proxy and
         // reporter captured when they started.
-        let previous = flowDecisionCoordinator.install(dataPlane.routingConfiguration)
+        let previous = flowDecisionCoordinator.install(dataPlane.routingConfiguration(for: bootstrap))
         backendProbeGeneration &+= 1
         consecutiveBackendProbeFailures = 0
         let previousTimer = backendProbeTimer
@@ -877,8 +877,20 @@ final class DNSProxyProvider: NEDNSProxyProvider, @unchecked Sendable {
 
     private struct DataPlaneConfiguration {
         let proxy: ProviderSOCKSConfiguration
-        let routingConfiguration: NetworkExtensionFlowDecisionCoordinator.State
+        let routeCatalog: [MihomoRoute: ProviderSOCKSConfiguration]
+        let sharedRules: ProviderCaptureRules?
         let upstreamResolvers: [SOCKS5Endpoint]
+
+        func routingConfiguration(
+            for bootstrap: DNSProxyBootstrapConfiguration
+        ) -> NetworkExtensionFlowDecisionCoordinator.State {
+            .init(
+                revision: bootstrap.revision,
+                captureEnabled: true,
+                rules: sharedRules ?? ProviderCaptureRules(bootstrap.encodedCaptureSnapshot),
+                routeCatalog: routeCatalog
+            )
+        }
     }
 
     private static func dataPlaneConfiguration(
@@ -897,22 +909,12 @@ final class DNSProxyProvider: NEDNSProxyProvider, @unchecked Sendable {
             proxyCatalog[endpoint.route] = configuration
         }
         guard proxyCatalog[.profileRules] != nil,
-              let catalogData = try? MihomoRouteProxyCatalog.encode(routeEndpoints)
+              (try? MihomoRouteProxyCatalog.encode(routeEndpoints)) != nil
         else { return nil }
-        var routingConfiguration: [String: Any] = [
-            ProviderConfigurationKey.revision: NSNumber(value: bootstrap.revision),
-            ProviderConfigurationKey.captureEnabled: NSNumber(value: true),
-            ProviderConfigurationKey.mihomoRouteProxyCatalog: catalogData,
-        ]
-        if let snapshot = bootstrap.encodedCaptureSnapshot {
-            routingConfiguration[ProviderConfigurationKey.captureConfigurationSnapshot] =
-                snapshot
-        }
         return DataPlaneConfiguration(
             proxy: proxy,
-            routingConfiguration: NetworkExtensionFlowDecisionCoordinator.prepare(
-                configuration: routingConfiguration
-            ),
+            routeCatalog: proxyCatalog,
+            sharedRules: DNSProxyRuntimeRegistry.shared.rules(for: bootstrap),
             upstreamResolvers: DNSProxyUpstreamResolver.resolved(
                 bootstrap.upstreamResolvers
             ).compactMap(DNSProxyUpstreamResolver.endpoint(for:))

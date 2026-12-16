@@ -1,5 +1,7 @@
 import Foundation
+#if !MYPROXY_SHARED_TESTS
 import MyproxyNetworkShared
+#endif
 
 enum DNSProxyRuntimeRegistryError: Error, Equatable, LocalizedError, Sendable {
     case activationMismatch
@@ -34,30 +36,43 @@ final class DNSProxyRuntimeRegistry: @unchecked Sendable {
     private var expectedRevision: UInt64?
     private var expectedActivationIdentifier: UUID?
     private var bootstrap: DNSProxyBootstrapConfiguration?
+    private weak var sharedRules: ProviderCaptureRules?
     private var status: DNSProxyRuntimeStatus?
     private var startupFailure: DNSProxyStartupFailure?
     private var liveUpdater: (id: UUID, apply: LiveUpdater)?
 
     init() {}
 
+    func rules(for value: DNSProxyBootstrapConfiguration) -> ProviderCaptureRules? {
+        lock.lock()
+        defer { lock.unlock() }
+        return bootstrap == value ? sharedRules : nil
+    }
+
     @discardableResult
-    func prepare(_ value: DNSProxyBootstrapConfiguration) -> Bool {
+    func prepare(
+        _ value: DNSProxyBootstrapConfiguration,
+        sharing rules: ProviderCaptureRules? = nil
+    ) -> Bool {
         guard (try? value.validate()) != nil else { return false }
         lock.lock()
         if bootstrap == value,
            expectedRevision == value.revision,
            expectedActivationIdentifier == value.activationIdentifier {
+            if let rules { sharedRules = rules }
             lock.unlock()
             return true
         }
         let previousExpectedRevision = expectedRevision
         let previousExpectedActivationIdentifier = expectedActivationIdentifier
         let previousBootstrap = bootstrap
+        let previousRules = sharedRules
         let previousStatus = status
         let previousStartupFailure = startupFailure
         expectedRevision = value.revision
         expectedActivationIdentifier = value.activationIdentifier
         bootstrap = value
+        sharedRules = rules
         status = nil
         startupFailure = nil
         let updater = liveUpdater?.apply
@@ -75,6 +90,7 @@ final class DNSProxyRuntimeRegistry: @unchecked Sendable {
                 expectedRevision = previousExpectedRevision
                 expectedActivationIdentifier = previousExpectedActivationIdentifier
                 bootstrap = previousBootstrap
+                sharedRules = previousRules
                 status = previousStatus
                 startupFailure = previousStartupFailure
             }

@@ -29,6 +29,9 @@ swiftc \
   -framework Foundation -framework Security -lbsm \
   macos/NetworkHost/ControlModels.swift \
   macos/NetworkHost/OnceReply.swift \
+  macos/NetworkExtension/DNSProxyRuntimeRegistry.swift \
+  macos/NetworkExtension/ProviderControlProtocol.swift \
+  macos/NetworkExtension/ProviderRuntimeState.swift \
   macos/NetworkExtension/ProcessIdentityResolver.swift \
   macos/NetworkExtension/TCPHandshakeDeadlines.swift \
   "${shared_sources[@]}" \

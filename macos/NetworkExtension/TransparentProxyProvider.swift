@@ -103,7 +103,7 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
 
         runtime.start(configuration: configuration)
         flowDecisionCoordinator.install(prepared)
-        Self.prepareDNSRegistry(from: configuration)
+        Self.prepareDNSRegistry(from: configuration, rules: prepared.rules)
         let runtime = runtime
         let flowDecisionCoordinator = flowDecisionCoordinator
         let completion = ProxyStartCompletion(completionHandler)
@@ -532,7 +532,7 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
                     flowDecisionCoordinator.install(prepared)
                 }
                 if response.accepted {
-                    Self.prepareDNSRegistry(from: configuration)
+                    Self.prepareDNSRegistry(from: configuration, rules: prepared.rules)
                 }
             }
         } catch {
@@ -614,7 +614,10 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
         return configuration
     }
 
-    private static func prepareDNSRegistry(from configuration: [String: Any]?) {
+    private static func prepareDNSRegistry(
+        from configuration: [String: Any]?,
+        rules: ProviderCaptureRules
+    ) {
         guard let configuration,
               let payload = data(
                   configuration[ProviderConfigurationKey.dnsProxyBootstrap]
@@ -623,7 +626,11 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
         else {
             return
         }
-        _ = DNSProxyRuntimeRegistry.shared.prepare(bootstrap)
+        let snapshot = configuration[ProviderConfigurationKey.captureConfigurationSnapshot] as? Data
+        DNSProxyRuntimeRegistry.shared.prepare(
+            bootstrap,
+            sharing: snapshot == bootstrap.encodedCaptureSnapshot ? rules : nil
+        )
     }
 
     private static func data(_ value: Any?) -> Data? {

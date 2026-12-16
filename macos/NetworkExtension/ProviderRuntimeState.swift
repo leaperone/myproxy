@@ -1,5 +1,21 @@
+#if !MYPROXY_SHARED_TESTS
 import MyproxyNetworkShared
+#endif
 import Foundation
+
+/// The two providers can share immutable rule indexes, but never listener credentials.
+final class ProviderCaptureRules: Sendable {
+    let prepared: PreparedCaptureConfiguration
+    let byIdentifier: [String: CaptureRule]
+
+    init(_ snapshot: Data?) {
+        let result = CaptureConfigurationSnapshotLoader().load(snapshot)
+        prepared = PreparedCaptureConfiguration(result)
+        byIdentifier = Dictionary(
+            uniqueKeysWithValues: result.snapshot?.rules.map { ($0.id, $0) } ?? []
+        )
+    }
+}
 
 /// Small, lock-protected lifecycle state shared by provider callbacks.
 /// NetworkExtension may invoke callbacks on different queues, so the state must

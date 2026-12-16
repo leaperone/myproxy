@@ -1,5 +1,7 @@
 import Foundation
+#if !MYPROXY_SHARED_TESTS
 import MyproxyNetworkShared
+#endif
 
 struct ProviderControlResponse: Codable, Sendable {
     let protocolVersion: Int
