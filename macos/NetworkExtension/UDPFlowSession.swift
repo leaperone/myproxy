@@ -640,7 +640,7 @@ final class UDPFlowSession: @unchecked Sendable {
         if profile == .dns {
             record.dnsTransactions.recordQuery(payload)
         }
-        conversation.send(payload) { [weak self, weak record] error in
+        conversation.send(payload) { [weak self, weak record, byteCount = payload.count] error in
             guard let self, !self.finished, let record,
                   self.records[record.key] === record else { return }
             record.sendInFlight = false
@@ -657,7 +657,7 @@ final class UDPFlowSession: @unchecked Sendable {
                 let keep = record.pendingPayloads.capacity <= Limits.sliceShrinkCapacityThreshold
                 record.pendingPayloads.removeAll(keepingCapacity: keep)
             }
-            self.releaseOutbound(bytes: payload.count)
+            self.releaseOutbound(bytes: byteCount)
             self.resetIdleTimeout(for: record)
             self.drain(record)
             self.readFromFlowIfPossible()
@@ -1169,7 +1169,7 @@ private final class DirectUDPConversation: UDPConversation, @unchecked Sendable 
             content: payload,
             contentContext: .defaultMessage,
             isComplete: true,
-            completion: .contentProcessed { [weak self] error in
+            completion: .contentProcessed { [weak self, byteCount = payload.count] error in
                 guard let self else { return }
                 if let error {
                     let failure = UDPFlowSessionError.directConnectionFailed(
@@ -1179,7 +1179,7 @@ private final class DirectUDPConversation: UDPConversation, @unchecked Sendable 
                     self.fail(failure, stage: .relaying)
                     return
                 }
-                self.byteLedger.recordUpstreamAccepted(payload.count)
+                self.byteLedger.recordUpstreamAccepted(byteCount)
                 self.uploadDatagrams = Self.increment(self.uploadDatagrams)
                 self.lastPayloadAt = Date()
                 self.report(.relaying)

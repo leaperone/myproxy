@@ -260,7 +260,7 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
                 }
                 connection.send(
                     content: data,
-                    completion: .contentProcessed { [weak self] error in
+                    completion: .contentProcessed { [weak self, byteCount = data.count] error in
                         guard let self else { return }
                         if let error {
                             self.finish(error: DirectTCPFlowRelayError.upstreamFailed(
@@ -268,7 +268,7 @@ final class DirectTCPFlowRelay: @unchecked Sendable {
                             ))
                         } else if !self.finished {
                             self.backpressureState.end(.appToUpstream)
-                            self.byteLedger.recordUpstreamAccepted(data.count)
+                            self.byteLedger.recordUpstreamAccepted(byteCount)
                             self.resetIdleTimeout()
                             self.report(.relaying)
                             self.readFromFlow()
