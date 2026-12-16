@@ -120,6 +120,53 @@ struct NetworkSharedTests {
     static func main() {
         var run = TestRun()
 
+        run.test("rejected_control_requests_leave_capture_unchanged") {
+            let runtime = ProviderRuntimeState(providerName: "test")
+            runtime.start(configuration: ["revision": 3, "captureEnabled": true])
+            var changes = 0
+            func apply(_ command: ProviderControlCommand, _ revision: UInt64) -> Bool {
+                runtime.apply(ProviderControlRequest(
+                    command: command, revision: revision, captureEnabled: true
+                )) { changes += 1 }.accepted
+            }
+            try expect(!apply(.quiesce, 3), "stale quiesce rejected")
+            try expect(runtime.snapshot().captureEnabled, "still capturing")
+            try expect(apply(.quiesce, 4), "new revision")
+            try expect(!apply(.applyConfiguration, 3), "wrong pending revision")
+            try expect(apply(.applyConfiguration, 4), "matching apply")
+            runtime.stop()
+            try expect(!apply(.quiesce, 5), "late quiesce after stop")
+            try expect(!apply(.applyConfiguration, 5), "late apply after stop")
+            try expectEqual(changes, 2, "only accepted changes reached the coordinator")
+        }
+
+        run.test("dns_shares_only_current_rules_without_extending_their_lifetime") {
+            let registry = DNSProxyRuntimeRegistry()
+            let proxy = try MihomoRouteProxyEndpoint(
+                route: .profileRules, host: "127.0.0.1", port: 12345
+            )
+            let bytes = try JSONEncoder().encode(CaptureConfigurationSnapshot(revision: 1, rules: []))
+            let current = try DNSProxyBootstrapConfiguration(
+                revision: 1, activationIdentifier: UUID(), profileRulesProxy: proxy,
+                encodedCaptureSnapshot: bytes
+            )
+            let other = try DNSProxyBootstrapConfiguration(
+                revision: 1, activationIdentifier: current.activationIdentifier,
+                profileRulesProxy: proxy, encodedCaptureSnapshot: Data()
+            )
+            var rules: ProviderCaptureRules? = ProviderCaptureRules(bytes)
+            try expect(registry.prepare(current, sharing: rules), "stage rules")
+            try expect(registry.prepare(current), "repeat without a rule reference")
+            try expect(registry.rules(for: current) === rules, "reuse staged indexes")
+            try expect(registry.rules(for: other) == nil, "different bytes with the same identity")
+            let id = registry.registerLiveUpdater { _ in false }
+            try expect(!registry.prepare(other), "rejected update")
+            registry.unregisterLiveUpdater(id)
+            try expect(registry.rules(for: current) === rules, "rollback restores indexes")
+            rules = nil
+            try expect(registry.rules(for: current) == nil, "registry does not retain rules")
+        }
+
         run.test("relay_log_batch_preserves_totals_across_writer_stalls") {
             let batch = RelayLogBatch<Int>()
             try expect(batch.record(0), "schedule the first write")

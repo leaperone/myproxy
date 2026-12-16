@@ -128,15 +128,31 @@ enum MihomoRouteAvailabilityPolicy {
 }
 
 final class NetworkExtensionFlowDecisionCoordinator: @unchecked Sendable {
-    private struct State: Sendable {
-        var revision: UInt64 = 0
-        var captureEnabled = false
-        var preparedConfiguration = PreparedCaptureConfiguration(
-            .failOpen(.missingEncodedSnapshot)
-        )
-        var mihomoSOCKSConfigurations: [MihomoRoute: ProviderSOCKSConfiguration] = [:]
-        var availableMihomoRoutes: Set<MihomoRoute> = []
-        var rulesByIdentifier: [String: CaptureRule] = [:]
+    struct State: Sendable {
+        fileprivate let revision: UInt64
+        fileprivate var captureEnabled: Bool
+        fileprivate var stopped = false
+        let rules: ProviderCaptureRules
+        fileprivate let mihomoSOCKSConfigurations: [MihomoRoute: ProviderSOCKSConfiguration]
+        fileprivate let availableMihomoRoutes: Set<MihomoRoute>
+
+        init(
+            revision: UInt64 = 0,
+            captureEnabled: Bool = false,
+            rules: ProviderCaptureRules = ProviderCaptureRules(nil),
+            routeCatalog: [MihomoRoute: ProviderSOCKSConfiguration] = [:]
+        ) {
+            self.revision = revision
+            self.captureEnabled = captureEnabled
+            self.rules = rules
+            self.mihomoSOCKSConfigurations = routeCatalog
+            self.availableMihomoRoutes = Set(routeCatalog.keys)
+        }
+
+        var isValid: Bool {
+            !captureEnabled || (rules.prepared.loadResult.snapshot != nil
+                && mihomoSOCKSConfigurations[.profileRules] != nil)
+        }
     }
 
     private let lock = NSLock()
@@ -147,31 +163,34 @@ final class NetworkExtensionFlowDecisionCoordinator: @unchecked Sendable {
     private let decisionAdapter = FlowTrafficDecisionAdapter()
     private var state = State()
 
-    func load(configuration: [String: Any]?) {
-        let captureEnabled = Self.bool(
-            configuration?[ProviderConfigurationKey.captureEnabled]
-        ) ?? false
-        let encodedSnapshot = configuration?[
-            ProviderConfigurationKey.captureConfigurationSnapshot
-        ] as? Data
-        let loadResult = CaptureConfigurationSnapshotLoader().load(encodedSnapshot)
-        // Compile destination indexes once per provider configuration load,
-        // never once per intercepted connection.
-        let preparedConfiguration = PreparedCaptureConfiguration(loadResult)
-
-        lock.lock()
-        state.revision = Self.uint64(configuration?[ProviderConfigurationKey.revision]) ?? 0
-        state.captureEnabled = captureEnabled
-        state.preparedConfiguration = preparedConfiguration
-        let routeCatalog = ProviderSOCKSConfiguration.routeCatalog(
-            providerConfiguration: configuration
-        ) ?? [:]
-        state.mihomoSOCKSConfigurations = routeCatalog
-        state.availableMihomoRoutes = Set(routeCatalog.keys)
-        state.rulesByIdentifier = Dictionary(
-            uniqueKeysWithValues: loadResult.snapshot?.rules.map { ($0.id, $0) } ?? []
+    static func prepare(configuration: [String: Any]?) -> State {
+        State(
+            revision: Self.uint64(configuration?[ProviderConfigurationKey.revision]) ?? 0,
+            captureEnabled: Self.bool(configuration?[ProviderConfigurationKey.captureEnabled]) ?? false,
+            rules: ProviderCaptureRules(
+                configuration?[ProviderConfigurationKey.captureConfigurationSnapshot] as? Data
+            ),
+            routeCatalog: ProviderSOCKSConfiguration.routeCatalog(
+                providerConfiguration: configuration
+            ) ?? [:]
         )
+    }
+
+    /// Keep destruction of the previous indexes outside the flow admission lock.
+    @discardableResult
+    func install(_ prepared: State) -> State {
+        lock.lock()
+        let previous = state
+        state = prepared
         lock.unlock()
+        return previous
+    }
+
+    @discardableResult
+    func reset() -> State {
+        var empty = State()
+        empty.stopped = true
+        return install(empty)
     }
 
     func quiesce() {
@@ -188,20 +207,6 @@ final class NetworkExtensionFlowDecisionCoordinator: @unchecked Sendable {
         case .critical: cap = 32
         }
         identityCache.trimForMemoryPressure(maximumIdentities: cap)
-    }
-
-    func validates(configuration: [String: Any]) -> Bool {
-        let captureEnabled = Self.bool(
-            configuration[ProviderConfigurationKey.captureEnabled]
-        ) ?? false
-        guard captureEnabled else { return true }
-        let snapshot = CaptureConfigurationSnapshotLoader().load(
-            configuration[ProviderConfigurationKey.captureConfigurationSnapshot] as? Data
-        )
-        guard case .loaded = snapshot else { return false }
-        return ProviderSOCKSConfiguration.routeCatalog(
-            providerConfiguration: configuration
-        ) != nil
     }
 
     func planTCPFlow(_ flow: NEAppProxyTCPFlow) -> TCPFlowInterceptionPlan {
@@ -266,7 +271,7 @@ final class NetworkExtensionFlowDecisionCoordinator: @unchecked Sendable {
             proxy: routePlan?.proxy,
             unavailableFallback: unavailableFallbackRequested(
                 by: outcome.decision,
-                rulesByIdentifier: currentState.rulesByIdentifier
+                rulesByIdentifier: currentState.rules.byIdentifier
             ),
             activity: outcome.activity
         )
@@ -331,8 +336,8 @@ final class NetworkExtensionFlowDecisionCoordinator: @unchecked Sendable {
             if start < end {
                 lock.lock()
                 let fastFalse = state.captureEnabled
-                    && state.preparedConfiguration.loadResult.snapshot != nil
-                    && !state.preparedConfiguration.hasEnabledUnconstrainedDirectRule
+                    && state.rules.prepared.loadResult.snapshot != nil
+                    && !state.rules.prepared.hasEnabledUnconstrainedDirectRule
                 lock.unlock()
                 if fastFalse {
                     return false
@@ -351,7 +356,7 @@ final class NetworkExtensionFlowDecisionCoordinator: @unchecked Sendable {
         case (.failOpen, _):
             return true
         case let (.direct, .rule(.matchedRule(identifier))):
-            return currentState.rulesByIdentifier[identifier]?.destinations.isEmpty == true
+            return currentState.rules.byIdentifier[identifier]?.destinations.isEmpty == true
         default:
             return false
         }
@@ -432,7 +437,10 @@ final class NetworkExtensionFlowDecisionCoordinator: @unchecked Sendable {
         _ flow: NEAppProxyUDPFlow,
         destination: SOCKS5Endpoint,
         parentFlowIdentifier: UUID
-    ) -> UDPFlowInterceptionPlan {
+    ) -> UDPFlowInterceptionPlan? {
+        let current = snapshotState()
+        // Cancellation is queued. Never turn a late datagram into a new Direct relay.
+        guard !current.stopped else { return nil }
         let endpoint = FlowRemoteEndpoint(
             host: destination.address.ipAddress?.presentation
                 ?? destination.address.domain
@@ -442,7 +450,7 @@ final class NetworkExtensionFlowDecisionCoordinator: @unchecked Sendable {
         return planUDPFlow(
             flow: flow,
             endpoint: endpoint,
-            state: snapshotState(),
+            state: current,
             parentFlowIdentifier: parentFlowIdentifier,
             // An NE UDP flow's remoteHostname describes its initial target and
             // must not leak into later per-datagram destination decisions.
@@ -468,7 +476,7 @@ final class NetworkExtensionFlowDecisionCoordinator: @unchecked Sendable {
     func failOpen(_ failure: FlowContextConversionFailure) -> FlowTrafficDecision {
         let currentState = snapshotState()
         return decisionAdapter.decide(
-            preparedConfiguration: currentState.preparedConfiguration,
+            preparedConfiguration: currentState.rules.prepared,
             context: .failOpen(failure),
             captureEnabled: currentState.captureEnabled,
             mihomoAvailable: false
@@ -510,7 +518,7 @@ final class NetworkExtensionFlowDecisionCoordinator: @unchecked Sendable {
             isTrustedMyproxyComponent: isTrustedMyproxyComponent
         )
         let preliminaryDecision = decisionAdapter.decide(
-            preparedConfiguration: currentState.preparedConfiguration,
+            preparedConfiguration: currentState.rules.prepared,
             context: context,
             captureEnabled: currentState.captureEnabled,
             mihomoAvailable: !currentState.mihomoSOCKSConfigurations.isEmpty
@@ -518,7 +526,7 @@ final class NetworkExtensionFlowDecisionCoordinator: @unchecked Sendable {
         return MihomoRouteAvailabilityPolicy.resolve(
             preliminaryDecision,
             availableRoutes: currentState.availableMihomoRoutes,
-            rulesByIdentifier: currentState.rulesByIdentifier
+            rulesByIdentifier: currentState.rules.byIdentifier
         )
     }
 
@@ -559,7 +567,7 @@ final class NetworkExtensionFlowDecisionCoordinator: @unchecked Sendable {
             isTrustedMyproxyComponent: isTrustedMyproxyComponent
         )
         let preliminaryDecision = decisionAdapter.decide(
-            preparedConfiguration: currentState.preparedConfiguration,
+            preparedConfiguration: currentState.rules.prepared,
             context: context,
             captureEnabled: currentState.captureEnabled,
             mihomoAvailable: !currentState.mihomoSOCKSConfigurations.isEmpty
@@ -567,7 +575,7 @@ final class NetworkExtensionFlowDecisionCoordinator: @unchecked Sendable {
         let decision = MihomoRouteAvailabilityPolicy.resolve(
             preliminaryDecision,
             availableRoutes: currentState.availableMihomoRoutes,
-            rulesByIdentifier: currentState.rulesByIdentifier
+            rulesByIdentifier: currentState.rules.byIdentifier
         )
         return FlowDecisionOutcome(
             decision: decision,
@@ -631,7 +639,7 @@ final class NetworkExtensionFlowDecisionCoordinator: @unchecked Sendable {
             proxy: routePlan?.proxy,
             unavailableFallback: unavailableFallbackRequested(
                 by: outcome.decision,
-                rulesByIdentifier: currentState.rulesByIdentifier
+                rulesByIdentifier: currentState.rules.byIdentifier
             ),
             activity: outcome.activity
         )
@@ -671,7 +679,7 @@ final class NetworkExtensionFlowDecisionCoordinator: @unchecked Sendable {
         }
         let configuredAction = actionRequested(
             by: decision,
-            rulesByIdentifier: state.rulesByIdentifier
+            rulesByIdentifier: state.rules.byIdentifier
         )
         let terminal: Bool = switch decision.disposition {
         case .mihomo: false

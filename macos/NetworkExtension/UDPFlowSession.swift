@@ -120,7 +120,7 @@ final class UDPFlowSession: @unchecked Sendable {
     private var queue: DispatchQueue { stripeLease.queue }
     private let queryScope: @Sendable (Data) -> DNSQueryScope?
     private let conversationKey: @Sendable (SOCKS5Endpoint, DNSQueryScope?) -> UDPConversationKey
-    private let planner: @Sendable (UDPConversationKey) -> UDPFlowInterceptionPlan
+    private let planner: @Sendable (UDPConversationKey) -> UDPFlowInterceptionPlan?
     private let activitySink: @Sendable (AppRoutingActivity) -> Void
     private let observerFactory:
         @Sendable (UUID) -> @Sendable (AppRoutingRelaySnapshot) -> Void
@@ -152,7 +152,7 @@ final class UDPFlowSession: @unchecked Sendable {
         profile: UDPFlowSessionProfile = .general,
         queryScope: @escaping @Sendable (Data) -> DNSQueryScope?,
         conversationKey: @escaping @Sendable (SOCKS5Endpoint, DNSQueryScope?) -> UDPConversationKey,
-        planner: @escaping @Sendable (UDPConversationKey) -> UDPFlowInterceptionPlan,
+        planner: @escaping @Sendable (UDPConversationKey) -> UDPFlowInterceptionPlan?,
         activitySink: @escaping @Sendable (AppRoutingActivity) -> Void,
         observerFactory:
             @escaping @Sendable (UUID) -> @Sendable (AppRoutingRelaySnapshot) -> Void,
@@ -442,7 +442,7 @@ final class UDPFlowSession: @unchecked Sendable {
             remove(oldest, reportTerminal: true)
         }
 
-        let plan: UDPFlowInterceptionPlan
+        let plan: UDPFlowInterceptionPlan?
         if initialPlanAvailable,
            initialPlan.configurationRevision == key.revision,
            initialPlan.initialDestination == key.destination {
@@ -467,6 +467,10 @@ final class UDPFlowSession: @unchecked Sendable {
             plan = planner(key)
         }
 
+        guard let plan else {
+            registry?.releaseConversation()
+            throw UDPFlowSessionError.cancelled
+        }
         let record = ConversationRecord(key: key, plan: plan)
         if plan.activity.flowIdentifier == initialPlan.activity.flowIdentifier {
             parentHadConversation = true
@@ -1776,7 +1780,7 @@ final class UDPFlowSessionRegistry: @unchecked Sendable {
         profile: UDPFlowSessionProfile = .general,
         queryScope: @escaping @Sendable (Data) -> DNSQueryScope? = { _ in nil },
         conversationKey: @escaping @Sendable (SOCKS5Endpoint, DNSQueryScope?) -> UDPConversationKey,
-        planner: @escaping @Sendable (UDPConversationKey) -> UDPFlowInterceptionPlan,
+        planner: @escaping @Sendable (UDPConversationKey) -> UDPFlowInterceptionPlan?,
         activitySink: @escaping @Sendable (AppRoutingActivity) -> Void,
         observerFactory:
             @escaping @Sendable (UUID) -> @Sendable (AppRoutingRelaySnapshot) -> Void

@@ -144,13 +144,13 @@ final class DNSProxyProvider: NEDNSProxyProvider, @unchecked Sendable {
             )
             return
         }
-        flowDecisionCoordinator.load(configuration: dataPlane.routingConfiguration)
 
         do {
             let reporter = try DNSProxyRuntimeReporter(
                 revision: bootstrap.revision,
                 activationIdentifier: bootstrap.activationIdentifier
             )
+            flowDecisionCoordinator.install(dataPlane.routingConfiguration(for: bootstrap))
             let probe = MihomoUDPAssociationProbe()
             backendProbingSuspended = false
             self.reporter = reporter
@@ -213,6 +213,7 @@ final class DNSProxyProvider: NEDNSProxyProvider, @unchecked Sendable {
                 self.unregisterLiveUpdaterLocked()
                 self.reporter = nil
                 self.proxy = nil
+                self.flowDecisionCoordinator.reset()
                 self.upstreamResolvers = []
                 self.backendProbingSuspended = true
                 self.backendProbeGeneration &+= 1
@@ -240,6 +241,7 @@ final class DNSProxyProvider: NEDNSProxyProvider, @unchecked Sendable {
                 self.unregisterLiveUpdaterLocked()
                 self.reporter = nil
                 self.proxy = nil
+                self.flowDecisionCoordinator.reset()
                 self.upstreamResolvers = []
                 self.backendProbingSuspended = true
                 self.backendProbeGeneration &+= 1
@@ -309,8 +311,9 @@ final class DNSProxyProvider: NEDNSProxyProvider, @unchecked Sendable {
         unregisterLiveUpdaterLocked()
         proxy = nil
         upstreamResolvers = []
-        flowDecisionCoordinator.quiesce()
+        let previous = flowDecisionCoordinator.reset()
         backendProbeLock.unlock()
+        withExtendedLifetime(previous) {}
         timer?.setEventHandler {}
         timer?.cancel()
         cancelBackendProbeConfirmationTimer(confirmationTimer)
@@ -809,10 +812,8 @@ final class DNSProxyProvider: NEDNSProxyProvider, @unchecked Sendable {
     private func applyLiveBootstrap(
         _ bootstrap: DNSProxyBootstrapConfiguration
     ) -> Bool {
-        guard let dataPlane = Self.dataPlaneConfiguration(for: bootstrap) else {
-            return false
-        }
-        guard bootstrap.revision > runtime.snapshot().revision else {
+        guard bootstrap.revision > runtime.snapshot().revision,
+              let dataPlane = Self.dataPlaneConfiguration(for: bootstrap) else {
             return false
         }
         let newReporter: DNSProxyRuntimeReporter
@@ -831,7 +832,8 @@ final class DNSProxyProvider: NEDNSProxyProvider, @unchecked Sendable {
         }
 
         backendProbeLock.lock()
-        guard reporter != nil, proxy != nil, !backendProbingSuspended else {
+        guard reporter != nil, proxy != nil, !backendProbingSuspended,
+              bootstrap.revision > flowDecisionCoordinator.currentRevision() else {
             backendProbeLock.unlock()
             newReporter.stop(category: .cancelled)
             return false
@@ -840,7 +842,7 @@ final class DNSProxyProvider: NEDNSProxyProvider, @unchecked Sendable {
         // same provider lifecycle critical section. New flows block while the
         // data plane is replaced; existing relays retain the proxy and
         // reporter captured when they started.
-        flowDecisionCoordinator.load(configuration: dataPlane.routingConfiguration)
+        let previous = flowDecisionCoordinator.install(dataPlane.routingConfiguration(for: bootstrap))
         backendProbeGeneration &+= 1
         consecutiveBackendProbeFailures = 0
         let previousTimer = backendProbeTimer
@@ -859,6 +861,7 @@ final class DNSProxyProvider: NEDNSProxyProvider, @unchecked Sendable {
         )
         backendProbeLock.unlock()
 
+        withExtendedLifetime(previous) {}
         previousTimer?.setEventHandler {}
         previousTimer?.cancel()
         cancelBackendProbeConfirmationTimer(previousConfirmationTimer)
@@ -874,8 +877,20 @@ final class DNSProxyProvider: NEDNSProxyProvider, @unchecked Sendable {
 
     private struct DataPlaneConfiguration {
         let proxy: ProviderSOCKSConfiguration
-        let routingConfiguration: [String: Any]
+        let routeCatalog: [MihomoRoute: ProviderSOCKSConfiguration]
+        let sharedRules: ProviderCaptureRules?
         let upstreamResolvers: [SOCKS5Endpoint]
+
+        func routingConfiguration(
+            for bootstrap: DNSProxyBootstrapConfiguration
+        ) -> NetworkExtensionFlowDecisionCoordinator.State {
+            .init(
+                revision: bootstrap.revision,
+                captureEnabled: true,
+                rules: sharedRules ?? ProviderCaptureRules(bootstrap.encodedCaptureSnapshot),
+                routeCatalog: routeCatalog
+            )
+        }
     }
 
     private static func dataPlaneConfiguration(
@@ -894,20 +909,12 @@ final class DNSProxyProvider: NEDNSProxyProvider, @unchecked Sendable {
             proxyCatalog[endpoint.route] = configuration
         }
         guard proxyCatalog[.profileRules] != nil,
-              let catalogData = try? MihomoRouteProxyCatalog.encode(routeEndpoints)
+              (try? MihomoRouteProxyCatalog.encode(routeEndpoints)) != nil
         else { return nil }
-        var routingConfiguration: [String: Any] = [
-            ProviderConfigurationKey.revision: NSNumber(value: bootstrap.revision),
-            ProviderConfigurationKey.captureEnabled: NSNumber(value: true),
-            ProviderConfigurationKey.mihomoRouteProxyCatalog: catalogData,
-        ]
-        if let snapshot = bootstrap.encodedCaptureSnapshot {
-            routingConfiguration[ProviderConfigurationKey.captureConfigurationSnapshot] =
-                snapshot
-        }
         return DataPlaneConfiguration(
             proxy: proxy,
-            routingConfiguration: routingConfiguration,
+            routeCatalog: proxyCatalog,
+            sharedRules: DNSProxyRuntimeRegistry.shared.rules(for: bootstrap),
             upstreamResolvers: DNSProxyUpstreamResolver.resolved(
                 bootstrap.upstreamResolvers
             ).compactMap(DNSProxyUpstreamResolver.endpoint(for:))
