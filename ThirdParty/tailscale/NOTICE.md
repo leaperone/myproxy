@@ -3,7 +3,7 @@
 This project bundles the open-source Tailscale `tailscaled` daemon and `tailscale` CLI as separate processes.
 
 - Source: https://github.com/tailscale/tailscale
-- Version: v1.104.7 (`TAILSCALE_VERSION` in `scripts/fetch-tailscale.sh`)
+- Version: v1.106.6 (`TAILSCALE_VERSION` in `scripts/fetch-tailscale.sh`)
 - Build: `scripts/fetch-tailscale.sh`
 
 ```text

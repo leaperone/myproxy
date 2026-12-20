@@ -2,7 +2,7 @@
 # Build the pinned open-source tailscaled and tailscale CLI for the bundled node.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-ver="${TAILSCALE_VERSION:-v1.104.7}"
+ver="${TAILSCALE_VERSION:-v1.106.6}"
 out="resources/tailscale"
 
 built_version() {
