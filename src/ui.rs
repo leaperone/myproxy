@@ -11,7 +11,7 @@ use gpui_kit::component::button::{
     ToggleVariants as _,
 };
 use gpui_kit::component::dialog::{Cancel, Confirm, DialogButtonProps, DialogFooter};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
@@ -1656,14 +1656,18 @@ impl AppView {
         let member_query =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索所有组的节点…"));
         cx.observe(&rule_query, |_, _, cx| cx.notify()).detach();
-        cx.observe(&global_query, |this, _, cx| {
-            this.global_limit = 36;
-            cx.notify();
+        cx.observe(&global_query, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&global_query, |this, _, event: &InputEvent, _| {
+            if matches!(event, InputEvent::Change) {
+                this.global_limit = 36;
+            }
         })
         .detach();
-        cx.observe(&member_query, |this, _, cx| {
-            this.member_limits.clear();
-            cx.notify();
+        cx.observe(&member_query, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&member_query, |this, _, event: &InputEvent, _| {
+            if matches!(event, InputEvent::Change) {
+                this.member_limits.clear();
+            }
         })
         .detach();
         let activation_observer = cx.observe_window_activation(window, |this, window, cx| {
@@ -2247,10 +2251,10 @@ impl AppView {
             Ok(groups) => {
                 let changed = self.proxy_groups != groups || self.proxy_error.is_some();
                 if !self.member_limits.is_empty() {
-                    let live_names: HashSet<&str> =
-                        groups.iter().map(|g| g.name.as_str()).collect();
+                    let group_ids: HashSet<&str> =
+                        self.strategy.groups.iter().map(|g| g.id.as_str()).collect();
                     self.member_limits
-                        .retain(|name, _| live_names.contains(name.as_str()));
+                        .retain(|id, _| group_ids.contains(id.as_str()));
                 }
                 self.proxy_groups = groups;
                 self.proxy_error = None;
