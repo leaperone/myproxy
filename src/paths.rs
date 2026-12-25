@@ -126,6 +126,10 @@ pub fn onboard_path() -> Result<PathBuf> {
     Ok(data_dir()?.join("onboard.json"))
 }
 
+pub fn traffic_db_path() -> Result<PathBuf> {
+    Ok(data_dir()?.join("traffic.sqlite3"))
+}
+
 /// State directory, LocalAPI socket, pid file, and log of the embedded tailscaled.
 pub fn tailscale_dir() -> Result<PathBuf> {
     static CREATED: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();

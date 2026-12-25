@@ -18,6 +18,7 @@ pub mod supervisor;
 pub mod system_proxy;
 pub mod tailscale;
 pub mod theme_ext;
+pub mod traffic;
 pub mod updates;
 
 pub use strategy::{

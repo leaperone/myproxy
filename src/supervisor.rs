@@ -696,6 +696,16 @@ impl Supervisor {
             .is_some_and(|runtime| runtime.strategy.system_extension)
     }
 
+    /// Returns the PID of the running mihomo core process, if known.
+    pub fn core_pid(&self) -> Option<i32> {
+        if let Ok(slot) = self.child.lock() {
+            if let Some(child) = slot.as_ref() {
+                return Some(child.id() as i32);
+            }
+        }
+        read_pid_file()
+    }
+
     /// Updates whether the desktop window is currently visible/active and wakes
     /// the background scheduler when visibility resumes.
     pub fn set_ui_visible(visible: bool) {
