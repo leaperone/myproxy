@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use myproxy::catalog;
 use myproxy::controller;
 use myproxy::host_control::{self, Request, Snapshot};
@@ -9,8 +9,14 @@ use myproxy::strategy::{
     self, InboundMode, Matcher, RoutingProfile, Strategy, SubscriptionPatch, GLOBAL_GROUP,
 };
 use myproxy::supervisor::Supervisor;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use myproxy::tailscale::TailscaleState;
+use myproxy::traffic::model::{
+    format_short_utc, now_unix_secs, parse_duration_secs, parse_timestamp, AgentKind,
+    ConnectionRecord, ConnectionSort, GroupBy, Inbound, SummaryRow, TimeRange, Timeline,
+    TrafficFilter,
+};
+use myproxy::traffic::store::TrafficReader;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Parser)]
 #[command(name = "myproxyctl", version = myproxy::updates::VERSION, about = "Configure myproxy without the window")]
@@ -109,6 +115,87 @@ enum Commands {
     /// Write status, resource use, and log tails to one file. Omit the path to use Downloads.
     Diag {
         path: Option<std::path::PathBuf>,
+    },
+    /// Query recorded traffic history (read-only; never launches the Host).
+    Traffic {
+        #[command(subcommand)]
+        cmd: TrafficCmd,
+    },
+}
+
+#[derive(Args, Debug, Clone)]
+struct TrafficRangeArgs {
+    /// Relative lookback window (e.g. 15m, 24h, 7d). Ignored if --from is set.
+    #[arg(long)]
+    since: Option<String>,
+    /// Range start (RFC3339, unix epoch seconds, 'now', or '-<duration>').
+    #[arg(long)]
+    from: Option<String>,
+    /// Range end (RFC3339, unix epoch seconds, 'now', or '-<duration>'). Defaults to now.
+    #[arg(long)]
+    to: Option<String>,
+}
+
+#[derive(Args, Debug, Clone)]
+struct TrafficFilterArgs {
+    /// Filter by app key or display label.
+    #[arg(long)]
+    app: Option<String>,
+    /// Filter by agent (claude, codex, agy, cursor, gemini, ...).
+    #[arg(long)]
+    agent: Option<String>,
+    /// Filter by destination host (exact, or leading '.domain' / '*.domain' for suffix).
+    #[arg(long)]
+    host: Option<String>,
+    /// Filter by outbound proxy chain.
+    #[arg(long)]
+    chain: Option<String>,
+    /// Filter by inbound (mixed, extension, other).
+    #[arg(long)]
+    inbound: Option<String>,
+}
+
+#[derive(Subcommand, Debug)]
+enum TrafficCmd {
+    /// Aggregate traffic by app, agent, host, chain, or inbound.
+    Summary {
+        #[command(flatten)]
+        range: TrafficRangeArgs,
+        #[arg(long, default_value = "app")]
+        by: String,
+        #[command(flatten)]
+        filter: TrafficFilterArgs,
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    /// Time-series traffic buckets with top-N series and unattributed delta.
+    Timeline {
+        #[command(flatten)]
+        range: TrafficRangeArgs,
+        /// Bucket width (e.g. 1m, 5m, 1h). Defaults automatically to range span.
+        #[arg(long)]
+        bucket: Option<String>,
+        #[arg(long, default_value = "app")]
+        by: String,
+        #[arg(long, default_value_t = 5)]
+        top: usize,
+        #[command(flatten)]
+        filter: TrafficFilterArgs,
+    },
+    /// List recorded connections overlapping a time range or active at a timestamp.
+    Connections {
+        #[command(flatten)]
+        range: TrafficRangeArgs,
+        /// Inspect connections active at one point in time (RFC3339 or unix epoch).
+        #[arg(long)]
+        at: Option<String>,
+        #[command(flatten)]
+        filter: TrafficFilterArgs,
+        /// Sort order: bytes or start.
+        #[arg(long, default_value = "bytes")]
+        sort: String,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
     },
 }
 
@@ -266,6 +353,7 @@ fn run(cli: Cli) -> Result<()> {
                 "diag",
                 "log",
                 "monitor",
+                "traffic",
             ];
             emit(
                 json,
@@ -1096,6 +1184,7 @@ fn run(cli: Cli) -> Result<()> {
                 format!("wrote {}", path.display()),
             );
         }
+        Commands::Traffic { cmd } => run_traffic(json, cmd)?,
         Commands::Export { path } => {
             let strategy = Strategy::load()?;
             let path = match path {
@@ -1293,4 +1382,406 @@ fn infer_name(_url: &str) -> String {
         "subscription-{}",
         &uuid::Uuid::new_v4().simple().to_string()[..8]
     )
+}
+
+fn resolve_traffic_range(
+    args: &TrafficRangeArgs,
+    default_since: &str,
+    now_unix: i64,
+) -> Result<TimeRange> {
+    let to = match args.to.as_deref() {
+        Some(raw) => parse_timestamp(raw, now_unix)?,
+        None => now_unix,
+    };
+    let from = if let Some(raw) = args.from.as_deref() {
+        parse_timestamp(raw, now_unix)?
+    } else {
+        let since_raw = args.since.as_deref().unwrap_or(default_since);
+        let secs = parse_duration_secs(since_raw)?;
+        to.saturating_sub(secs)
+    };
+    TimeRange::new(from, to)
+}
+
+fn resolve_traffic_filter(args: &TrafficFilterArgs) -> Result<TrafficFilter> {
+    let agent = match args.agent.as_deref() {
+        Some(raw) => Some(
+            AgentKind::from_str_loose(raw)
+                .ok_or_else(|| anyhow::anyhow!("unknown agent '{raw}'"))?,
+        ),
+        None => None,
+    };
+    let inbound = match args.inbound.as_deref() {
+        Some(raw) => Some(
+            Inbound::from_str_loose(raw)
+                .ok_or_else(|| anyhow::anyhow!("unknown inbound '{raw}' (expected mixed|extension|other)"))?,
+        ),
+        None => None,
+    };
+    Ok(TrafficFilter {
+        app: args.app.clone(),
+        agent,
+        host: args.host.clone(),
+        chain: args.chain.clone(),
+        inbound,
+    })
+}
+
+fn default_bucket_secs(range: TimeRange) -> i64 {
+    let span = range.to.saturating_sub(range.from);
+    if span <= 3600 {
+        60
+    } else if span <= 86_400 {
+        300
+    } else {
+        3600
+    }
+}
+
+fn run_traffic(json: bool, cmd: TrafficCmd) -> Result<()> {
+    let now = now_unix_secs();
+    let db_path = paths::traffic_db_path()?;
+
+    match cmd {
+        TrafficCmd::Summary {
+            range,
+            by,
+            filter,
+            limit,
+        } => {
+            let group = GroupBy::from_str_loose(&by)?;
+            let range = resolve_traffic_range(&range, "24h", now)?;
+            let filter = resolve_traffic_filter(&filter)?;
+            let Some(reader) = TrafficReader::open(&db_path)? else {
+                emit(
+                    json,
+                    serde_json::json!([]),
+                    format!(
+                        "no traffic history database yet: {} (start myproxy to record traffic)",
+                        db_path.display()
+                    ),
+                );
+                return Ok(());
+            };
+            let rows = reader.summary(range, group, &filter, limit)?;
+            emit(json, serde_json::to_value(&rows)?, format_summary_table(&rows, group));
+        }
+        TrafficCmd::Timeline {
+            range,
+            bucket,
+            by,
+            top,
+            filter,
+        } => {
+            let group = GroupBy::from_str_loose(&by)?;
+            let range = resolve_traffic_range(&range, "24h", now)?;
+            let bucket_secs = match bucket.as_deref() {
+                Some(raw) => parse_duration_secs(raw)?,
+                None => default_bucket_secs(range),
+            };
+            let filter = resolve_traffic_filter(&filter)?;
+            let Some(reader) = TrafficReader::open(&db_path)? else {
+                emit(
+                    json,
+                    serde_json::to_value(Timeline::empty(bucket_secs))?,
+                    format!(
+                        "no traffic history database yet: {} (start myproxy to record traffic)",
+                        db_path.display()
+                    ),
+                );
+                return Ok(());
+            };
+            let timeline = reader.timeline(range, bucket_secs, group, top, &filter)?;
+            emit(json, serde_json::to_value(&timeline)?, format_timeline_table(&timeline));
+        }
+        TrafficCmd::Connections {
+            range,
+            at,
+            filter,
+            sort,
+            limit,
+        } => {
+            let range = if let Some(at_raw) = at.as_deref() {
+                let ts = parse_timestamp(at_raw, now)?;
+                TimeRange::new(ts, ts)?
+            } else {
+                resolve_traffic_range(&range, "1h", now)?
+            };
+            let filter = resolve_traffic_filter(&filter)?;
+            let sort = ConnectionSort::from_str_loose(&sort)?;
+            let Some(reader) = TrafficReader::open(&db_path)? else {
+                emit(
+                    json,
+                    serde_json::json!([]),
+                    format!(
+                        "no traffic history database yet: {} (start myproxy to record traffic)",
+                        db_path.display()
+                    ),
+                );
+                return Ok(());
+            };
+            let rows = reader.connections(range, &filter, sort, Some(limit))?;
+            emit(json, serde_json::to_value(&rows)?, format_connections_table(&rows));
+        }
+    }
+    Ok(())
+}
+
+fn format_table(headers: &[&str], rows: &[Vec<String>], right_align: &[bool]) -> String {
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.len()).collect();
+    for row in rows {
+        for (i, cell) in row.iter().enumerate() {
+            if i < widths.len() {
+                widths[i] = widths[i].max(cell.chars().count());
+            }
+        }
+    }
+
+    let mut out = String::new();
+    let format_line = |cols: &[String], widths: &[usize], right: &[bool]| -> String {
+        let mut line = String::new();
+        for (i, col) in cols.iter().enumerate() {
+            if i > 0 {
+                line.push_str("  ");
+            }
+            let w = widths[i];
+            let len = col.chars().count();
+            let pad = w.saturating_sub(len);
+            if *right.get(i).unwrap_or(&false) {
+                for _ in 0..pad {
+                    line.push(' ');
+                }
+                line.push_str(col);
+            } else {
+                line.push_str(col);
+                if i + 1 < cols.len() {
+                    for _ in 0..pad {
+                        line.push(' ');
+                    }
+                }
+            }
+        }
+        line
+    };
+
+    let header_cols: Vec<String> = headers.iter().map(|h| (*h).to_string()).collect();
+    out.push_str(&format_line(&header_cols, &widths, right_align));
+    for row in rows {
+        out.push('\n');
+        out.push_str(&format_line(row, &widths, right_align));
+    }
+    out
+}
+
+fn format_summary_table(rows: &[SummaryRow], group: GroupBy) -> String {
+    if rows.is_empty() {
+        return "no traffic recorded in range".into();
+    }
+    let primary = match group {
+        GroupBy::App => "APP",
+        GroupBy::Agent => "AGENT",
+        GroupBy::Host => "HOST",
+        GroupBy::Chain => "CHAIN",
+        GroupBy::Inbound => "INBOUND",
+    };
+    let show_agent_col = matches!(group, GroupBy::App);
+    if show_agent_col {
+        let table_rows: Vec<Vec<String>> = rows
+            .iter()
+            .map(|r| {
+                vec![
+                    r.label.clone(),
+                    r.agent.map(|a| a.as_str().to_string()).unwrap_or_else(|| "-".into()),
+                    controller::format_bytes(r.up),
+                    controller::format_bytes(r.down),
+                    controller::format_bytes(r.total_bytes()),
+                    r.connections.to_string(),
+                ]
+            })
+            .collect();
+        format_table(
+            &[primary, "AGENT", "UP", "DOWN", "TOTAL", "CONNS"],
+            &table_rows,
+            &[false, false, true, true, true, true],
+        )
+    } else {
+        let table_rows: Vec<Vec<String>> = rows
+            .iter()
+            .map(|r| {
+                vec![
+                    r.label.clone(),
+                    controller::format_bytes(r.up),
+                    controller::format_bytes(r.down),
+                    controller::format_bytes(r.total_bytes()),
+                    r.connections.to_string(),
+                ]
+            })
+            .collect();
+        format_table(
+            &[primary, "UP", "DOWN", "TOTAL", "CONNS"],
+            &table_rows,
+            &[false, true, true, true, true],
+        )
+    }
+}
+
+fn format_timeline_table(tl: &Timeline) -> String {
+    if tl.buckets.is_empty() {
+        return "no traffic buckets in range".into();
+    }
+    let mut table_rows: Vec<Vec<String>> = Vec::new();
+    for (idx, &ts) in tl.buckets.iter().enumerate() {
+        let mut up = 0u64;
+        let mut down = 0u64;
+        let mut top_parts: Vec<(u64, &str)> = Vec::new();
+        for s in &tl.series {
+            if let Some(pt) = s.points.get(idx) {
+                let sum = pt.up.saturating_add(pt.down);
+                if sum > 0 {
+                    up = up.saturating_add(pt.up);
+                    down = down.saturating_add(pt.down);
+                    top_parts.push((sum, s.label.as_str()));
+                }
+            }
+        }
+        let unattr = tl.unattributed.get(idx).copied().unwrap_or(myproxy::traffic::model::TimelinePoint {
+            ts,
+            up: 0,
+            down: 0,
+        });
+        let unattr_total = unattr.up.saturating_add(unattr.down);
+        if up == 0 && down == 0 && unattr_total == 0 {
+            continue;
+        }
+        top_parts.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        let breakdown = top_parts
+            .into_iter()
+            .take(3)
+            .map(|(b, label)| format!("{label}={}", controller::format_bytes(b)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        table_rows.push(vec![
+            format_short_utc(ts),
+            controller::format_bytes(up),
+            controller::format_bytes(down),
+            controller::format_bytes(unattr_total),
+            if breakdown.is_empty() { "-".into() } else { breakdown },
+        ]);
+    }
+    if table_rows.is_empty() {
+        return "no traffic recorded in range".into();
+    }
+    format_table(
+        &["BUCKET", "UP", "DOWN", "UNATTR", "TOP"],
+        &table_rows,
+        &[false, true, true, true, false],
+    )
+}
+
+fn format_connections_table(rows: &[ConnectionRecord]) -> String {
+    if rows.is_empty() {
+        return "no connections recorded in range".into();
+    }
+    let table_rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|r| {
+            let end = match r.ended_at {
+                Some(ts) => format_short_utc(ts),
+                None => "active".into(),
+            };
+            vec![
+                format_short_utc(r.started_at),
+                end,
+                r.app_label.clone(),
+                r.dest.clone(),
+                r.inbound.as_str().to_string(),
+                r.chain.clone(),
+                controller::format_bytes(r.up),
+                controller::format_bytes(r.down),
+                controller::format_bytes(r.total_bytes()),
+            ]
+        })
+        .collect();
+    format_table(
+        &["START", "END", "APP", "DEST", "INBOUND", "CHAIN", "UP", "DOWN", "TOTAL"],
+        &table_rows,
+        &[false, false, false, false, false, false, true, true, true],
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_traffic_cli_subcommands() {
+        let c1 = Cli::try_parse_from([
+            "myproxyctl",
+            "--json",
+            "traffic",
+            "summary",
+            "--since",
+            "24h",
+            "--by",
+            "agent",
+            "--limit",
+            "10",
+        ])
+        .unwrap();
+        assert!(c1.json);
+        match c1.command {
+            Commands::Traffic {
+                cmd: TrafficCmd::Summary { by, limit, .. },
+            } => {
+                assert_eq!(by, "agent");
+                assert_eq!(limit, Some(10));
+            }
+            _ => panic!("expected traffic summary"),
+        }
+
+        let c2 = Cli::try_parse_from([
+            "myproxyctl",
+            "traffic",
+            "timeline",
+            "--since",
+            "6h",
+            "--bucket",
+            "5m",
+            "--top",
+            "3",
+        ])
+        .unwrap();
+        match c2.command {
+            Commands::Traffic {
+                cmd: TrafficCmd::Timeline { bucket, top, .. },
+            } => {
+                assert_eq!(bucket.as_deref(), Some("5m"));
+                assert_eq!(top, 3);
+            }
+            _ => panic!("expected traffic timeline"),
+        }
+
+        let c3 = Cli::try_parse_from([
+            "myproxyctl",
+            "traffic",
+            "connections",
+            "--at",
+            "2026-12-25T15:00:00Z",
+            "--agent",
+            "claude",
+            "--limit",
+            "20",
+        ])
+        .unwrap();
+        match c3.command {
+            Commands::Traffic {
+                cmd: TrafficCmd::Connections { at, filter, limit, .. },
+            } => {
+                assert_eq!(at.as_deref(), Some("2026-12-25T15:00:00Z"));
+                assert_eq!(filter.agent.as_deref(), Some("claude"));
+                assert_eq!(limit, 20);
+            }
+            _ => panic!("expected traffic connections"),
+        }
+    }
 }

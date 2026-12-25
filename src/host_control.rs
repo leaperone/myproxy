@@ -471,6 +471,7 @@ pub fn start() -> Result<()> {
     {
         transport::start()?;
     }
+    crate::traffic::collector::start();
     Ok(())
 }
 
