@@ -2247,10 +2247,10 @@ impl AppView {
             Ok(groups) => {
                 let changed = self.proxy_groups != groups || self.proxy_error.is_some();
                 if !self.member_limits.is_empty() {
-                    let live_names: HashSet<&str> =
-                        groups.iter().map(|g| g.name.as_str()).collect();
+                    let group_ids: HashSet<&str> =
+                        self.strategy.groups.iter().map(|g| g.id.as_str()).collect();
                     self.member_limits
-                        .retain(|name, _| live_names.contains(name.as_str()));
+                        .retain(|id, _| group_ids.contains(id.as_str()));
                 }
                 self.proxy_groups = groups;
                 self.proxy_error = None;
