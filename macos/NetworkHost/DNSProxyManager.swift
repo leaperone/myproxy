@@ -52,12 +52,13 @@ actor AppleDNSProxyManager {
     /// `getaddrinfo` is the path NEDNSProxy actually intercepts. Each attempt
     /// uses a fresh name so mDNSResponder cannot deduplicate it onto an earlier
     /// stuck question.
-    func proveSystemResolver() async -> SystemDNSProbe {
+    func proveSystemResolver(while isCurrent: @Sendable () -> Bool) async -> SystemDNSProbe {
         var sawClear = false
         for attempt in 0..<4 {
             if attempt > 0 {
                 try? await Task.sleep(for: .milliseconds(400))
             }
+            guard isCurrent() else { return .unproven }
             switch await probeSystemResolverOnce() {
             case .intercepted:
                 return .intercepted

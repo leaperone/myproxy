@@ -405,7 +405,7 @@ private actor HostController {
             try intent.check()
             // Preferences and the SOCKS backend can both look ready while
             // getaddrinfo is still hung on a name-endpoint flow.
-            let probe = await dnsProxy.proveSystemResolver()
+            let probe = await dnsProxy.proveSystemResolver { intent.isCurrent }
             AppLog.info("ne-host", "system resolver probe=\(probe)")
             switch probe {
             case .intercepted, .clear:
