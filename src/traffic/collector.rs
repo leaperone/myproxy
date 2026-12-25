@@ -269,7 +269,9 @@ impl DeltaTracker {
     where
         F: FnOnce(&HashSet<u16>) -> HashMap<u16, AppIdentity>,
     {
-        // 1. Global totals delta (handles core restart / counter decrease).
+        // 1. Global totals delta (first tick of a fresh tracker establishes baselines only;
+        //    subsequent ticks handle core restart / counter decrease).
+        let is_baseline_tick = self.last_totals.is_none();
         let (total_up_delta, total_down_delta) = match self.last_totals {
             Some((prev_up, prev_down)) => {
                 let du = if snapshot.upload_total >= prev_up {
@@ -284,7 +286,7 @@ impl DeltaTracker {
                 };
                 (du, dd)
             }
-            None => (snapshot.upload_total, snapshot.download_total),
+            None => (0, 0),
         };
         self.last_totals = Some((snapshot.upload_total, snapshot.download_total));
 
@@ -412,8 +414,11 @@ impl DeltaTracker {
                         }
                     })
                     .unwrap_or_else(AppIdentity::unknown);
-                let du = conn.upload;
-                let dd = conn.download;
+                let (du, dd) = if is_baseline_tick {
+                    (0, 0)
+                } else {
+                    (conn.upload, conn.download)
+                };
                 let started_at = conn.start_unix().unwrap_or(now_unix);
 
                 if du > 0 || dd > 0 {
@@ -440,8 +445,8 @@ impl DeltaTracker {
                     inbound,
                     started_at,
                     ended_at: None,
-                    up: du,
-                    down: dd,
+                    up: conn.upload,
+                    down: conn.download,
                 });
 
                 self.active.insert(
@@ -449,8 +454,8 @@ impl DeltaTracker {
                     ActiveConn {
                         last_upload: conn.upload,
                         last_download: conn.download,
-                        cumulative_upload: du,
-                        cumulative_download: dd,
+                        cumulative_upload: conn.upload,
+                        cumulative_download: conn.download,
                         last_seen_unix: now_unix,
                         started_at,
                         identity: id,
@@ -719,7 +724,7 @@ mod tests {
     }
 
     #[test]
-    fn delta_accounting_handles_new_growth_reset_close_and_caching() {
+    fn delta_accounting_baselines_first_tick_then_tracks_growth_new_conns_reset_and_close() {
         let mut tracker = DeltaTracker::new();
         let ne = HashMap::new();
         let loopback_calls = Cell::new(0usize);
@@ -730,11 +735,18 @@ mod tests {
             path: "/Users/alice/.local/share/claude".into(),
             agent: Some(AgentKind::Claude),
         };
+        let codex_id = AppIdentity {
+            key: "node:@openai/codex".into(),
+            label: "@openai/codex".into(),
+            path: "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js".into(),
+            agent: Some(AgentKind::Codex),
+        };
 
-        // Tick 1: new loopback connection -> full counters count as delta; resolver called once.
+        // Tick 1 (baseline): pre-existing core totals + connection -> 0 totals delta and
+        // 0 bucket delta, while connection upsert preserves real current counters for replay.
         let snap1 = FullConnectionsSnapshot {
-            upload_total: 1000,
-            download_total: 4000,
+            upload_total: 10_000_000,
+            download_total: 40_000_000,
             connections: vec![sample_conn("c1", 800, 3500, "127.0.0.1", 51234)],
         };
         let t1 = tracker.process_tick(&snap1, 1_735_142_410, 7890, &ne, |ports| {
@@ -745,29 +757,51 @@ mod tests {
             m
         });
         assert_eq!(loopback_calls.get(), 1);
-        assert_eq!(t1.total_up_delta, 1000);
-        assert_eq!(t1.total_down_delta, 4000);
-        assert_eq!(t1.bucket_deltas.len(), 1);
-        assert_eq!(t1.bucket_deltas[0].app, claude_id.key);
-        assert_eq!(t1.bucket_deltas[0].up, 800);
-        assert_eq!(t1.bucket_deltas[0].down, 3500);
+        assert_eq!(t1.total_up_delta, 0);
+        assert_eq!(t1.total_down_delta, 0);
+        assert!(t1.bucket_deltas.is_empty());
+        assert_eq!(t1.upserts.len(), 1);
+        assert_eq!(t1.upserts[0].id, "c1");
+        assert_eq!(t1.upserts[0].app, claude_id.key);
+        assert_eq!(t1.upserts[0].up, 800);
+        assert_eq!(t1.upserts[0].down, 3500);
         assert!(t1.closes.is_empty());
 
-        // Tick 2: connection grows -> only delta recorded; cached identity means 0 loopback calls.
+        // Tick 2: c1 grows -> only delta recorded (cached identity, not re-resolved);
+        // c2 is newly seen on tick 2 -> counts its full counters.
         let snap2 = FullConnectionsSnapshot {
-            upload_total: 1500,
-            download_total: 6000,
-            connections: vec![sample_conn("c1", 1200, 5000, "127.0.0.1", 51234)],
+            upload_total: 10_000_700,
+            download_total: 40_002_500,
+            connections: vec![
+                sample_conn("c1", 1200, 5000, "127.0.0.1", 51234),
+                sample_conn("c2", 250, 900, "127.0.0.1", 51235),
+            ],
         };
-        let t2 = tracker.process_tick(&snap2, 1_735_142_412, 7890, &ne, |_| {
+        let t2 = tracker.process_tick(&snap2, 1_735_142_412, 7890, &ne, |ports| {
             loopback_calls.set(loopback_calls.get() + 1);
-            HashMap::new()
+            assert!(!ports.contains(&51234));
+            assert!(ports.contains(&51235));
+            let mut m = HashMap::new();
+            m.insert(51235, codex_id.clone());
+            m
         });
-        assert_eq!(loopback_calls.get(), 1);
-        assert_eq!(t2.total_up_delta, 500);
-        assert_eq!(t2.total_down_delta, 2000);
-        assert_eq!(t2.bucket_deltas[0].up, 400);
-        assert_eq!(t2.bucket_deltas[0].down, 1500);
+        assert_eq!(loopback_calls.get(), 2);
+        assert_eq!(t2.total_up_delta, 700);
+        assert_eq!(t2.total_down_delta, 2500);
+        let deltas_by_app: HashMap<&str, (u64, u64)> = t2
+            .bucket_deltas
+            .iter()
+            .map(|d| (d.app.as_str(), (d.up, d.down)))
+            .collect();
+        assert_eq!(deltas_by_app[claude_id.key.as_str()], (400, 1500));
+        assert_eq!(deltas_by_app[codex_id.key.as_str()], (250, 900));
+        let upserts_by_id: HashMap<&str, (u64, u64)> = t2
+            .upserts
+            .iter()
+            .map(|u| (u.id.as_str(), (u.up, u.down)))
+            .collect();
+        assert_eq!(upserts_by_id["c1"], (1200, 5000));
+        assert_eq!(upserts_by_id["c2"], (250, 900));
 
         // Tick 3: counter reset/decrease (e.g., core restarted) -> treat current as delta.
         let snap3 = FullConnectionsSnapshot {
@@ -778,8 +812,16 @@ mod tests {
         let t3 = tracker.process_tick(&snap3, 1_735_142_414, 7890, &ne, |_| HashMap::new());
         assert_eq!(t3.total_up_delta, 300);
         assert_eq!(t3.total_down_delta, 700);
+        assert_eq!(t3.bucket_deltas.len(), 1);
         assert_eq!(t3.bucket_deltas[0].up, 250);
         assert_eq!(t3.bucket_deltas[0].down, 600);
+        assert_eq!(
+            t3.closes,
+            vec![ConnectionClose {
+                id: "c2".into(),
+                ended_at: 1_735_142_412,
+            }]
+        );
 
         // Tick 4: c1 disappears -> closed at last_seen (1_735_142_414).
         let snap4 = FullConnectionsSnapshot {
@@ -798,6 +840,66 @@ mod tests {
                 ended_at: 1_735_142_414,
             }]
         );
+    }
+
+    #[test]
+    fn reset_on_disconnect_baselines_again_on_reconnect() {
+        let mut tracker = DeltaTracker::new();
+        let ne = HashMap::new();
+
+        // Establish initial baseline and a tracked connection.
+        let snap1 = FullConnectionsSnapshot {
+            upload_total: 5000,
+            download_total: 10_000,
+            connections: vec![sample_conn("c1", 500, 1000, "192.168.1.5", 40001)],
+        };
+        let t1 = tracker.process_tick(&snap1, 1_735_142_410, 7890, &ne, |_| HashMap::new());
+        assert_eq!(t1.total_up_delta, 0);
+        assert_eq!(t1.total_down_delta, 0);
+        assert!(t1.bucket_deltas.is_empty());
+
+        // Disconnect resets active connections and totals baseline.
+        let closes = tracker.reset_on_disconnect();
+        assert_eq!(
+            closes,
+            vec![ConnectionClose {
+                id: "c1".into(),
+                ended_at: 1_735_142_410,
+            }]
+        );
+        assert!(!tracker.has_active());
+
+        // Reconnect first tick: baselines again (no spike in totals or buckets),
+        // while connection upsert keeps real current counters.
+        let snap2 = FullConnectionsSnapshot {
+            upload_total: 900_000,
+            download_total: 3_000_000,
+            connections: vec![sample_conn("c-re", 12_000, 34_000, "192.168.1.5", 40002)],
+        };
+        let t2 = tracker.process_tick(&snap2, 1_735_142_500, 7890, &ne, |_| HashMap::new());
+        assert_eq!(t2.total_up_delta, 0);
+        assert_eq!(t2.total_down_delta, 0);
+        assert!(t2.bucket_deltas.is_empty());
+        assert_eq!(t2.upserts.len(), 1);
+        assert_eq!(t2.upserts[0].id, "c-re");
+        assert_eq!(t2.upserts[0].up, 12_000);
+        assert_eq!(t2.upserts[0].down, 34_000);
+
+        // Next tick after reconnect: growth on c-re + new c-new both count normally.
+        let snap3 = FullConnectionsSnapshot {
+            upload_total: 900_600,
+            download_total: 3_001_500,
+            connections: vec![
+                sample_conn("c-re", 12_200, 34_500, "192.168.1.5", 40002),
+                sample_conn("c-new", 400, 1000, "192.168.1.5", 40003),
+            ],
+        };
+        let t3 = tracker.process_tick(&snap3, 1_735_142_502, 7890, &ne, |_| HashMap::new());
+        assert_eq!(t3.total_up_delta, 600);
+        assert_eq!(t3.total_down_delta, 1500);
+        assert_eq!(t3.bucket_deltas.len(), 1);
+        assert_eq!(t3.bucket_deltas[0].up, 600);
+        assert_eq!(t3.bucket_deltas[0].down, 1500);
     }
 
     #[test]
