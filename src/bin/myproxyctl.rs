@@ -1421,6 +1421,7 @@ fn resolve_traffic_filter(args: &TrafficFilterArgs) -> Result<TrafficFilter> {
     Ok(TrafficFilter {
         app: args.app.clone(),
         agent,
+        non_agent: false,
         host: args.host.clone(),
         chain: args.chain.clone(),
         inbound,

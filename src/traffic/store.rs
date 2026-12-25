@@ -365,6 +365,20 @@ impl TrafficReader {
         &self.conn
     }
 
+    pub fn has_any_data(&self) -> Result<bool> {
+        let has: i64 = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM traffic_bucket LIMIT 1)
+                     OR EXISTS(SELECT 1 FROM traffic_total LIMIT 1)
+                     OR EXISTS(SELECT 1 FROM connections LIMIT 1)",
+                [],
+                |row| row.get(0),
+            )
+            .context("check whether traffic database has any data")?;
+        Ok(has != 0)
+    }
+
     pub fn summary(
         &self,
         range: TimeRange,
@@ -645,6 +659,7 @@ mod tests {
 
         // Read-only reader sees surviving rows and never mutates.
         let reader = TrafficReader::open(&path).unwrap().expect("db exists");
+        assert!(reader.has_any_data().unwrap());
         let rows = reader
             .summary(
                 TimeRange::new(recent_min - 60, now + 60).unwrap(),

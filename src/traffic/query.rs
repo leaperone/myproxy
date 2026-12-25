@@ -473,6 +473,8 @@ fn append_filter_clauses(
     if let Some(agent) = filter.agent {
         sql.push_str(" AND a.agent = ?");
         bind.push(Value::Text(agent.as_str().to_string()));
+    } else if filter.non_agent {
+        sql.push_str(" AND a.agent IS NULL");
     }
     if let Some(host) = filter.host.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let host_lc = host.to_ascii_lowercase();
@@ -670,6 +672,20 @@ mod tests {
         .unwrap();
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].key, "api.openai.com");
+
+        let non_agent_only = summary(
+            store.connection(),
+            range,
+            GroupBy::App,
+            &TrafficFilter {
+                non_agent: true,
+                ..TrafficFilter::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(non_agent_only.len(), 1);
+        assert_eq!(non_agent_only[0].label, "Safari");
 
         cleanup(&path);
     }

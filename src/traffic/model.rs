@@ -311,6 +311,8 @@ impl TimeRange {
 pub struct TrafficFilter {
     pub app: Option<String>,
     pub agent: Option<AgentKind>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub non_agent: bool,
     pub host: Option<String>,
     pub chain: Option<String>,
     pub inbound: Option<Inbound>,
@@ -320,6 +322,7 @@ impl TrafficFilter {
     pub fn is_empty(&self) -> bool {
         self.app.is_none()
             && self.agent.is_none()
+            && !self.non_agent
             && self.host.is_none()
             && self.chain.is_none()
             && self.inbound.is_none()

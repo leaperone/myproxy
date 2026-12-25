@@ -42,6 +42,9 @@ use myproxy::updates::{self, UpdateChannel};
 
 use crate::appearance::Appearance;
 
+#[path = "ui_stats.rs"]
+mod stats;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RuleDraftKind {
     App,
@@ -1238,25 +1241,31 @@ enum LivePageJob {
     Snapshot(RuntimeIdentity, u64, LiveNeed, bool),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Page {
     Overview,
     Connections,
+    Stats,
     Subscriptions,
     Groups,
     Rules,
     Settings,
 }
 
-fn initial_page() -> Page {
-    match std::env::var("MYPROXY_PAGE").unwrap_or_default().as_str() {
+fn page_from_env_str(raw: &str) -> Page {
+    match raw {
         "connections" | "traffic" | "conn" => Page::Connections,
+        "stats" => Page::Stats,
         "subscriptions" | "subs" => Page::Subscriptions,
         "groups" => Page::Groups,
         "rules" => Page::Rules,
         "settings" => Page::Settings,
         _ => Page::Overview,
     }
+}
+
+fn initial_page() -> Page {
+    page_from_env_str(&std::env::var("MYPROXY_PAGE").unwrap_or_default())
 }
 
 pub struct AppView {
@@ -1324,6 +1333,7 @@ pub struct AppView {
     advanced_settings_expanded: bool,
     system_options_expanded: bool,
     routing_expanded: bool,
+    stats: stats::StatsState,
 }
 
 impl AppView {
@@ -1560,6 +1570,12 @@ impl AppView {
                     } else {
                         this.live_page_job()
                     };
+                    if this.page == Page::Stats
+                        && this.window_active
+                        && this.stats.should_auto_refresh(Instant::now())
+                    {
+                        this.refresh_stats(cx);
+                    }
                     if dirty {
                         cx.notify();
                     }
@@ -1678,6 +1694,9 @@ impl AppView {
                 if this.connected {
                     this.refresh_live(cx);
                 }
+                if this.page == Page::Stats && this.stats.should_auto_refresh(Instant::now()) {
+                    this.refresh_stats(cx);
+                }
             } else {
                 this.live_revision = this.live_revision.wrapping_add(1);
                 this.traffic_has_rate = false;
@@ -1774,7 +1793,12 @@ impl AppView {
             advanced_settings_expanded: false,
             system_options_expanded: false,
             routing_expanded: false,
+            stats: stats::StatsState::default(),
         };
+        let mut this = this;
+        if this.page == Page::Stats {
+            this.refresh_stats(cx);
+        }
         this
     }
 
@@ -2572,6 +2596,9 @@ impl AppView {
                     && matches!(page, Page::Connections | Page::Overview | Page::Groups)
                 {
                     this.refresh_live(cx);
+                }
+                if page == Page::Stats {
+                    this.refresh_stats(cx);
                 }
                 cx.notify();
             });
@@ -3584,6 +3611,9 @@ impl Render for AppView {
                 if self.connected {
                     self.refresh_live(cx);
                 }
+                if self.page == Page::Stats && self.stats.should_auto_refresh(Instant::now()) {
+                    self.refresh_stats(cx);
+                }
             } else {
                 self.live_revision = self.live_revision.wrapping_add(1);
                 self.traffic_has_rate = false;
@@ -3625,7 +3655,7 @@ impl Render for AppView {
                                 }
                             }))
                             .child(self.sidebar(cx, &theme))
-                            .child(self.page_view(cx, &theme)),
+                            .child(self.page_view(window, cx, &theme)),
                     ),
             )
             .children(Root::render_dialog_layer(window, cx))
@@ -3756,6 +3786,7 @@ impl AppView {
                         IconName::LayoutDashboard,
                     ))
                     .child(self.nav_item(cx, theme, Page::Connections, "连接", IconName::Network))
+                    .child(self.nav_item(cx, theme, Page::Stats, "统计", IconName::ChartPie))
                     .child(self.nav_item(cx, theme, Page::Subscriptions, "订阅", IconName::Inbox))
                     .child(self.nav_item(cx, theme, Page::Groups, "节点组", IconName::Folder))
                     .child(self.nav_item(cx, theme, Page::Rules, "规则", IconName::Map))
@@ -3810,7 +3841,7 @@ impl AppView {
             .child(toggle)
     }
 
-    fn page_view(&self, cx: &mut Context<Self>, theme: &Theme) -> impl IntoElement {
+    fn page_view(&self, window: &Window, cx: &mut Context<Self>, theme: &Theme) -> impl IntoElement {
         v_flex()
             .id("page")
             .flex_1()
@@ -3887,6 +3918,7 @@ impl AppView {
                     .overflow_y_scroll()
                     .child(match page {
                         Page::Overview => self.overview(cx, theme).into_any_element(),
+                        Page::Stats => self.stats_page(window, cx, theme).into_any_element(),
                         Page::Subscriptions => self.subscriptions(cx, theme).into_any_element(),
                         Page::Groups => self.groups(cx, theme).into_any_element(),
                         Page::Settings => self.settings(cx, theme).into_any_element(),
@@ -8332,6 +8364,14 @@ mod tests {
         assert_eq!(total, 5);
         assert_eq!(rows[0], (&members[0], false, None));
         assert_eq!(rows[3], (&blocked[0], true, None));
+    }
+
+    #[test]
+    fn page_env_maps_stats_and_keeps_traffic_alias_on_connections() {
+        assert_eq!(super::page_from_env_str("stats"), super::Page::Stats);
+        assert_eq!(super::page_from_env_str("traffic"), super::Page::Connections);
+        assert_eq!(super::page_from_env_str("connections"), super::Page::Connections);
+        assert_eq!(super::page_from_env_str(""), super::Page::Overview);
     }
 
     #[test]
