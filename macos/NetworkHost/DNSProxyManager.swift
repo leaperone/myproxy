@@ -49,17 +49,26 @@ actor AppleDNSProxyManager {
         self.manager = manager
     }
 
-    /// `getaddrinfo` is the path NEDNSProxy actually intercepts. A SOCKS
-    /// probe of :1053 can succeed while this call hangs.
-    func proveSystemResolver() async -> SystemDNSProbe {
-        var last = await probeSystemResolverOnce()
-        guard last == .clear else { return last }
-        for _ in 0..<3 {
-            try? await Task.sleep(for: .milliseconds(400))
-            last = await probeSystemResolverOnce()
-            if last != .clear { return last }
+    /// `getaddrinfo` is the path NEDNSProxy actually intercepts. Each attempt
+    /// uses a fresh name so mDNSResponder cannot deduplicate it onto an earlier
+    /// stuck question.
+    func proveSystemResolver(while isCurrent: @Sendable () -> Bool) async -> SystemDNSProbe {
+        var sawClear = false
+        for attempt in 0..<4 {
+            if attempt > 0 {
+                try? await Task.sleep(for: .milliseconds(400))
+            }
+            guard isCurrent() else { return .unproven }
+            switch await probeSystemResolverOnce() {
+            case .intercepted:
+                return .intercepted
+            case .clear:
+                sawClear = true
+            case .unproven:
+                break
+            }
         }
-        return last
+        return sawClear ? .clear : .unproven
     }
 
     func disable() async throws {
@@ -93,12 +102,13 @@ actor AppleDNSProxyManager {
     }
 
     private func probeSystemResolverOnce() async -> SystemDNSProbe {
+        let host = makeSystemResolverProbeName()
         let reply = OnceReply<SystemDNSProbe>()
         do {
             return try await withCheckedThrowingContinuation { continuation in
                 reply.attach(continuation)
                 Thread.detachNewThread {
-                    reply.finish(.success(resolveExampleComARecord()))
+                    reply.finish(.success(resolveProbeARecord(host: host)))
                 }
                 DispatchQueue.global().asyncAfter(deadline: .now() + 3) {
                     reply.finish(.success(.unproven))
@@ -151,18 +161,25 @@ private func isPreferenceTimeout(_ error: Error) -> Bool {
     return failure.message.hasPrefix("Timed out waiting for ")
 }
 
-private func resolveExampleComARecord() -> SystemDNSProbe {
+private func makeSystemResolverProbeName() -> String {
+    let token = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+    return "\(token).myproxy-probe.example.com"
+}
+
+private func resolveProbeARecord(host: String) -> SystemDNSProbe {
     var hints = addrinfo()
     hints.ai_family = AF_INET
     hints.ai_socktype = SOCK_STREAM
     var result: UnsafeMutablePointer<addrinfo>?
-    let status = getaddrinfo("example.com", nil, &hints, &result)
+    let status = getaddrinfo(host, nil, &hints, &result)
     defer {
         if let result {
             freeaddrinfo(result)
         }
     }
-    guard status == 0 else { return .unproven }
+    if status != 0 {
+        return (status == EAI_NONAME || status == EAI_NODATA) ? .clear : .unproven
+    }
     var cursor = result
     var sawAddress = false
     while let info = cursor {
