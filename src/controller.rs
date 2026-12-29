@@ -974,23 +974,40 @@ pub fn close_all(mixed_port: u16) -> Result<()> {
 }
 
 fn fetch_single_proxy(mixed_port: u16, group_name: &str) -> Result<RawProxy> {
+    fetch_single_proxy_at(controller_port(mixed_port), group_name)
+}
+
+fn fetch_single_proxy_at(port: u16, group_name: &str) -> Result<RawProxy> {
     let url = format!(
-        "http://127.0.0.1:{}/proxies/{}",
-        controller_port(mixed_port),
+        "http://127.0.0.1:{port}/proxies/{}",
         encode_path_segment(group_name)
     );
-    let resp = match controller_agent()
+    let primary_err = match controller_agent()
         .get(&url)
         .timeout(FETCH_TIMEOUT)
         .set("Authorization", auth_header())
         .call()
     {
-        Ok(resp) => resp,
+        Ok(resp) => match resp.into_string() {
+            Ok(body) => return serde_json::from_str(&body).context("parse single proxy json"),
+            Err(err) => anyhow::Error::new(err).context("read controller body"),
+        },
         Err(ureq::Error::Status(404, _)) => bail!("proxy group missing: {group_name}"),
-        Err(err) => return Err(err).with_context(|| format!("GET {url}")),
+        Err(err @ ureq::Error::Status(_, _)) => {
+            return Err(err).with_context(|| format!("GET {url}"));
+        }
+        Err(err @ ureq::Error::Transport(_)) => {
+            anyhow::Error::new(err).context(format!("GET {url}"))
+        }
     };
-    let body = resp.into_string().context("read controller body")?;
-    serde_json::from_str(&body).context("parse single proxy json")
+    // Mihomo's single-proxy endpoint can drop keep-alive sockets with EOF;
+    // fall back to the full /proxies map before failing the caller.
+    match fetch_proxies_map_at(port) {
+        Ok(mut map) => map
+            .remove(group_name)
+            .ok_or_else(|| anyhow::anyhow!("proxy group missing: {group_name}")),
+        Err(_) => Err(primary_err),
+    }
 }
 
 pub fn probe(mixed_port: u16, group_name: &str) -> Result<String> {
@@ -1043,19 +1060,27 @@ pub fn ready(mixed_port: u16) -> Result<()> {
     Ok(())
 }
 
-pub fn fetch_proxies(mixed_port: u16) -> Result<Vec<LiveGroup>> {
-    let url = format!("http://127.0.0.1:{}/proxies", controller_port(mixed_port));
-    let body = authorized_get(&url, FETCH_TIMEOUT)
-        .with_context(|| format!("GET proxies :{}", controller_port(mixed_port)))?;
+fn fetch_proxies_map_at(port: u16) -> Result<HashMap<String, RawProxy>> {
+    let url = format!("http://127.0.0.1:{port}/proxies");
+    let body =
+        authorized_get(&url, FETCH_TIMEOUT).with_context(|| format!("GET proxies :{port}"))?;
     let parsed: ProxiesResponse = serde_json::from_str(&body).context("parse proxies json")?;
-    let mut groups: Vec<LiveGroup> = parsed
-        .proxies
+    Ok(parsed.proxies)
+}
+
+fn fetch_proxies_at(port: u16) -> Result<Vec<LiveGroup>> {
+    let proxies = fetch_proxies_map_at(port)?;
+    let mut groups: Vec<LiveGroup> = proxies
         .iter()
-        .filter_map(|(name, raw)| LiveGroup::from_raw(name, raw, &parsed.proxies))
+        .filter_map(|(name, raw)| LiveGroup::from_raw(name, raw, &proxies))
         .collect();
     groups.sort_by(|a, b| a.name.cmp(&b.name));
     record_group_selection_changes(&groups);
     Ok(groups)
+}
+
+pub fn fetch_proxies(mixed_port: u16) -> Result<Vec<LiveGroup>> {
+    fetch_proxies_at(controller_port(mixed_port))
 }
 
 fn record_group_selection_changes(groups: &[LiveGroup]) {
@@ -1132,11 +1157,27 @@ pub fn fetch_live_with_activity(
     })
 }
 
-pub fn select_proxy(mixed_port: u16, group: &str, name: &str) -> Result<()> {
+fn put_proxy_selection_at(port: u16, group: &str, name: &str) -> Result<()> {
+    let url = format!(
+        "http://127.0.0.1:{port}/proxies/{}",
+        encode_path_segment(group)
+    );
+    let body = serde_json::json!({ "name": name }).to_string();
+    controller_agent()
+        .put(&url)
+        .timeout(FETCH_TIMEOUT)
+        .set("Authorization", auth_header())
+        .set("Content-Type", "application/json")
+        .send_string(&body)
+        .with_context(|| format!("PUT proxy {group} :{port}"))?;
+    Ok(())
+}
+
+fn select_proxy_at(port: u16, group: &str, name: &str) -> Result<()> {
     if group.is_empty() || name.is_empty() {
         bail!("proxy group and member are required");
     }
-    let live = fetch_single_proxy(mixed_port, group)?;
+    let live = fetch_single_proxy_at(port, group)?;
     if !is_group_kind(&live.kind) {
         bail!("proxy group missing: {group}");
     }
@@ -1149,21 +1190,9 @@ pub fn select_proxy(mixed_port: u16, group: &str, name: &str) -> Result<()> {
     if !live.all.iter().any(|member| member == name) {
         bail!("proxy member {name} is not in group {group}");
     }
-    let url = format!(
-        "http://127.0.0.1:{}/proxies/{}",
-        controller_port(mixed_port),
-        encode_path_segment(group)
-    );
-    let body = serde_json::json!({ "name": name }).to_string();
-    controller_agent()
-        .put(&url)
-        .timeout(FETCH_TIMEOUT)
-        .set("Authorization", auth_header())
-        .set("Content-Type", "application/json")
-        .send_string(&body)
-        .with_context(|| format!("PUT proxy {group} :{}", controller_port(mixed_port)))?;
-    let updated = fetch_single_proxy(mixed_port, group)
-        .with_context(|| format!("proxy group disappeared after selecting: {group}"))?;
+    put_proxy_selection_at(port, group, name)?;
+    let updated = fetch_single_proxy_at(port, group)
+        .with_context(|| format!("verify proxy selection for {group}"))?;
     if updated.now != name {
         bail!(
             "proxy selection was not applied: {group} remains {}",
@@ -1172,6 +1201,10 @@ pub fn select_proxy(mixed_port: u16, group: &str, name: &str) -> Result<()> {
     }
     log::info("controller", format!("select {group} -> {name}"));
     Ok(())
+}
+
+pub fn select_proxy(mixed_port: u16, group: &str, name: &str) -> Result<()> {
+    select_proxy_at(controller_port(mixed_port), group, name)
 }
 
 /// Clear Mihomo's persisted manual pin for an automatic group. Mihomo stores
@@ -1230,6 +1263,21 @@ pub fn selection_restores(strategy: &Strategy) -> Vec<(&str, &str)> {
 }
 
 pub fn restore_selections(mixed_port: u16, strategy: &Strategy) -> Result<Vec<String>> {
+    let (notes, _) = restore_selections_with_groups(mixed_port, strategy)?;
+    Ok(notes)
+}
+
+pub(crate) fn restore_selections_with_groups(
+    mixed_port: u16,
+    strategy: &Strategy,
+) -> Result<(Vec<String>, Vec<LiveGroup>)> {
+    restore_selections_with_groups_at(controller_port(mixed_port), strategy)
+}
+
+fn restore_selections_with_groups_at(
+    port: u16,
+    strategy: &Strategy,
+) -> Result<(Vec<String>, Vec<LiveGroup>)> {
     let mut restores = selection_restores(strategy);
     let global_default = strategy.default_group_name();
     if strategy.global_selected.trim().is_empty()
@@ -1239,8 +1287,9 @@ pub fn restore_selections(mixed_port: u16, strategy: &Strategy) -> Result<Vec<St
     {
         restores.push((GLOBAL_GROUP, global_default));
     }
-    let groups = fetch_proxies(mixed_port)?;
+    let groups = fetch_proxies_at(port)?;
     let mut notes = Vec::new();
+    let mut changed = Vec::new();
     for (group, pick) in restores {
         let live = groups
             .iter()
@@ -1272,10 +1321,37 @@ pub fn restore_selections(mixed_port: u16, strategy: &Strategy) -> Result<Vec<St
         if !valid {
             notes.push(format!("{group} 的历史选择已失效，已选择 {replacement}"));
         }
-        select_proxy(mixed_port, group, replacement)
+        if !live.kind.eq_ignore_ascii_case("selector") {
+            bail!("proxy group {group} is automatic and cannot be selected manually");
+        }
+        if group != GLOBAL_GROUP && replacement == "REJECT" {
+            bail!("proxy group {group} has no usable nodes");
+        }
+        if live.now == replacement {
+            continue;
+        }
+        put_proxy_selection_at(port, group, replacement)
             .with_context(|| format!("restore proxy selection for {group}"))?;
+        changed.push((group, replacement.to_string()));
     }
-    Ok(notes)
+    if changed.is_empty() {
+        return Ok((notes, groups));
+    }
+    let updated = fetch_proxies_at(port)?;
+    for (group, replacement) in changed {
+        let live = updated
+            .iter()
+            .find(|live| live.name == group)
+            .with_context(|| format!("verify proxy selection for {group}: group missing"))?;
+        if live.now != replacement {
+            bail!(
+                "proxy selection was not applied: {group} remains {}",
+                live.now
+            );
+        }
+        log::info("controller", format!("select {group} -> {replacement}"));
+    }
+    Ok((notes, updated))
 }
 
 pub fn reload(mixed_port: u16) -> Result<()> {
@@ -1799,5 +1875,314 @@ mod tests {
         assert_eq!(parsed.connections.top[1].id, "c348");
         assert_eq!(parsed.connections.top[1].metadata.source_port, Some(20_348));
         assert_eq!(parsed.connections.top[UI_CONNECTION_CAP - 1].id, "c150");
+    }
+
+    enum MockResponse {
+        Json(String),
+        Status(u16, &'static str, &'static str),
+        Eof,
+    }
+
+    struct MockServer {
+        port: u16,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        requests: std::sync::Arc<Mutex<Vec<(String, String, String)>>>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MockServer {
+        fn spawn(handler: impl Fn(&str, &str, &str) -> MockResponse + Send + 'static) -> Self {
+            use std::io::{Read, Write};
+            use std::net::TcpListener;
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::Arc;
+
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock listener");
+            listener.set_nonblocking(true).expect("set nonblocking");
+            let port = listener.local_addr().expect("local addr").port();
+            let stop = Arc::new(AtomicBool::new(false));
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let stop_thread = Arc::clone(&stop);
+            let requests_thread = Arc::clone(&requests);
+
+            let handle = std::thread::spawn(move || {
+                while !stop_thread.load(Ordering::Acquire) {
+                    let mut stream = match listener.accept() {
+                        Ok((stream, _)) => stream,
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+                    let _ = stream.set_nonblocking(false);
+
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    let header_end = loop {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break Some(pos + 4);
+                        }
+                        match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => break None,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    };
+                    let Some(header_end) = header_end else {
+                        continue;
+                    };
+                    let header_text = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                    let mut lines = header_text.lines();
+                    let Some(request_line) = lines.next() else {
+                        continue;
+                    };
+                    let mut parts = request_line.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_string();
+                    let path = parts.next().unwrap_or("").to_string();
+                    let content_length = lines
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    let mut body_bytes = buf[header_end..].to_vec();
+                    while body_bytes.len() < content_length {
+                        match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => body_bytes.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    body_bytes.truncate(content_length);
+                    let body = String::from_utf8_lossy(&body_bytes).into_owned();
+                    requests_thread.lock().unwrap().push((
+                        method.clone(),
+                        path.clone(),
+                        body.clone(),
+                    ));
+
+                    match handler(&method, &path, &body) {
+                        MockResponse::Json(json) => {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                json.len(),
+                                json
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                        }
+                        MockResponse::Status(code, reason, body) => {
+                            let resp = format!(
+                                "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                        }
+                        MockResponse::Eof => {
+                            drop(stream);
+                        }
+                    }
+                }
+            });
+
+            Self {
+                port,
+                stop,
+                requests,
+                handle: Some(handle),
+            }
+        }
+
+        fn recorded(&self) -> Vec<(String, String, String)> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for MockServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    #[test]
+    fn fetch_single_proxy_falls_back_to_proxies_map_on_unexpected_eof() {
+        let server = MockServer::spawn(|method, path, _| match (method, path) {
+            ("GET", "/proxies/PROXY") => MockResponse::Eof,
+            ("GET", "/proxies") => MockResponse::Json(
+                r#"{"proxies":{"PROXY":{"type":"Selector","now":"HK","all":["HK","JP"]}}}"#.into(),
+            ),
+            _ => MockResponse::Status(404, "Not Found", r#"{"message":"not found"}"#),
+        });
+
+        let raw = fetch_single_proxy_at(server.port, "PROXY").expect("fallback succeeds");
+        assert_eq!(raw.kind, "Selector");
+        assert_eq!(raw.now, "HK");
+        assert_eq!(raw.all, vec!["HK", "JP"]);
+
+        let reqs = server.recorded();
+        assert!(reqs
+            .iter()
+            .any(|(m, p, _)| m == "GET" && p == "/proxies/PROXY"));
+        assert!(reqs.iter().any(|(m, p, _)| m == "GET" && p == "/proxies"));
+    }
+
+    #[test]
+    fn fetch_single_proxy_does_not_mask_404_with_fallback() {
+        let server = MockServer::spawn(|method, path, _| match (method, path) {
+            ("GET", "/proxies/MISSING") => {
+                MockResponse::Status(404, "Not Found", r#"{"message":"resource not found"}"#)
+            }
+            ("GET", "/proxies") => MockResponse::Json(
+                r#"{"proxies":{"MISSING":{"type":"Selector","now":"HK","all":["HK"]}}}"#.into(),
+            ),
+            _ => MockResponse::Status(500, "Internal Server Error", "{}"),
+        });
+
+        let err = fetch_single_proxy_at(server.port, "MISSING")
+            .err()
+            .expect("404 error");
+        assert!(err.to_string().contains("proxy group missing: MISSING"));
+
+        let reqs = server.recorded();
+        assert!(reqs.iter().all(|(_, p, _)| p != "/proxies"));
+        assert!(reqs
+            .iter()
+            .any(|(m, p, _)| m == "GET" && p == "/proxies/MISSING"));
+    }
+
+    #[test]
+    fn select_proxy_reports_verify_error_not_disappeared_on_transport_eof() {
+        let get_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let get_count_srv = std::sync::Arc::clone(&get_count);
+        let server = MockServer::spawn(move |method, path, _| match (method, path) {
+            ("GET", "/proxies/PROXY") => {
+                if get_count_srv.fetch_add(1, std::sync::atomic::Ordering::AcqRel) == 0 {
+                    MockResponse::Json(r#"{"type":"Selector","now":"HK","all":["HK","JP"]}"#.into())
+                } else {
+                    MockResponse::Eof
+                }
+            }
+            ("PUT", "/proxies/PROXY") => MockResponse::Status(204, "No Content", ""),
+            ("GET", "/proxies") => MockResponse::Eof,
+            _ => MockResponse::Status(404, "Not Found", "{}"),
+        });
+
+        let err =
+            select_proxy_at(server.port, "PROXY", "JP").expect_err("verify failure must surface");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("verify proxy selection for PROXY"),
+            "unexpected error: {message}"
+        );
+        assert!(
+            message.contains("/proxies/PROXY"),
+            "error must preserve primary request URL: {message}"
+        );
+        assert!(
+            !message.contains("disappeared"),
+            "error must not claim group disappeared: {message}"
+        );
+    }
+
+    #[test]
+    fn restore_selections_skips_noop_put_and_verifies_via_proxies_map() {
+        let media_now = std::sync::Arc::new(Mutex::new("US".to_string()));
+        let media_now_srv = std::sync::Arc::clone(&media_now);
+        let server = MockServer::spawn(move |method, path, body| match (method, path) {
+            ("GET", "/proxies") => {
+                let current = media_now_srv.lock().unwrap().clone();
+                MockResponse::Json(format!(
+                    r#"{{"proxies":{{"PROXY":{{"type":"Selector","now":"HK","all":["HK","JP"]}},"MEDIA":{{"type":"Selector","now":"{current}","all":["US","JP"]}}}}}}"#
+                ))
+            }
+            ("PUT", "/proxies/MEDIA") => {
+                let parsed: Value = serde_json::from_str(body).expect("put json");
+                if let Some(name) = parsed.get("name").and_then(Value::as_str) {
+                    *media_now_srv.lock().unwrap() = name.to_string();
+                }
+                MockResponse::Status(204, "No Content", "")
+            }
+            ("GET", "/proxies/PROXY") | ("GET", "/proxies/MEDIA") => MockResponse::Eof,
+            _ => MockResponse::Status(404, "Not Found", "{}"),
+        });
+
+        let mut strategy = Strategy::default();
+        strategy.groups[0].name = "PROXY".into();
+        strategy.groups[0].kind = "select".into();
+        strategy.groups[0].selected = "HK".into();
+        let mut media = strategy.groups[0].clone();
+        media.id = "media".into();
+        media.name = "MEDIA".into();
+        media.selected = "JP".into();
+        strategy.groups.push(media);
+        strategy.global_selected.clear();
+
+        let (notes, groups) =
+            restore_selections_with_groups_at(server.port, &strategy).expect("restore succeeds");
+        assert!(notes.is_empty());
+        assert_eq!(groups.iter().find(|g| g.name == "PROXY").unwrap().now, "HK");
+        assert_eq!(groups.iter().find(|g| g.name == "MEDIA").unwrap().now, "JP");
+
+        let reqs = server.recorded();
+        assert_eq!(
+            reqs.iter()
+                .filter(|(m, p, _)| m == "PUT" && p == "/proxies/PROXY")
+                .count(),
+            0
+        );
+        assert_eq!(
+            reqs.iter()
+                .filter(|(m, p, _)| m == "PUT" && p == "/proxies/MEDIA")
+                .count(),
+            1
+        );
+        assert_eq!(
+            reqs.iter()
+                .filter(|(m, p, _)| m == "GET" && p == "/proxies")
+                .count(),
+            2
+        );
+        assert_eq!(
+            reqs.iter()
+                .filter(|(m, p, _)| m == "GET" && p.starts_with("/proxies/"))
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn restore_selections_rejects_url_test_group_as_automatic() {
+        let server = MockServer::spawn(|method, path, _| match (method, path) {
+            ("GET", "/proxies") => MockResponse::Json(
+                r#"{"proxies":{"AUTO":{"type":"URLTest","now":"HK","all":["HK","JP"]}}}"#.into(),
+            ),
+            _ => MockResponse::Status(500, "Internal Server Error", "{}"),
+        });
+
+        let mut strategy = Strategy::default();
+        strategy.groups[0].name = "AUTO".into();
+        strategy.groups[0].kind = "select".into();
+        strategy.groups[0].selected = "JP".into();
+        strategy.global_selected.clear();
+
+        let err = restore_selections_with_groups_at(server.port, &strategy)
+            .expect_err("URLTest group must be rejected as automatic");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("is automatic and cannot be selected manually"),
+            "unexpected error: {message}"
+        );
+
+        let reqs = server.recorded();
+        assert_eq!(reqs.iter().filter(|(m, _, _)| m == "PUT").count(), 0);
     }
 }
