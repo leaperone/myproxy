@@ -1543,22 +1543,41 @@ impl Supervisor {
                     .map(|totals| totals.connection_count.to_string())
                     .unwrap_or_else(|_| "unknown".into())
             });
-        let processes: Vec<String> = crate::process::resource_samples()
-            .iter()
-            .map(|sample| {
-                format!(
-                    "{}_rss_mb={} {}_cpu={}",
-                    sample.name,
-                    sample.rss_kb / 1024,
-                    sample.name,
-                    sample.cpu_percent
-                )
-            })
-            .collect();
-        log::info(
-            "metrics",
-            format!("connections={connections} {}", processes.join(" ")),
-        );
+        let mut fields = vec![format!("connections={connections}")];
+        for sample in crate::process::resource_samples() {
+            fields.push(format!(
+                "{}_rss_mb={} {}_cpu={}",
+                sample.name,
+                sample.rss_kb / 1024,
+                sample.name,
+                sample.cpu_percent
+            ));
+        }
+        if let Some(mbuf) = crate::process::kernel_mbuf_sample() {
+            fields.push(format!(
+                "mbuf_2k={}/{}",
+                mbuf.clusters_2k_used, mbuf.clusters_2k_total
+            ));
+            fields.push(format!("mbuf_denied={}", mbuf.denied));
+            static LAST_MBUF_DENIED: AtomicU64 = AtomicU64::new(u64::MAX);
+            // Record the first sample as baseline so pre-existing denials
+            // since boot do not emit a spurious increase warning.
+            let prev = LAST_MBUF_DENIED.swap(mbuf.denied, Ordering::Relaxed);
+            if prev != u64::MAX && mbuf.denied > prev {
+                log::warn(
+                    "metrics",
+                    format!(
+                        "kernel mbuf denials increased: {prev} -> {} (mbuf_2k={}/{})",
+                        mbuf.denied, mbuf.clusters_2k_used, mbuf.clusters_2k_total
+                    ),
+                );
+            }
+        }
+        let fallbacks = controller::single_proxy_fallback_count();
+        if fallbacks > 0 {
+            fields.push(format!("single_proxy_fallbacks={fallbacks}"));
+        }
+        log::info("metrics", fields.join(" "));
     }
 
     fn observe_egress(&self, mixed_port: u16, proxy_now: &str) {

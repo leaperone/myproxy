@@ -104,6 +104,56 @@ pub struct ResourceSample {
     pub cpu_percent: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KernelMbufSample {
+    pub clusters_2k_used: u64,
+    pub clusters_2k_total: u64,
+    pub denied: u64,
+}
+
+pub(crate) fn kernel_mbuf_sample() -> Option<KernelMbufSample> {
+    #[cfg(target_os = "macos")]
+    {
+        let output = Command::new("/usr/sbin/netstat").arg("-m").output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        parse_netstat_m(&String::from_utf8_lossy(&output.stdout))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn parse_netstat_m(output: &str) -> Option<KernelMbufSample> {
+    let mut clusters_2k = None;
+    let mut denied = 0;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.contains("mbuf 2KB clusters in use") {
+            let token = trimmed.split_whitespace().next()?;
+            let (used, total) = token.split_once('/')?;
+            clusters_2k = Some((used.parse::<u64>().ok()?, total.parse::<u64>().ok()?));
+        } else if trimmed.contains("requests for memory denied") {
+            if let Some(count) = trimmed
+                .split_whitespace()
+                .next()
+                .and_then(|token| token.parse::<u64>().ok())
+            {
+                denied = count;
+            }
+        }
+    }
+    let (clusters_2k_used, clusters_2k_total) = clusters_2k?;
+    Some(KernelMbufSample {
+        clusters_2k_used,
+        clusters_2k_total,
+        denied,
+    })
+}
+
 /// Memory and CPU of the app, the bundled core, the Tailscale node, and the
 /// System Extension, so a leak or a spin shows up in the log over time.
 pub fn resource_samples() -> Vec<ResourceSample> {
@@ -597,6 +647,41 @@ mod tests {
         let error = output_within(&mut sleep, Duration::from_millis(100)).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn parse_netstat_m_extracts_clusters_and_denials() {
+        let normal = "1024/8192 mbufs in use:\n\
+                      512/4096 mbuf 2KB clusters in use\n\
+                      12000 KB allocated to network (12.0% in use)\n";
+        assert_eq!(
+            parse_netstat_m(normal),
+            Some(KernelMbufSample {
+                clusters_2k_used: 512,
+                clusters_2k_total: 4096,
+                denied: 0,
+            })
+        );
+
+        let pressured = "29571/226970 mbufs in use:\n\
+                         13075/16776 mbuf 2KB clusters in use\n\
+                         10 requests for memory denied\n";
+        assert_eq!(
+            parse_netstat_m(pressured),
+            Some(KernelMbufSample {
+                clusters_2k_used: 13075,
+                clusters_2k_total: 16776,
+                denied: 10,
+            })
+        );
+
+        assert_eq!(parse_netstat_m(""), None);
+        assert_eq!(parse_netstat_m("10 requests for memory denied\n"), None);
+        assert_eq!(
+            parse_netstat_m("abc/16776 mbuf 2KB clusters in use\n"),
+            None
+        );
+        assert_eq!(parse_netstat_m("13075 mbuf 2KB clusters in use\n"), None);
     }
 
     #[test]

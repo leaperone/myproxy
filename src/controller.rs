@@ -330,6 +330,11 @@ static LAST_GROUP_SELECTIONS: LazyLock<Mutex<HashMap<String, String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static LAST_CONNECTION_COUNT: AtomicUsize = AtomicUsize::new(0);
 static LAST_CONNECTION_SEEN_MS: AtomicU64 = AtomicU64::new(0);
+static SINGLE_PROXY_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn single_proxy_fallback_count() -> u64 {
+    SINGLE_PROXY_FALLBACKS.load(AtomicOrdering::Relaxed)
+}
 
 /// Returns a recently observed connection count when fresh within `max_age`,
 /// letting periodic resource sampling avoid triggering a multi-MB `/connections`
@@ -1003,9 +1008,17 @@ fn fetch_single_proxy_at(port: u16, group_name: &str) -> Result<RawProxy> {
     // Mihomo's single-proxy endpoint can drop keep-alive sockets with EOF;
     // fall back to the full /proxies map before failing the caller.
     match fetch_proxies_map_at(port) {
-        Ok(mut map) => map
-            .remove(group_name)
-            .ok_or_else(|| anyhow::anyhow!("proxy group missing: {group_name}")),
+        Ok(mut map) => {
+            let count = SINGLE_PROXY_FALLBACKS.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+            log::warn(
+                "controller",
+                format!(
+                    "single proxy GET /proxies/{group_name} fell back to /proxies (count={count}): {primary_err:#}"
+                ),
+            );
+            map.remove(group_name)
+                .ok_or_else(|| anyhow::anyhow!("proxy group missing: {group_name}"))
+        }
         Err(_) => Err(primary_err),
     }
 }
@@ -2023,7 +2036,9 @@ mod tests {
             _ => MockResponse::Status(404, "Not Found", r#"{"message":"not found"}"#),
         });
 
+        let before = single_proxy_fallback_count();
         let raw = fetch_single_proxy_at(server.port, "PROXY").expect("fallback succeeds");
+        assert!(single_proxy_fallback_count() >= before + 1);
         assert_eq!(raw.kind, "Selector");
         assert_eq!(raw.now, "HK");
         assert_eq!(raw.all, vec!["HK", "JP"]);
