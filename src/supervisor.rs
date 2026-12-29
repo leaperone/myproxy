@@ -1159,8 +1159,8 @@ impl Supervisor {
         {
             controller::clear_auto_selection(strategy.mixed_port, &group.name)?;
         }
-        let notes = controller::restore_selections(strategy.mixed_port, strategy)?;
-        let groups = controller::fetch_proxies(strategy.mixed_port)?;
+        let (notes, groups) =
+            controller::restore_selections_with_groups(strategy.mixed_port, strategy)?;
         for saved in strategy
             .groups
             .iter_mut()
