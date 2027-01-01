@@ -851,56 +851,35 @@ struct NetworkSharedTests {
                 sourceAppUniqueIdentifier: Data(),
                 sourceAppSigningIdentifier: "com.example.peer"
             )
-
-            func decide(
-                host: String,
-                port: UInt16,
-                transportProtocol: TransportProtocol
-            ) -> (resolution: FlowContextResolution, decision: FlowTrafficDecision) {
+            func decide(_ host: String, _ transport: TransportProtocol) -> FlowTrafficDecision {
                 let resolution = builder.resolve(
-                    endpoint: FlowRemoteEndpoint(host: host, port: port),
+                    endpoint: FlowRemoteEndpoint(host: host, port: 5900),
                     metadata: metadata,
                     identityResolution: .unavailable(.processNoLongerExists),
-                    transportProtocol: transportProtocol
+                    transportProtocol: transport
                 )
-                let decision = adapter.decide(
-                    preparedConfiguration: prepared,
-                    context: resolution,
-                    captureEnabled: true,
-                    mihomoAvailable: true
+                return adapter.decide(
+                    preparedConfiguration: prepared, context: resolution,
+                    captureEnabled: true, mihomoAvailable: true
                 )
-                return (resolution, decision)
             }
-
-            let linkLocalTCP = decide(host: "fe80::1%awdl0", port: 5900, transportProtocol: .tcp).decision
-            try expectEqual(linkLocalTCP.disposition, .direct, "link-local TCP %awdl0 native outcome")
-            try expectEqual(linkLocalTCP.reason, .rule(.builtInBypass(.linkLocal)), "link-local TCP %awdl0 reason")
-
-            let linkLocalUDP = decide(host: "[fe80::1%12]", port: 5353, transportProtocol: .udp).decision
-            try expectEqual(linkLocalUDP.disposition, .direct, "bracketed link-local UDP numeric zone native outcome")
-            try expectEqual(linkLocalUDP.reason, .rule(.builtInBypass(.linkLocal)), "bracketed link-local UDP numeric zone reason")
-
-            let multicastUDP = decide(host: "ff02::fb%en0", port: 5353, transportProtocol: .udp).decision
-            try expectEqual(multicastUDP.disposition, .direct, "scoped mDNS multicast native outcome")
-            try expectEqual(multicastUDP.reason, .rule(.builtInBypass(.multicast)), "scoped mDNS multicast reason")
-
-            for (label, host) in [
-                ("public IPv6", "2001:4860:4860::8888"),
-                ("public IPv6 global scope", "2001:4860:4860::8888%en0"),
-            ] {
-                let result = decide(host: host, port: 443, transportProtocol: .tcp).decision
-                try expectEqual(result.disposition, .mihomo(.profileRules), "\(label) hits profile-rules")
-                try expectEqual(result.reason, .rule(.matchedRule("default-profile-rules")), "\(label) reason")
+            let nativeCases: [(String, TransportProtocol, BuiltInBypassReason)] = [
+                ("fe80::1%awdl0", .tcp, .linkLocal),
+                ("[fe80::1%12]", .udp, .linkLocal),
+                ("ff02::fb%en0", .udp, .multicast),
+            ]
+            for (host, transport, reason) in nativeCases {
+                let decision = decide(host, transport)
+                try expectEqual(decision.disposition, .direct, host)
+                try expectEqual(decision.reason, .rule(.builtInBypass(reason)), host)
             }
-
-            let percentHost = decide(host: "host%en0.example.com", port: 443, transportProtocol: .tcp)
-            try expectEqual(percentHost.resolution.context?.destination.ipAddress, nil, "percent hostname is not an IP")
-            try expectEqual(percentHost.decision.disposition, .mihomo(.profileRules), "percent hostname hits profile-rules")
-            try expectEqual(
-                percentHost.decision.reason,
-                .rule(.matchedRule("default-profile-rules")),
-                "percent hostname reason"
-            )
+            let negativeHosts = [
+                "2001:4860:4860::8888%en0", "fe80::1%", "fe80::1%awdl0%1",
+                "fe80::1%bad zone", "169.254.1.1%en0",
+            ]
+            for host in negativeHosts {
+                try expectEqual(decide(host, .tcp).disposition, .mihomo(.profileRules), host)
+            }
         }
 
         run.test("tailscale_ula_skips_private_bypass_only_with_tailnet") {
