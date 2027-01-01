@@ -834,6 +834,75 @@ struct NetworkSharedTests {
             )
         }
 
+        run.test("scoped_ipv6_local_and_multicast_flows_bypass_default_profile_rules") {
+            let catchAll = try CaptureRule(
+                id: "default-profile-rules",
+                priority: 0,
+                action: .mihomo(.profileRules),
+                unavailableFallback: .direct
+            )
+            let prepared = PreparedCaptureConfiguration(
+                .loaded(try CaptureConfigurationSnapshot(revision: 1, rules: [catchAll]))
+            )
+            let builder = FlowContextBuilder()
+            let adapter = FlowTrafficDecisionAdapter()
+            let metadata = FlowApplicationMetadata(
+                sourceAppAuditToken: nil,
+                sourceAppUniqueIdentifier: Data(),
+                sourceAppSigningIdentifier: "com.example.peer"
+            )
+
+            func decide(
+                host: String,
+                port: UInt16,
+                transportProtocol: TransportProtocol
+            ) -> (resolution: FlowContextResolution, decision: FlowTrafficDecision) {
+                let resolution = builder.resolve(
+                    endpoint: FlowRemoteEndpoint(host: host, port: port),
+                    metadata: metadata,
+                    identityResolution: .unavailable(.processNoLongerExists),
+                    transportProtocol: transportProtocol
+                )
+                let decision = adapter.decide(
+                    preparedConfiguration: prepared,
+                    context: resolution,
+                    captureEnabled: true,
+                    mihomoAvailable: true
+                )
+                return (resolution, decision)
+            }
+
+            let linkLocalTCP = decide(host: "fe80::1%awdl0", port: 5900, transportProtocol: .tcp).decision
+            try expectEqual(linkLocalTCP.disposition, .direct, "link-local TCP %awdl0 native outcome")
+            try expectEqual(linkLocalTCP.reason, .rule(.builtInBypass(.linkLocal)), "link-local TCP %awdl0 reason")
+
+            let linkLocalUDP = decide(host: "[fe80::1%12]", port: 5353, transportProtocol: .udp).decision
+            try expectEqual(linkLocalUDP.disposition, .direct, "bracketed link-local UDP numeric zone native outcome")
+            try expectEqual(linkLocalUDP.reason, .rule(.builtInBypass(.linkLocal)), "bracketed link-local UDP numeric zone reason")
+
+            let multicastUDP = decide(host: "ff02::fb%en0", port: 5353, transportProtocol: .udp).decision
+            try expectEqual(multicastUDP.disposition, .direct, "scoped mDNS multicast native outcome")
+            try expectEqual(multicastUDP.reason, .rule(.builtInBypass(.multicast)), "scoped mDNS multicast reason")
+
+            for (label, host) in [
+                ("public IPv6", "2001:4860:4860::8888"),
+                ("public IPv6 global scope", "2001:4860:4860::8888%en0"),
+            ] {
+                let result = decide(host: host, port: 443, transportProtocol: .tcp).decision
+                try expectEqual(result.disposition, .mihomo(.profileRules), "\(label) hits profile-rules")
+                try expectEqual(result.reason, .rule(.matchedRule("default-profile-rules")), "\(label) reason")
+            }
+
+            let percentHost = decide(host: "host%en0.example.com", port: 443, transportProtocol: .tcp)
+            try expectEqual(percentHost.resolution.context?.destination.ipAddress, nil, "percent hostname is not an IP")
+            try expectEqual(percentHost.decision.disposition, .mihomo(.profileRules), "percent hostname hits profile-rules")
+            try expectEqual(
+                percentHost.decision.reason,
+                .rule(.matchedRule("default-profile-rules")),
+                "percent hostname reason"
+            )
+        }
+
         run.test("tailscale_ula_skips_private_bypass_only_with_tailnet") {
             let ula = try IPAddress("fd7a:115c:a1e0::1")
             let neighbour = try IPAddress("fd7a:115c:a1e1::1")
