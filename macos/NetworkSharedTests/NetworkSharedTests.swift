@@ -834,6 +834,54 @@ struct NetworkSharedTests {
             )
         }
 
+        run.test("scoped_ipv6_local_and_multicast_flows_bypass_default_profile_rules") {
+            let catchAll = try CaptureRule(
+                id: "default-profile-rules",
+                priority: 0,
+                action: .mihomo(.profileRules),
+                unavailableFallback: .direct
+            )
+            let prepared = PreparedCaptureConfiguration(
+                .loaded(try CaptureConfigurationSnapshot(revision: 1, rules: [catchAll]))
+            )
+            let builder = FlowContextBuilder()
+            let adapter = FlowTrafficDecisionAdapter()
+            let metadata = FlowApplicationMetadata(
+                sourceAppAuditToken: nil,
+                sourceAppUniqueIdentifier: Data(),
+                sourceAppSigningIdentifier: "com.example.peer"
+            )
+            func decide(_ host: String, _ transport: TransportProtocol) -> FlowTrafficDecision {
+                let resolution = builder.resolve(
+                    endpoint: FlowRemoteEndpoint(host: host, port: 5900),
+                    metadata: metadata,
+                    identityResolution: .unavailable(.processNoLongerExists),
+                    transportProtocol: transport
+                )
+                return adapter.decide(
+                    preparedConfiguration: prepared, context: resolution,
+                    captureEnabled: true, mihomoAvailable: true
+                )
+            }
+            let nativeCases: [(String, TransportProtocol, BuiltInBypassReason)] = [
+                ("fe80::1%awdl0", .tcp, .linkLocal),
+                ("[fe80::1%12]", .udp, .linkLocal),
+                ("ff02::fb%en0", .udp, .multicast),
+            ]
+            for (host, transport, reason) in nativeCases {
+                let decision = decide(host, transport)
+                try expectEqual(decision.disposition, .direct, host)
+                try expectEqual(decision.reason, .rule(.builtInBypass(reason)), host)
+            }
+            let negativeHosts = [
+                "2001:4860:4860::8888%en0", "fe80::1%", "fe80::1%awdl0%1",
+                "fe80::1%bad zone", "169.254.1.1%en0",
+            ]
+            for host in negativeHosts {
+                try expectEqual(decide(host, .tcp).disposition, .mihomo(.profileRules), host)
+            }
+        }
+
         run.test("tailscale_ula_skips_private_bypass_only_with_tailnet") {
             let ula = try IPAddress("fd7a:115c:a1e0::1")
             let neighbour = try IPAddress("fd7a:115c:a1e1::1")

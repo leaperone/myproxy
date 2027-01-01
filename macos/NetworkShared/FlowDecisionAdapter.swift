@@ -268,7 +268,7 @@ public struct FlowContextBuilder: Sendable {
         let normalizedHostname = suppliedHostname?.isEmpty == false
             ? suppliedHostname
             : nil
-        if let address = IPAddress.parse(host) {
+        if let address = IPAddress.parse(host) ?? Self.parseScopedLocalOrMulticastIPv6(host) {
             return try FlowDestination(
                 hostname: normalizedHostname,
                 ipAddress: address,
@@ -279,6 +279,23 @@ public struct FlowContextBuilder: Sendable {
             hostname: normalizedHostname ?? host,
             port: port
         )
+    }
+
+    // Strip an IPv6 zone ID only for rule classification so scoped link-local and
+    // multicast flows stay on the original macOS socket with their interface intact.
+    private static func parseScopedLocalOrMulticastIPv6(_ host: String) -> IPAddress? {
+        guard let separator = host.utf8.firstIndex(of: 0x25) else { return nil }
+        let zone = host[host.utf8.index(after: separator)...]
+        guard !zone.isEmpty,
+              zone.allSatisfy({
+                  $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "." || $0 == "_")
+              }),
+              let address = IPAddress.parse(String(host[..<separator])),
+              address.family == .ipv6,
+              address.isLinkLocal || address.isMulticast else {
+            return nil
+        }
+        return address
     }
 }
 
